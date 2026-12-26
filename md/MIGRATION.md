@@ -660,6 +660,23 @@ The personal dashboard carries filters such as `author_id=me` and up to three
 sort fields into the list. Issue details include visible subtasks and history.
 Each request rechecks the session and current permissions before reading data.
 
+### Issue Atom feeds
+
+Use **Issues Atom** on a global or project list to follow the selected issues
+at `/issues.atom` or `/projects/{key}/issues.atom`. The server applies the
+query order and `feeds_limit` before sorting those events by creation time.
+**Changes Atom** opens `/issues/changes.atom` with the current filters and
+optional `project_id`. It returns the latest 25 matching journals across all
+pages. **History Atom** at `/issues/{id}.atom` follows the viewer's comment
+order and the same visible history as the issue page.
+
+Use GET or HEAD with the local browser session or configured issue read
+credentials in headers. URL keys are rejected. Links retain filters and saved
+query IDs and omit page numbers and column choices. The isolated renderer
+formats descriptions and notes. Change summaries use the Python history
+presentation and omit previous and new values for descriptions and long text. Wiki includes and embedded attachments are unavailable in feeds.
+The standalone limits of 256 rows and 8 MiB of output apply.
+
 ### Browser Gantt and calendar
 
 Set `REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE=read+schedule` to add schedule

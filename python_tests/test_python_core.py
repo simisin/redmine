@@ -5210,6 +5210,137 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    async def test_browser_issue_atom_history_and_scope(self):
+        password, _ = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE journals SET notes='<script>unsafe</script> & text' WHERE id=1;
+            INSERT INTO journals VALUES(6,'Issue',2,23,'Invisible issue','2025-01-07','2025-01-07',NULL,0);
+            INSERT INTO custom_fields(id,type,name,field_format,visible)
+                VALUES(123,'IssueCustomField','Review text','text',1);
+            INSERT INTO journal_details VALUES(6,1,'cf','123','Old prose','New prose'),
+                (7,1,'attr','description','Original description','Revised description');
+        """)
+        paths = ("/issues.atom", "/projects/1/issues.atom", "/issues/changes.atom", "/issues/1.atom")
+        async with self._browser(browser_issue_mode="read") as client:
+            for path in paths:
+                self.assertEqual("/login", (await client.get(path)).headers["location"])
+            await self._sign_in(client, password)
+            page = await client.get("/projects/1/issues?q=Paint&per_page=1&c[]=subject")
+            self.assertIn('href="/projects/1/issues.atom?q=Paint"', page.text)
+            self.assertIn('href="/issues/changes.atom?q=Paint&amp;project_id=1"', page.text)
+            self.assertIn('href="/issues/1.atom"', (await client.get("/issues/1")).text)
+            for path in paths:
+                result = await client.get(path)
+                self.assertEqual(200, result.status_code, path)
+                self.assertTrue(result.headers["content-type"].startswith("application/atom+xml"))
+                self.assertEqual("private, no-store", result.headers["cache-control"])
+                self.assertNotRegex(result.text, "Restricted|Invisible|Hidden issue|key=|Test@example.test")
+                self.assertEqual(405, (await client.post(path)).status_code)
+                self.assertEqual(400, (await client.get(path + "?key=private")).status_code)
+                head = await client.head(path)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+                feed = ElementTree.fromstring(result.content)
+                self.assertEqual("https://redmine.example" + path, feed.find("{*}link").get("href"))
+                self.assertTrue(feed.findall("{*}entry"))
+                if path in paths[2:]:
+                    self.assertIn("Review text", result.text)
+                    self.assertIn("Description", result.text)
+                    self.assertNotRegex(result.text, "Old prose|New prose|Original description|Revised description")
+                    first = feed.find("{*}entry/{*}content")
+                    self.assertEqual("https://redmine.example/issues/1",
+                                     first.get("{http://www.w3.org/XML/1998/namespace}base"))
+            entries = feed.findall("{*}entry")
+            self.assertEqual(["4", "1", "2"], [entry.findtext("{*}id").split("=")[1] for entry in entries])
+            self.assertIn("Private note", entries[-1].findtext("{*}content"))
+            content = entries[1].findtext("{*}content")
+            self.assertIn("Status", content)
+            self.assertIn("&lt;script&gt;", content)
+            self.assertNotIn("<script>", content)
+            self.assertEqual(403, (await client.get("/issues/2.atom")).status_code)
+            self.assertEqual(404, (await client.get("/issues/999.atom")).status_code)
+            self.db.executescript("UPDATE user_preferences SET others='--- {}';")
+            oldest = ElementTree.fromstring((await client.get(paths[-1])).content)
+            self.assertTrue(oldest.findtext("{*}entry/{*}id").endswith("journal_id=2"))
+
+    async def test_issue_atom_limits_sorting_language_and_saved_access(self):
+        _, (oauth, key) = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE issues SET created_on='2025-01-08',description='**Example**' WHERE id=1;
+            UPDATE issues SET created_on='2025-01-08T01:00:00+09:00' WHERE id=5;
+            UPDATE settings SET value='common_mark' WHERE name='text_formatting';
+            INSERT INTO settings VALUES('app_title','Outdoor & Co'),('feeds_limit','1');
+            UPDATE queries SET name='Scoped changes' WHERE id=1;
+            DELETE FROM member_roles WHERE member_id=5;
+        """)
+        path = "/projects/cookbook/issues.atom"
+        async with self._my_page_client() as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get("/projects/2/issues.atom", headers=key)).status_code)
+            for url in ("/issues.atom", "/issues/changes.atom", "/issues/1.atom"):
+                self.assertEqual(400, (await client.get(url + "?key=test", headers=key)).status_code)
+                self.assertEqual(405, (await client.post(url, headers=key)).status_code)
+            query = "?status_id=*&sort=id:desc&page=2&limit=1"
+            result = await client.get(path + query, headers=oauth)
+            self.assertEqual(200, result.status_code)
+            feed = ElementTree.fromstring(result.content)
+            self.assertTrue(feed.findtext("{*}title").endswith(": チケット"))
+            self.assertTrue(feed.findtext("{*}entry/{*}id").endswith("/issues/5"))
+            self.assertEqual(1, len(feed.findall("{*}entry")))
+            self.db.executescript("""
+                UPDATE settings SET value='2' WHERE name='feeds_limit';
+                UPDATE user_preferences SET hide_mail=0 WHERE user_id=21;
+            """)
+            feed = ElementTree.fromstring((await client.get("/issues.atom" + query, headers=key)).content)
+            self.assertEqual("Outdoor & Co: チケット", feed.findtext("{*}title"))
+            self.assertEqual("2025-01-08T00:00:00Z", feed.findtext("{*}updated"))
+            self.assertEqual(2, len(feed.findall("{*}entry")))
+            self.assertTrue(feed.findtext("{*}entry/{*}id").endswith("/issues/1"))
+            self.assertIn("<strong>Example</strong>", feed.findtext("{*}entry/{*}content"))
+            self.assertEqual("Test@example.test", feed.findtext("{*}entry/{*}author/{*}email"))
+            empty = await client.get(path + "?q=missing", headers=key)
+            self.assertFalse(ElementTree.fromstring(empty.content).findall("{*}entry"))
+            saved = "/issues/changes.atom?project_id=1&query_id=1"
+            self.assertIn("Scoped changes", (await client.get(saved, headers=key)).text)
+            self.db.executescript("UPDATE settings SET value='257' WHERE name='feeds_limit'")
+            self.assertEqual(503, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("""
+                UPDATE settings SET value='15' WHERE name='feeds_limit';
+                UPDATE issues SET created_on='not a date' WHERE id=1;
+            """)
+            self.assertEqual(503, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE queries SET visibility=0,user_id=23 WHERE id=1")
+            for url in (saved, path + "?query_id=1"):
+                self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+
+    async def test_issue_changes_atom_filters_visibility_before_limit(self):
+        _, (_, key) = self._browser_issue_login()
+        self.db.executemany("INSERT INTO journals VALUES(?,'Issue',1,23,?,?,?,NULL,?)",
+                            [(n, f"Change {n}", f"2025-02-{n - 9:02}", "2025-03-01", n > 35)
+                             for n in range(10, 38)])
+        self.db.executescript("""
+            INSERT INTO journals VALUES(50,'Issue',5,21,'Closed update','2025-03-05','2025-03-05',NULL,0);
+            INSERT INTO settings VALUES('feeds_limit','1');
+        """)
+        url = "/issues/changes.atom?project_id=cookbook&status_id=*&page=2&per_page=1"
+        async with self._my_page_client() as client:
+            result = await client.get(url, headers=key)
+            self.assertEqual(200, result.status_code)
+            entries = ElementTree.fromstring(result.content).findall("{*}entry")
+            self.assertEqual(25, len(entries))
+            self.assertIn("Closed update", entries[0].findtext("{*}content"))
+            self.assertIn("Change 35", entries[1].findtext("{*}content"))
+            self.assertIn("Change 12", entries[-1].findtext("{*}content"))
+            self.assertNotIn("Change 36", result.text)
+            result = await client.get(url + "&q=Paint", headers=key)
+            self.assertNotIn("Closed update", result.text)
+            self.assertIn("Change 11", result.text)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :view_private_notes\n' WHERE id=9")
+            self.assertIn("Change 37", (await client.get(url, headers=key)).text)
+
     async def test_browser_issue_routes_and_session_expiration(self):
         password, (oauth, key) = self._browser_issue_login()
         path = "/issues"
