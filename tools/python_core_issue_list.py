@@ -92,7 +92,7 @@ def _column_picker(available, selected, *, include_id=True):
     return "".join(parts)
 
 
-def filter_controls(db, params, trackers):
+def filter_controls(db, params, trackers, *, editor=False):
     parts = []
     statuses = {"open": "Open", "*": "Any status", "closed": "Closed"}
     for row in _rows(db, "SELECT id,name FROM issue_statuses ORDER BY position,id", ()):
@@ -103,8 +103,9 @@ def filter_controls(db, params, trackers):
     label, maximum = "Subject", 128
     if "search_field" in params:
         label, maximum = "Search terms", 256
-        scopes = search_filters.LOCAL if params["project_scope"] in search_filters.LOCAL else search_filters.GLOBAL
-        parts.append(_select("project_scope", "Scope", scopes, params["project_scope"]))
+        if not editor:
+            scopes = search_filters.LOCAL if params["project_scope"] in search_filters.LOCAL else search_filters.GLOBAL
+            parts.append(_select("project_scope", "Scope", scopes, params["project_scope"]))
         parts.append(_select("search_field", "Search in", search_filters.TARGETS, params["search_field"]))
         parts.append(_select("match_words", "Match", search_filters.WORDS, params["match_words"]))
     parts.append(f'<label class="search">{label}<input type="search" name="q" maxlength="{maximum}" '
@@ -270,6 +271,8 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
         allowed = FILTERS | {"sort", "group_by", "default_columns", "query[name]", "query[description]",
                              "query[visibility]", "revision", "_method", "keep_definition"}
         repeated.add("query[role_ids][]")
+        if "project_values[]" in extra:
+            repeated.add("project_values[]")
     allowed.update(extra)
     if search:
         allowed.update(search_filters.FIELDS)
@@ -278,6 +281,8 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
     params = {}
     for name, value in pairs:
         if name in repeated:
+            if name == "project_values[]" and not value:
+                raise InvalidProjectQuery
             if value:
                 columns = params.setdefault(name, [])
                 if value in columns:

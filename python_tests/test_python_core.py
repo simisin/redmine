@@ -4586,6 +4586,148 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 fields[key] = form.split(marker)[1].split('"')[0]
         return fields
 
+    async def test_saved_project_filters_for_issues_and_time_entries(self):
+        self.db.executescript(TIME_ENTRIES + """
+            INSERT INTO enabled_modules(project_id,name) VALUES(6,'issue_tracking');
+            INSERT INTO settings VALUES('display_subprojects_issues','0');
+        """)
+        for kind, qid, root, child in (("issues", 1, [1, 5], 4), ("time_entries", 6, [1, 2], 3)):
+            path = f"/projects/1/{kind}.json"
+
+            async def ids(url):
+                result = await self.client.get(url)
+                self.assertEqual(200, result.status_code, url)
+                data = result.json()
+                self.assertEqual(len(data[kind]), data["total_count"])
+                return sorted(item["id"] for item in data[kind])
+
+            def store(field, operator, values, pid):
+                filters = f"---\n{field}:\n  :operator: '{operator}'\n  :values:\n"
+                filters += "".join(f"  - '{value}'\n" for value in values)
+                with self.db:
+                    self.db.execute("UPDATE queries SET filters=?,project_id=? WHERE id=?", (filters, pid, qid))
+
+            self.assertEqual(root, await ids(path + "?status_id=*" if kind == "issues" else path))
+            saved = path + f"?query_id={qid}"
+            for op, values, include in (("=", ["6"], True), ("!", ["6"], False), ("=", ["2", "4"], False),
+                                        ("!", ["2", "4"], True), ("*", [""], True), ("!*", [""], False)):
+                expected = sorted([*root, child]) if include else root
+                store("subproject_id", op, values, 1)
+                self.assertEqual(expected, await ids(saved))
+                direct = path + "?subproject_id=" + op + "%7C".join(values)
+                self.assertEqual(expected, await ids(direct + ("&status_id=*" if kind == "issues" else "")))
+            for bad in ("0", "-1", "6%7C", "!mine", "*6", "6%7Cfoo", "1" * 20):
+                self.assertEqual(400, (await self.client.get(path + "?subproject_id=" + bad)).status_code)
+            for values in (["0"], ["mine"], ["6", "bad"], ["6"] * 101):
+                store("subproject_id", "=", values, 1)
+                self.assertEqual(503, (await self.client.get(saved)).status_code)
+            global_url = f"/{kind}.json?query_id={qid}"
+            store("subproject_id", "=", ["6"], None)
+            self.assertEqual(503, (await self.client.get(global_url)).status_code)
+            store("project_id", "=", ["6", "2"], None)
+            self.assertEqual([child], await ids(global_url))
+            self.assertEqual([], await ids(saved))
+            store("project_id", "!", ["6", "4"], None)
+            self.assertEqual(root, await ids(global_url))
+            store("project_id", "!", ["bookmarks"], None)
+            self.assertEqual(await ids(f"/{kind}.json" + ("?status_id=*" if kind == "issues" else "")),
+                             await ids(global_url))
+
+    async def test_browser_queries_project_filter_edit_and_revocation(self):
+        password, _ = self._browser_search_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :view_time_entries\n' WHERE builtin=1;
+            UPDATE projects SET name='Child & <test>' WHERE id=6;
+            INSERT INTO settings VALUES('display_subprojects_issues','0');
+        """)
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_queries(browser_dashboard_mode="edit") as client:
+            await self._sign_in(client, password)
+            for time in (True, False):
+                path = "/projects/1/queries"
+                form = await client.get(path + "/new" + ("?type=TimeEntryQuery" if time else ""))
+                self.assertIn("Child &amp; &lt;test&gt;", form.text)
+                self.assertNotIn("Internal (#2)", form.text)
+                params = {"query[name]": "Filtered", "sort": "hours" if time else "id"}
+                if not time:
+                    params["status_id"] = "*"
+                data = params | self._query_form_fields(form) | {"project_scope": "include"}
+                if time:
+                    mixed = params | self._query_form_fields(form) | {"subproject_id": "6", "project_values[]": ["2"]}
+                    self.assertEqual(400, (await client.post(path, headers=origin, data=mixed)).status_code)
+                for extra in ({}, {"project_values[]": ["2"]}, {"project_values[]": ["6", "6"]},
+                              {"project_values[]": ["6", ""]},
+                              {"project_values[]": ["mine"]}, {"project_scope": "current", "project_values[]": ["6"]}):
+                    bad = await client.post(path, headers=origin, data=data | extra)
+                    self.assertEqual(400, bad.status_code)
+                created = await client.post(path, headers=origin, data=data | {"project_values[]": ["6"]})
+                self.assertEqual(302, created.status_code)
+                url = created.headers["location"]
+                qid = url.split("?query_id=")[1]
+                member = f"/queries/{qid}"
+                marker = "Nested" if time else 'id="issue-4"'
+                self.assertIn(marker, (await client.get(url)).text)
+                if time:
+                    report = f"/projects/1/time_entries/report.csv?query_id={qid}&criteria[]=project"
+                    csv = await client.get(report)
+                    self.assertEqual(200, csv.status_code)
+                    self.assertIn("Child & <test>", csv.text)
+                    self.assertIn("Cookbook", csv.text)
+                edit = await client.get(member + "/edit")
+                self.assertIn('name="project_values[]" value="6" checked', edit.text)
+                change = params | self._query_form_fields(edit)
+                self.assertEqual(400, (await client.post(member, headers=origin, data=change)).status_code)
+                change.update({"project_scope": "exclude", "project_values[]": ["6"]})
+                self.assertEqual(302, (await client.post(member, headers=origin, data=change)).status_code)
+                listing = await client.get(url)
+                self.assertEqual(200, listing.status_code)
+                self.assertNotIn(marker, listing.text)
+                if time:
+                    csv = await client.get(report)
+                    self.assertEqual(200, csv.status_code)
+                    self.assertNotIn("Child & <test>", csv.text)
+                    self.assertIn("Cookbook", csv.text)
+                self.assertIn("Test &amp; verify" if time else 'id="issue-1"', listing.text)
+            await self._dashboard_post(client, "add_block", {"block": "issuequery"})
+            await self._dashboard_post(client, "page", {"settings[issuequery][query_id]": qid})
+            dashboard = await client.get("/my/page")
+            self.assertIn("2 total", dashboard.text.split('id="block-issuequery"')[1].split("</section>")[0])
+            edit = await client.get(member + "/edit")
+            change.update(self._query_form_fields(edit))
+            self.db.executescript("DELETE FROM enabled_modules WHERE project_id=6 AND name='issue_tracking';")
+            self.assertEqual(409, (await client.post(member, headers=origin, data=change)).status_code)
+            restricted = await client.get(member + "/edit")
+            self.assertIn("keep_definition", self._query_form_fields(restricted))
+            self.assertNotIn("Child &amp;", restricted.text)
+
+    async def test_browser_saved_project_filters_mix_dynamic_and_numeric_choices(self):
+        password, _ = self._browser_search_login()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_queries(browser_project_mode="read", browser_search_mode="read") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/queries/new")
+            params = {"query[name]": "Selected", "project_scope": "include", "project_values[]": ["bookmarks", "1"],
+                      "status_id": "*", "sort": "id"}
+            saved = await client.post("/queries", headers=origin, data=self._query_form_fields(page) | params)
+            self.assertEqual(302, saved.status_code)
+            url = saved.headers["location"]
+
+            async def check(expected):
+                result = await client.get(url)
+                self.assertEqual(200, result.status_code)
+                self.assertEqual(expected, [n for n in range(1, 6) if f'id="issue-{n}"' in result.text])
+
+            await check([1, 3, 4, 5])
+            edit = "/queries/" + url.split("=")[1]
+            page = await client.get(edit + "/edit")
+            self.assertIn('name="project_values[]" value="bookmarks" checked', page.text)
+            params.update(search_field="any_searchable", match_words="all", q="needle")
+            updated = await client.post(edit, headers=origin, data=self._query_form_fields(page) | params)
+            self.assertEqual(302, updated.status_code)
+            await check([3, 4])
+            self.db.executescript("UPDATE user_preferences SET others='--- {}\n' WHERE user_id=21;")
+            await check([])
+
     async def test_browser_queries_modes_and_credential_boundaries(self):
         password, (oauth, key) = self._browser_query_login()
         path = "/projects/1/queries/new"

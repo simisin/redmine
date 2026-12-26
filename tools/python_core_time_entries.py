@@ -11,7 +11,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from python_catalog import LoginRequired, document
-from python_core_issues import Access, apply_subprojects, project_access, project_scope
+import python_core_project_filters as project_filters
+from python_core_issues import Access, project_access, project_scope
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, query_parameters,
     resource_snapshot, timestamp,
@@ -152,16 +153,13 @@ def _condition(field: str, op: str, values: list[str], args: list, uid: int | No
 
 
 def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access) -> str:
+    projects = {}
     if "query_id" in params:
         row = saved_query(db, "TimeEntryQuery", params["query_id"], project_id, access.caller, access.roles)
         filters = saved_filters(row["filters"], time_entries=True)
-        if filters.keys() - FILTERS - {"project_id", "subproject_id"}:
+        projects = project_filters.extract(filters, row["project_id"])
+        if filters.keys() - FILTERS:
             raise ValueError("Unsupported saved time entry filter")
-        if "subproject_id" in filters:
-            op, values = filters.pop("subproject_id")
-            if project_id is None or op not in ("*", "!*") or values != [""]:
-                raise ValueError("Unsupported saved subtree")
-            params = {**params, "subproject_id": op}
         for field, expression in filters.items():
             clauses.append(_condition(field, *expression, args, access.uid))
         group = _text(row["group_by"]) or None
@@ -183,7 +181,9 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
                 clauses.append(_condition(field, *expression, args, access.uid))
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
-    apply_subprojects(project_id, params, settings, clauses, args)
+    scope, owners = project_filters.conditions(db, access, project_id, params, settings, projects)
+    clauses.extend(scope)
+    args.extend(owners)
     return order
 
 

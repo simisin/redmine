@@ -4,6 +4,7 @@
 import json
 from html import escape
 
+import python_core_project_filters as project_filters
 from python_core_issue_columns import _preferences
 from python_core_issue_list import _column_picker, _select
 from python_core_projects import InvalidProjectQuery
@@ -22,14 +23,17 @@ SORT = {key + suffix: key.replace("_", " ").capitalize() + description
 GROUP_MENU = {"": "No grouping", **{k: k.replace("_", " ").capitalize() for k in sorted(GROUPS)}}
 
 
-def read_definition(row):
+def read_definition(row, *, browser):
     try:
         params = {"group_by": row["group_by"] or "", "sort": saved_sort(row["sort_criteria"], DEFAULT_SORT)}
         if row["options"] and row["options"].strip() != "--- {}":
             return None
         if "," not in params["sort"]:
             params["sort"] = params["sort"].removesuffix(":asc")
-        for key, (operator, values) in saved_filters(row["filters"], time_entries=True).items():
+        filters = saved_filters(row["filters"], time_entries=True)
+        if browser:
+            project_filters.restore(filters, params, row["project_id"])
+        for key, (operator, values) in filters.items():
             if key not in DIRECT or key in ("from", "to"):
                 return None
             if key == "spent_on" and operator == "*" and values == [""]:
@@ -104,13 +108,15 @@ def _definition(params, filters, selected, defaults):
     return text, sort, columns, params.get("group_by") or None
 
 
-def options(db, access, pid, params):
+def options(db, access, pid, params, *, projects):
     group = params.get("group_by", "")
     if group not in GROUP_MENU or params.get("default_columns", "1") != "1":
         raise InvalidProjectQuery
     order = params.get("sort", DEFAULT_SORT)
     _order(order, group, {})
     filters = _filters(params, pid, access.uid)
+    if projects is not None:
+        filters.update(projects)
     available, selected, _, defaults = choices(db, access, pid, params)
     controls = []
     for key, title in LABELS.items():
@@ -119,7 +125,7 @@ def options(db, access, pid, params):
                         f'value="{escape(params.get(key, ""))}"></label>')
     controls.append('<p>Use ~ for a comment containing text and | to separate IDs. '
                     'Leave the date filter empty when using From or To.</p>')
-    if pid:
+    if pid and projects is None:
         controls.append(_select("subproject_id", "Subprojects", {"": "Site default", "*": "Include", "!*": "Exclude"},
                                 params.get("subproject_id", "")))
     controls.append(_select("sort", "Sort by", SORT if order in SORT else {**SORT, order: order}, order))
