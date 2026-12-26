@@ -620,7 +620,7 @@ def _list_sizes(db):
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
-                issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None):
+                issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None, search=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     # Browser schedules can combine six list filters, the current author and four ranges.
@@ -680,7 +680,14 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 if selected:
                     # Carry the authorized ID to column selection, pagination and exports.
                     default_list["query_id"] = params["query_id"] = selected
-            apply_subprojects(project_id, params, settings, clauses, args)
+            if search is not None:
+                from python_core_search_filters import apply
+
+                if not session or not session.search or "query_id" in params:
+                    raise InvalidProjectQuery
+                apply(db, access, project_id, search, clauses, args)
+            else:
+                apply_subprojects(project_id, params, settings, clauses, args)
             if issue_ids:
                 clauses.append(f"i.id IN ({_marks(issue_ids)})")
                 args.extend(issue_ids)

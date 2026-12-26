@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode
 
 import python_core_issue_export as export
+import python_core_search_filters as search_filters
 from python_core_issue_columns import choices, table
 from python_core_issue_deletion import selected_ids
 from python_core_issue_form import destination_choices
@@ -99,7 +100,14 @@ def filter_controls(db, params, trackers):
     status = params.get("status_id", "open")
     if status not in statuses:
         raise InvalidProjectQuery
-    parts.append(f'<label class="search">Subject<input type="search" name="q" maxlength="128" '
+    label, maximum = "Subject", 128
+    if "search_field" in params:
+        label, maximum = "Search terms", 256
+        scopes = search_filters.LOCAL if params["project_scope"] in search_filters.LOCAL else search_filters.GLOBAL
+        parts.append(_select("project_scope", "Scope", scopes, params["project_scope"]))
+        parts.append(_select("search_field", "Search in", search_filters.TARGETS, params["search_field"]))
+        parts.append(_select("match_words", "Match", search_filters.WORDS, params["match_words"]))
+    parts.append(f'<label class="search">{label}<input type="search" name="q" maxlength="{maximum}" '
                  f'value="{escape(params.get("q", ""))}"></label>')
     parts.append(_select("status_id", "Status", statuses, status))
     priorities = _rows(db, "SELECT id,name FROM enumerations WHERE type='IssuePriority' ORDER BY position,id", ())
@@ -191,7 +199,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     schedules = session.schedules if session else "author_id" not in params
     if schedules and ("query_id" not in params or queries_enabled):
-        filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id", "author_id"}}
+        filters = {k: v for k, v in params.items() if k in FILTERS | search_filters.FIELDS | {"query_id", "issue_id", "author_id"}}
         if schedule_allowed(db, access, pid, "calendar"):
             suffix = "?" + escape(urlencode(filters)) if filters else ""
             parts.append(f'<a href="{base}/calendar{suffix}">Calendar</a>')
@@ -215,7 +223,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                              (params["query_id"],)).fetchone()
             if rights(db, access, row["project_id"], row)[0]:
                 parts.append(f'<a href="/queries/{params["query_id"]}/edit">Edit query</a>')
-        elif ("issue_id" not in params and rights(db, access, pid)[0]
+        elif ("issue_id" not in params and "search_field" not in params and rights(db, access, pid)[0]
               and (session or "author_id" not in params and params.get("sort", "id") in SORT)):
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
@@ -243,7 +251,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     return WikiDocument(content, "html", None, policy)
 
 
-def _parameters(query, *, form=False, fmt=None, extra=()):
+def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
     # Rails sends one c[] per column. Other parameters remain single-valued.
     if len(query) > (32768 if form else 8192):
         raise InvalidProjectQuery
@@ -263,6 +271,10 @@ def _parameters(query, *, form=False, fmt=None, extra=()):
                              "query[visibility]", "revision", "_method", "keep_definition"}
         repeated.add("query[role_ids][]")
     allowed.update(extra)
+    if search:
+        allowed.update(search_filters.FIELDS)
+        if any(k == "f[]" for k, _ in pairs):
+            pairs = search_filters.normalize(pairs)
     params = {}
     for name, value in pairs:
         if name in repeated:
@@ -282,12 +294,12 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
                     delete_enabled=False, downloads=False, session=None):
     fmt = route["format"]
-    params = _parameters(query, fmt=fmt, extra=("without_default", "author_id"))
+    params = _parameters(query, fmt=fmt, extra=("without_default", "author_id"), search=session and session.search)
     bypass = params.pop("without_default", None)
     reset = params.pop("set_filter", None)
     if bypass not in (None, "1") or reset not in (None, "1"):
         raise InvalidProjectQuery
-    selection = FILTERS | {"query_id", "issue_id", "author_id"}
+    selection = FILTERS | search_filters.FIELDS | {"query_id", "issue_id", "author_id"}
     explicit = params.keys() & selection
     csv_options = export.options(params) if fmt == "csv" else None
     title = params.pop("query_name", "").strip()
@@ -300,7 +312,8 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     if fmt in ("csv", "pdf"):
         table = read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
                             language, credential=credential, session=session, exporting=True, issue_ids=issue_ids,
-                            default_list=defaults, render_list=partial(export.snapshot, params=params, title=title))
+                            default_list=defaults, search=search_filters.filters(params),
+                            render_list=partial(export.snapshot, params=params, title=title))
         return export.document(table, fmt, csv_options)
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
@@ -308,13 +321,14 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                      thumbnails=thumbnails if downloads else None, session=session)
     return read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
                        language, credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults,
-                       session=session)
+                       session=session, search=search_filters.filters(params))
 
 
 def list_query(route, params, *, dashboard=False):
     if route["key"] and "project_id" in params:
         raise InvalidProjectQuery
     key = params.pop("project_id", route["key"])
+    search_filters.validate(params, key)
     if key == "":
         raise InvalidProjectQuery
     if "per_page" in params:
@@ -332,13 +346,16 @@ def list_query(route, params, *, dashboard=False):
     if (sort not in SORT and not (dashboard and valid_issue_order(sort))
             or params.get("author_id", "me") != "me" or params.get("watcher_id", "me") != "me"
             or params.get("assigned_to_id", "me") not in ("me", "*", "!*")
-            or len(params.get("q", "")) > 128):
+            or len(params.get("q", "")) > (256 if "search_field" in params else 128)):
         raise InvalidProjectQuery
     api = params.copy()
     api.pop("c[]", None)
     # A full selection of 100 IDs can exceed the API query budget even before filtering.
     issue_ids = selected_ids({"ids": api.pop("issue_id").split(",")}) if "issue_id" in api else ()
     subject = api.pop("q", "").strip()
-    if subject:
+    if "search_field" in params:
+        for name in search_filters.FIELDS:
+            del api[name]
+    elif subject:
         api["subject"] = subject
     return key, urlencode(api).encode(), issue_ids

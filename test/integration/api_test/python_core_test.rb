@@ -5242,6 +5242,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native browser autocomplete matches Rails issue and wiki suggestions' do
+    log_user('jsmith', 'jsmith')
+    paths = %w[/issues/auto_complete /issues/auto_complete?term=ReCiPe&project_id=ecookbook
+               /issues/auto_complete?project_id=ecookbook&scope=all&q=%2313
+               /issues/auto_complete?project_id=subproject1&scope=hierarchy&status=o&issue_id=13
+               /wiki_pages/auto_complete?project_id=ecookbook /wiki_pages/auto_complete?project_id=1&q=wiki]
+    paths.zip(browser_reads(paths)).each do |path, result|
+      get path
+      assert_response :success
+      assert_equal 200, result['status'], path
+      assert_equal response.parsed_body, result['suggestions'], path
+    end
+  end
+
+  test 'native browser search opens Rails issue filters for full text and subject matches' do
+    log_user('jsmith', 'jsmith')
+    paths = %w[/search?q=recipe&issues=1 /projects/ecookbook/search?q=recipe&issues=1&titles_only=1
+               /projects/ecookbook/search?q=recipe&issues=1&scope=subprojects&open_issues=1]
+    targets = paths.zip(browser_reads(paths)).map do |path, result|
+      get path
+      assert_response :success
+      rails = css_select('a.icon-list').find {|a| a['href'].include?('set_filter=1')}
+      assert rails, path
+      native = Nokogiri::HTML(result['search_html']).at_css('a[href*="set_filter=1"]')
+      assert native, path
+      assert_equal Rack::Utils.parse_nested_query(URI.parse(rails['href']).query),
+                   Rack::Utils.parse_nested_query(URI.parse(native['href']).query), path
+      rails['href']
+    end
+    targets.zip(browser_issue_pages(targets)).each do |path, native|
+      get path
+      assert_response :success
+      expected = css_select('tr.issue').map {|row| row['id']}.sort
+      assert_not_empty expected, path
+      assert_equal expected, native.css('tr.ticket').map {|row| row['id']}.sort, path
+    end
+  end
+
   test 'native search matches Rails tokenization, associations and project scope' do
     assert_catalog_parity(
       %w[/search.json /search.xml /search.json?q=3 /search.xml?q=abcxyz /search.json?q=recipe
@@ -9546,7 +9584,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               "/relations" in path or path.startswith(("/issues/", "/issues.")) and (method in ("PUT", "PATCH", "DELETE") or path.endswith(("/edit", "/bulk_update")))
               for (method, _), path in zip(writes, sys.argv[7:])
           )
-          wiki = writes and any("/wiki/" in path for path in sys.argv[7:])
+          wiki = writes and any("/wiki/" in path or path.startswith("/wiki_pages/auto_complete") for path in sys.argv[7:])
           if writes and "/projects/ecookbook/copy" in sys.argv[7:]:
               python_core_issue_mail.initialize(database)
               python_core_wiki_mail.initialize(database)
@@ -9816,6 +9854,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if "/memberships" in path and path.endswith(("/new", "/edit")) and result["status"] == 200:
                   result["member_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
+              if browser and path.endswith("/auto_complete") and result["status"] == 200:
+                  result["suggestions"] = json.loads(response)
               if browser and path.endswith("/search") and result["status"] == 200:
                   result["search_html"] = response.decode()
               if browser and wiki:
