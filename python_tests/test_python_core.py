@@ -12933,6 +12933,183 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return oauth, key
 
+    def _journal_login(self):
+        result = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :edit_own_issue_notes\n- :set_notes_private\n' WHERE id=9;
+            INSERT INTO journals VALUES(6,'Issue',1,23,'Other','2025-01-07','2025-01-07',NULL,0),
+                (7,'Issue',2,21,'Hidden','2025-01-08','2025-01-08',NULL,0),
+                (8,'Other',1,21,'Unrelated','2025-01-09','2025-01-09',NULL,0);
+        """)
+        return result
+
+    async def test_browser_journal_visibility_and_modes(self):
+        password, (_, key) = self._journal_login()
+        with self.assertRaises(ValueError):
+            self._browser(browser_journal_mode="edit")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read", browser_journal_mode="read")
+        for mode in ("off", "edit"):
+            async with self._browser(browser_issue_mode="read", browser_journal_mode=mode) as client:
+                url = "/journals/1/edit"
+                if mode == "edit":
+                    self.assertEqual("/login", (await client.get(url)).headers["location"])
+                await self._sign_in(client, password)
+                history = await client.get("/issues/1")
+                self.assertEqual(200, history.status_code)
+                if mode == "off":
+                    self.assertNotIn("Edit note", history.text)
+                    self.assertEqual(404, (await client.get(url)).status_code)
+                    self.assertEqual(404, (await client.post("/journals/1")).status_code)
+                    continue
+                self.assertIn('href="/journals/1/edit"', history.text)
+                self.assertIn('href="/journals/2/edit"', history.text)
+                self.assertNotIn('href="/journals/4/edit"', history.text)
+                self.assertNotIn('href="/journals/6/edit"', history.text)
+                self.assertEqual(200, (await client.head(url)).status_code)
+                self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+                self.assertEqual(405, (await client.get("/journals/1")).status_code)
+                self.assertEqual(405, (await client.post(url)).status_code)
+                self.assertEqual(400, (await client.get(url + "?issue=1")).status_code)
+                for jid, code in [(2, 200), (5, 404), (6, 403), (7, 404), (8, 404), (99, 404)]:
+                    response = await client.get(f"/journals/{jid}/edit")
+                    self.assertEqual(code, response.status_code, jid)
+                    self.assertNotIn("Restricted note", response.text)
+                self.db.executescript("UPDATE projects SET status=5 WHERE id=1;")
+                self.assertEqual(403, (await client.get(url)).status_code)
+                self.assertNotIn("Edit note", (await client.get("/issues/1")).text)
+
+    async def test_browser_journal_save_privacy_clear_and_stale_forms(self):
+        password, _ = self._journal_login()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE journals SET notes='</textarea><b>Text</b>' WHERE id=1;
+        """)
+        origin = {"Origin": "https://redmine.example"}
+        url = "/journals/1"
+        async with self._browser(browser_issue_mode="read", browser_journal_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get(url + "/edit")
+            self.assertIn("&lt;/textarea&gt;&lt;b&gt;", page.text)
+            self.assertIn("form-action 'self'", page.headers["content-security-policy"])
+            fields = self._issue_action_form(page, url)
+            data = fields | {"journal[notes]": "Updated & visible", "journal[private_notes]": "1"}
+            for headers in ({}, {"Origin": "https://other.example"}, origin | {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.post(url, data=data, headers=headers)).status_code)
+            self.assertEqual(403, (await client.post("/journals/2", data=data, headers=origin)).status_code)
+            for bad in ({"journal[notes]": ["A", "B"]}, {"journal[private_notes]": "3"}, {"id": "2"}):
+                self.assertEqual(400, (await client.post(url, data=data | bad, headers=origin)).status_code)
+            self.assertEqual(400, (await client.post(url, data=fields, headers=origin)).status_code)
+            result = await client.post(url, data=data, headers=origin)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/issues/1#change-1", result.headers["location"])
+            self.assertIn("Updated &amp; visible", (await client.get("/issues/1")).text)
+            self.assertEqual(409, (await client.post(url, data=data, headers=origin)).status_code)
+            page = await client.get(url + "/edit")
+            self.assertIn('value="1" selected>Private', page.text)
+            fields = self._issue_action_form(page, url)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :edit_own_issue_notes\n' WHERE id=9;")
+            self.assertEqual(409, (await client.post(url, headers=origin, data=data | fields)).status_code)
+            page = await client.get(url + "/edit")
+            self.assertNotIn("journal[private_notes]", page.text)
+            fields = self._issue_action_form(page, url)
+            self.assertEqual(400, (await client.post(url, data=data | fields, headers=origin)).status_code)
+            fields["journal[notes]"] = ""
+            self.assertEqual(302, (await client.post(url, data=fields, headers=origin)).status_code)
+            self.assertNotIn('href="/journals/1/edit"', (await client.get("/issues/1")).text)
+            self.assertEqual(("", 1, 21), self.db.execute(
+                "SELECT notes,private_notes,updated_by_id FROM journals WHERE id=1").fetchone())
+            self.assertEqual(3, self.db.execute("SELECT count(*) FROM journal_details WHERE journal_id=1").fetchone()[0])
+
+    async def test_browser_journal_unicode_and_encoded_newlines(self):
+        password, _ = self._journal_login()
+        url = "/journals/1"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read", browser_journal_mode="edit") as client:
+            await self._sign_in(client, password)
+            for text in ("\u8a18" * 16384, "\r\n" * 49151 + "x"):
+                fields = self._issue_action_form(await client.get(url + "/edit"), url)
+                data = fields | {"journal[notes]": text, "journal[private_notes]": "0"}
+                response = await client.post(url, headers=origin, data=data)
+                self.assertEqual(302, response.status_code)
+                saved = self.db.execute("SELECT notes FROM journals WHERE id=1").fetchone()[0]
+                self.assertEqual(text.replace("\r\n", "\n"), saved)
+
+    async def test_browser_journal_rechecks_access_and_rejects_expired_sessions(self):
+        password, _ = self._journal_login()
+        url = "/journals/2"
+        async with self._browser(browser_issue_mode="read", browser_journal_mode="edit") as client:
+            await self._sign_in(client, password)
+            fields = self._issue_action_form(await client.get(url + "/edit"), url)
+            fields.update({"journal[notes]": "Must not save", "journal[private_notes]": "0"})
+            origin = {"Origin": "https://redmine.example"}
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(url, data=fields, headers=origin)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual("/login", (await client.post(url, data=fields, headers=origin)).headers["location"])
+            self.assertEqual(("Private note", 1), self.db.execute(
+                "SELECT notes,private_notes FROM journals WHERE id=2").fetchone())
+
+    async def test_journal_api_permissions_formats_and_author_attribution(self):
+        _, (oauth, key) = self._journal_login()
+        url = "/journals/6.json"
+        data = {"journal": {"notes": "Revised", "private_notes": True}}
+        async with self._account_client(journal_write_mode="oauth+api-key", issue_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.put(url, headers=key, json=data)).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :edit_issue_notes\n' WHERE id=9;")
+            self.assertEqual(404, (await client.put("/journals/5.json", headers=key, json=data)).status_code)
+            self.assertEqual(403, (await client.put(url, headers=oauth, json=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='edit_issue_notes';")
+            self.assertEqual(404, (await client.put(url, headers=oauth, json=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues edit_issue_notes';")
+            self.assertEqual(204, (await client.patch(url, headers=oauth, json=data)).status_code)
+            state = "SELECT notes,private_notes,user_id,updated_by_id FROM journals WHERE id=6"
+            self.assertEqual(("Revised", 0, 23, 21), self.db.execute(state).fetchone())
+            xml = '<journal><notes>New &amp; private</notes><private_notes type="boolean">true</private_notes></journal>'
+            result = await client.put("/journals/6.xml", headers=key | {"content-type": "application/xml"}, content=xml)
+            self.assertEqual((204, b""), (result.status_code, result.content))
+            self.assertEqual(("New & private", 1, 23, 21), self.db.execute(state).fetchone())
+            self.assertEqual(404, (await client.patch(url, headers=key, json=data)).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :view_private_notes\n' WHERE id=9;")
+            notes = "z" * 49152
+            self.assertEqual(204, (await client.put(url, headers=key, data={"journal[notes]": notes})).status_code)
+            detail = await client.get("/issues/1.json?include=journals", headers=key)
+            self.assertIn(notes, detail.text)
+            self.assertEqual(204, (await client.put(url, headers=key, json={"journal": {"notes": ""}})).status_code)
+            self.assertEqual(("", 1, 23, 21), self.db.execute(state).fetchone())
+
+    async def test_journal_api_boundaries_and_write_rollback(self):
+        _, (oauth, key) = self._journal_login()
+        path = "/journals/1.json"
+        data = {"journal": {"notes": "Change"}}
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.put(path, headers=key, json=data)).status_code)
+        async with self._account_client(journal_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.put(path, headers=key, json=data)).status_code)
+        async with self._account_client(journal_write_mode="oauth+api-key") as client:
+            self.assertEqual(401, (await client.put(path, json=data)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual(400, (await client.put(path + "?id=2", headers=key, json=data)).status_code)
+            for attrs in ({}, {"user_id": 21}, {"notes": ["value"]}, {"notes": "\0"}, {"notes": "x" * 49153}):
+                self.assertEqual(400, (await client.put(path, headers=key, json={"journal": attrs})).status_code)
+            self.db.executescript("""
+                CREATE TRIGGER change_author AFTER UPDATE ON journals BEGIN UPDATE journals SET user_id=23; END;
+            """)
+            self.assertEqual(503, (await client.put(path, headers=key, json=data)).status_code)
+            self.assertEqual(("Public", 21), self.db.execute("SELECT notes,user_id FROM journals WHERE id=1").fetchone())
+
+    async def test_journal_edit_suppresses_pending_update_mail(self):
+        _, key, _ = self._update_credentials()
+        self.db.executescript("UPDATE roles SET permissions=permissions || '- :edit_own_issue_notes\n' WHERE id=9;")
+        async with self._account_client(issue_update_mode="oauth+api-key", journal_write_mode="oauth+api-key") as client:
+            data = {"issue": {"notes": "Original note"}}
+            self.assertEqual(204, (await client.put("/issues/1.json", headers=key, json=data)).status_code)
+            data = {"journal": {"notes": "Replacement"}}
+            self.assertEqual(204, (await client.patch("/journals/5.json", headers=key, json=data)).status_code)
+            self.assertEqual((1, None), issue_mail.updates.claim(self.path))
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone()[0])
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+
     def _browser_watcher_login(self):
         credentials = self._browser_issue_login()
         self.db.executescript("""
@@ -12946,7 +13123,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
-    def _watcher_form(self, response, action):
+    def _issue_action_form(self, response, action):
         self.assertEqual(200, response.status_code)
         form = response.text.split(f'<form method="post" action="{action}">')[1].split("</form>")[0]
         keys = ["revision", "authenticity_token"]
@@ -13001,12 +13178,12 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(text, editor.text)
             self.assertEqual(403, (await client.get(url + "?q=team")).status_code)
             me = url + "/me"
-            fields = self._watcher_form(editor, me)
+            fields = self._issue_action_form(editor, me)
             self.assertEqual("delete", fields["_method"])
             self.assertEqual(302, (await client.post(me, headers=origin, data=fields)).status_code)
             self.assertEqual([("Issue", 1, 22), ("Message", 1, 21)], self._watchers())
             self.assertEqual(409, (await client.post(me, headers=origin, data=fields)).status_code)
-            fields = self._watcher_form(await client.get(url), me)
+            fields = self._issue_action_form(await client.get(url), me)
             self.assertNotIn("_method", fields)
             result = await client.post(me, headers=origin, data=fields)
             self.assertEqual("/issues/1#watchers", result.headers["location"])
@@ -13024,8 +13201,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Other User", (await client.get(url + "?q=User+Other")).text)
             for term in ("Locked", "%25", "example.test"):
                 self.assertNotIn('class="choice"', (await client.get(url + "?q=" + term)).text)
-            fields = self._watcher_form(editor, url)
-            old = self._watcher_form(editor, url + "/22")
+            fields = self._issue_action_form(editor, url)
+            old = self._issue_action_form(editor, url + "/22")
             self.assertEqual(422, (await client.post(url, headers=origin, data=fields)).status_code)
             data = fields | {"watcher[user_ids][]": ["23", "25", "25"]}
             added = await client.post(url, headers=origin, data=data)
@@ -13035,10 +13212,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE users SET status=3 WHERE id=23")
             updated = await client.get(url)
             self.assertIn("Cannot view this issue", updated.text)
-            fields = self._watcher_form(updated, url + "/23")
+            fields = self._issue_action_form(updated, url + "/23")
             self.assertEqual(302, (await client.post(url + "/23", headers=origin, data=fields)).status_code)
             self.assertNotIn(("Issue", 1, 23), self._watchers())
-            fields = self._watcher_form(await client.get(url), url + "/22")
+            fields = self._issue_action_form(await client.get(url), url + "/22")
             self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :view_issue_watchers\n' WHERE id=9")
             self.assertEqual(403, (await client.post(url + "/22", headers=origin, data=fields)).status_code)
             self.assertNotIn("Remove", (await client.get(url)).text)
@@ -13055,7 +13232,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Current watchers", page.text)
             self.db.executescript("DELETE FROM watchers WHERE user_id=22")
             self.assertEqual(page.text, (await client.get(url + "?q=QA")).text)
-            data = self._watcher_form(page, url) | {"watcher[user_ids][]": "22"}
+            data = self._issue_action_form(page, url) | {"watcher[user_ids][]": "22"}
             for _ in range(2):
                 result = await client.post(url, headers={"Origin": "https://redmine.example"}, data=data)
                 self.assertEqual(302, result.status_code)
@@ -13078,7 +13255,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             second = await client.get(url + "?q=Team&offset=100")
             self.assertIn("?q=Team&amp;offset=0", second.text)
             self.assertIn('value="455"', second.text)
-            data = self._watcher_form(second, url) | {"watcher[user_ids][]": ["454", "455"]}
+            data = self._issue_action_form(second, url) | {"watcher[user_ids][]": ["454", "455"]}
             self.assertEqual(302, (await client.post(url, headers=origin, data=data)).status_code)
             self.assertIn("Next watchers", (await client.get("/issues/1")).text)
             detail = await client.get("/issues/1?watcher_page=3")
@@ -13090,7 +13267,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Previous watchers", editor.text)
             self.assertNotIn("Next watchers", editor.text)
             action = url + "/455"
-            remove = self._watcher_form(editor, action)
+            remove = self._issue_action_form(editor, action)
             self.assertEqual("3", remove["watcher_page"])
             altered = dict(remove, watcher_page="1")
             self.assertEqual(409, (await client.post(action, headers=origin, data=altered)).status_code)
@@ -13107,7 +13284,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         async with self._browser(browser_issue_mode="read", browser_watcher_mode="edit") as client:
             await self._sign_in(client, password)
             old = self._watchers()
-            fields = self._watcher_form(await client.get(url), url)
+            fields = self._issue_action_form(await client.get(url), url)
             data = fields | {key: ["23", "25"]}
             for headers in ({}, {"Origin": "https://other.example"}, origin | {"Sec-Fetch-Site": "cross-site"}):
                 self.assertEqual(403, (await client.post(url, headers=headers, data=data)).status_code)

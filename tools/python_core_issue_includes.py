@@ -286,7 +286,7 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
         ORDER BY created_on, id
     """, (item["id"], can_read_private, access.uid))
     details = _journal_details(db, access, roles, journals, extended_prose=numbered)
-    journals = [r for r in journals if (issue_prose(r["notes"], numbered) or "").strip() or details[r["id"]]]
+    journals = [r for r in journals if (issue_prose(r["notes"], True) or "").strip() or details[r["id"]]]
     users = resolve({_id(r[k]) for r in journals for k in ("user_id", "updated_by_id") if r[k]})
     item["journals"] = []
     for row in journals:

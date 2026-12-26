@@ -76,6 +76,7 @@ from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_browser_relations import RELATION_FORM
 from python_core_browser_watchers import WATCHER_FORM
+from python_core_journal_editor import JOURNAL_API, JOURNAL_FORM, JOURNAL_LIMIT, update_journal
 from python_core_relation_writes import change_relation
 from python_core_autocomplete import AUTOCOMPLETE, suggestions
 from python_core_browser_search import BROWSER_SEARCH, browser_search_page
@@ -149,6 +150,7 @@ class PythonCore:
                  registry: Path | None = None, mirror_root: Path | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_gantt_preference_mode: str = "off", browser_relation_mode: str = "off",
+                 browser_journal_mode: str = "off", journal_write_mode: str = "off",
                  browser_watcher_mode: str = "off", browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
@@ -192,7 +194,7 @@ class PythonCore:
                  wiki_mode, wiki_write_mode, wiki_action_mode, forum_mode, forum_write_mode,
                  news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_bulk_mode, user_import_mode,
-                 custom_field_mode, profile_mode, watcher_mode,
+                 custom_field_mode, profile_mode, watcher_mode, journal_write_mode,
                  category_write_mode, version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode,
                  group_write_mode, project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
                  file_write_mode, document_attachment_mode, news_comment_mode)
@@ -262,6 +264,10 @@ class PythonCore:
         if browser_watcher_mode != "off" and not self.browser_issues:
             raise ValueError("Browser watchers require browser issue reads")
         self.browser_watcher_mode = browser_watcher_mode
+        if browser_journal_mode not in ("off", "edit") or browser_journal_mode == "edit" and not self.browser_issues:
+            raise ValueError("Browser journal editing requires browser issue reads")
+        self.browser_journals = browser_journal_mode == "edit"
+        self.journal_write_mode = journal_write_mode
         if browser_relation_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser relation mode")
         if browser_relation_mode != "off" and not self.browser_issues:
@@ -458,6 +464,8 @@ class PythonCore:
         user = USER_PATH.fullmatch(path)
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        journal_form = JOURNAL_FORM.fullmatch(path) if self.browser_journals and not header_auth else None
+        journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
         watcher_form = WATCHER_FORM.fullmatch(path) if self.browser_watcher_mode == "edit" and not header_auth else None
         relation_form = RELATION_FORM.fullmatch(path) if self.browser_relation_mode == "edit" and not header_auth else None
         use_projects = bool(self.browser_projects) and not header_auth
@@ -638,7 +646,9 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or watcher_form or relation_form or search_page or autocomplete or browser_upload or wiki_stream or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (browser or journal or journal_form or watcher_form or relation_form or search_page or autocomplete
+                   or browser_upload or wiki_stream or related or repository or project or action or resource or queries
+                   or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
                    or document_upload or comment or wiki_admin or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
@@ -652,7 +662,7 @@ class PythonCore:
             self.browser_schedules or reader in (read_issue_list, read_issue_view)
         )
         browser_form = issue_form if session_issues and path != "/issues" else None
-        browser_route = (watcher_form or relation_form or browser_gantt_save or browser_agile or browser_form
+        browser_route = (journal_form or watcher_form or relation_form or browser_gantt_save or browser_agile or browser_form
                          or (linked if browser_issue else None))
         if browser_issue and not browser_form and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
@@ -710,7 +720,11 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if watcher_form:
+        if journal_form:
+            allowed = ("GET", "HEAD") if journal_form["edit"] else ("POST",)
+        elif journal:
+            allowed = ("PUT", "PATCH")
+        elif watcher_form:
             allowed = ("POST",) if watcher_form["user"] else ("GET", "HEAD", "POST")
         elif relation_form:
             allowed = ("POST",) if relation_form["id"] else ("GET", "HEAD", "POST")
@@ -862,19 +876,22 @@ class PythonCore:
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or (method == "DELETE" and not (emails or query_form or delete_form or time_page or admin_page))
-        editing = browser or emails or account_edit or editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard or admin_page
+        editing = (journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
+                   or bulk or delete_form or menu or time_page or wizard or admin_page)
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if streaming else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
             limit = WORKFLOW_LIMIT if workflow_page or field_page else EDIT_LIMIT if editing else WRITE_LIMIT
-            if browser_agile or browser and path != "/my/account" or emails or account and method == "PUT":
+            if journal or journal_form:
+                limit = JOURNAL_LIMIT
+            elif browser_agile or browser and path != "/my/account" or emails or account and method == "PUT":
                 limit = WRITE_LIMIT
             if not streaming and (length > limit
                                or not length and not (optional_body or admin_page)):
                 return await respond(400)
-        if (scope.get("query_string") and (browser or not dynamic or fields or watcher or download)) or any(
+        if (scope.get("query_string") and (browser or not dynamic or fields or journal or journal_form or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
             for key, value in headers
         ):
@@ -1016,6 +1033,8 @@ class PythonCore:
                     mode = self.wiki_mode
                 elif download:
                     mode = self.download_mode
+                elif journal:
+                    mode = self.journal_write_mode
                 elif watcher:
                     mode = self.watcher_mode
                 elif resource_write:
@@ -1178,6 +1197,7 @@ class PythonCore:
                             self.browser_agile_mode, self.browser_writes, method, bytes(payload), self.files, self.thumbnails,
                             repository_enabled=use_repository, gantt_preferences=self.browser_gantt_preferences,
                             relation_mode=self.browser_relation_mode, watcher_mode=self.browser_watcher_mode,
+                            journal_edits=self.browser_journals,
                         )
                         return await respond(status, content, extra)
                     if browser:
@@ -1443,6 +1463,11 @@ class PythonCore:
                         return await asyncio.to_thread(
                             prepare_download, self.database, self.files, download, method, credential, headers, session=session,
                         )
+                    if journal:
+                        status = await asyncio.to_thread(
+                            update_journal, self.database, journal, credential, headers, bytes(payload),
+                        )
+                        return await respond(status)
                     if watcher:
                         status = await asyncio.to_thread(
                             change_watchers, self.database, watcher, credential, headers, bytes(payload),
@@ -1676,6 +1701,8 @@ def create_app() -> PythonCore:
         browser_query_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE", "off"),
         browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
+        browser_journal_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_JOURNAL_MODE", "off"),
+        journal_write_mode=os.environ.get("REDMINE_PYTHON_CORE_JOURNAL_WRITE_MODE", "off"),
         browser_watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WATCHER_MODE", "off"),
         browser_relation_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_RELATION_MODE", "off"),
         browser_gantt_preference_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GANTT_PREFERENCE_MODE", "off"),

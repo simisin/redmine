@@ -4626,6 +4626,36 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'journal edits match Rails for private notes, blank text and authorship' do
+    https!
+    issue = Issue.generate!(:project => Project.find(1))
+    journal = Journal.create!(:journalized => issue, :user => User.find(2), :notes => 'Initial')
+    path = "/journals/#{journal.id}"
+    sql = "SELECT notes, private_notes, user_id, updated_by_id FROM journals WHERE id=#{journal.id}"
+    changes = [['Edited & private', '1'], ['Public again', '0'], ['', '0']]
+    forms = changes.map do |notes, private_notes|
+      ["#{path}/edit", path, {'journal[notes]' => notes, 'journal[private_notes]' => private_notes}]
+    end
+    browser = browser_form_changes(forms, [sql], :login => 'admin')
+    headers = {'X-Redmine-API-Key' => User.find(1).api_key}
+    writes = changes.map {|text, flag| ['PUT', {:journal => {:notes => text, :private_notes => flag}}]}
+    paths = ["#{path}.json", "#{path}.xml", "#{path}.json"]
+    api = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => [sql])
+    writes.each_with_index do |(_, body), index|
+      put paths[index], :params => body.to_json, :headers => headers.merge('CONTENT_TYPE' => 'application/json')
+      assert_response :no_content
+      assert_equal 302, browser[index]['status']
+      assert_equal response.status, api[index]['status']
+      expected = ActiveRecord::Base.connection.select_rows(sql)
+      assert_equal expected, browser[index]['stored_state'].first
+      assert_equal expected, api[index]['stored_state'].first
+    end
+    assert_equal '', journal.reload.notes
+  ensure
+    https!(false)
+    issue&.reload&.destroy!
+  end
+
   test 'browser issue watcher additions and removals match Rails for users and groups' do
     user = User.generate!
     group = Group.generate!
@@ -9796,6 +9826,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_gantt_preference_mode="edit" if browser else "off",
                            browser_relation_mode="edit" if browser else "off",
+                           browser_journal_mode="edit" if browser else "off", journal_write_mode=mode,
                            browser_watcher_mode="edit" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
                            browser_issue_write_mode="create+update" if browser and (creation or updating) else "off",
@@ -9852,7 +9883,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               body, media = json.dumps(params).encode(), b"application/json"
                       elif browser:
                           form = response.decode()
-                          if path == "/projects" or path.endswith(("/bookmark", "/activity")):
+                          if path == "/projects" or path.startswith("/journals/") or path.endswith(("/bookmark", "/activity")):
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
                           elif "/wiki/" in path:
