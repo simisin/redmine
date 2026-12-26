@@ -36,35 +36,39 @@ def _binding(path, root):
     return (str(path), *_owned(path.stat()), str(root), *_owned(root.stat()))
 
 
+def _create_schema(db):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS python_attachment_storage(
+            id INTEGER PRIMARY KEY CHECK(id=1), db_path TEXT, db_device INTEGER, db_inode INTEGER,
+            root TEXT, device INTEGER, inode INTEGER)
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS python_attachment_removals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, disk_directory TEXT NOT NULL, disk_filename TEXT NOT NULL,
+            digest TEXT NOT NULL, filesize INTEGER NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
+            changed_ns INTEGER NOT NULL, UNIQUE(disk_directory,disk_filename))
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS python_file_notifications(
+            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, version_id INTEGER,
+            author_id INTEGER NOT NULL, attachments TEXT NOT NULL, user_id INTEGER NOT NULL,
+            address_id INTEGER NOT NULL, address TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE,
+            state TEXT NOT NULL DEFAULT 'pending', created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            sent_on TEXT)
+    """)
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS python_file_notifications_pending ON python_file_notifications(id)
+        WHERE state='pending'
+    """)
+
+
 def initialize(path, root):
     _sqlite_file(path)
     binding = _binding(path, root)
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_attachment_storage(
-                id INTEGER PRIMARY KEY CHECK(id=1), db_path TEXT, db_device INTEGER, db_inode INTEGER,
-                root TEXT, device INTEGER, inode INTEGER)
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_attachment_removals(
-                id INTEGER PRIMARY KEY AUTOINCREMENT, disk_directory TEXT NOT NULL, disk_filename TEXT NOT NULL,
-                digest TEXT NOT NULL, filesize INTEGER NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
-                changed_ns INTEGER NOT NULL, UNIQUE(disk_directory,disk_filename))
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_file_notifications(
-                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, version_id INTEGER,
-                author_id INTEGER NOT NULL, attachments TEXT NOT NULL, user_id INTEGER NOT NULL,
-                address_id INTEGER NOT NULL, address TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE,
-                state TEXT NOT NULL DEFAULT 'pending', created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                sent_on TEXT)
-        """)
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_file_notifications_pending ON python_file_notifications(id)
-            WHERE state='pending'
-        """)
+        _create_schema(db)
         inserted = db.execute("INSERT OR IGNORE INTO python_attachment_storage VALUES(1,?,?,?,?,?,?)", binding)
         if inserted.rowcount:
             with _directory(root, binding[-2:], "") as parent:
@@ -131,8 +135,18 @@ def _identity(info):
 
 
 def _inspect(parent, name, size, digest, *, data=None, collect=None):
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("Unsupported attachment metadata")
+    identity, actual = _stream(parent, name, size, data=data, collect=collect)
+    if actual != digest:
+        raise ValueError("Attachment digest or identity changed")
+    return identity
+
+
+def _stream(parent, name, size, *, data=None, collect=None):
+    """Stream a stable file. Callers must verify the returned SHA-256 before using collected bytes."""
     if (not isinstance(name, str) or not DISK_NAME.fullmatch(name) or type(size) is not int
-            or not 0 <= size <= MAX_UPLOAD or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
+            or not 0 <= size <= MAX_UPLOAD):
         raise ValueError("Unsupported attachment metadata")
     identity = _identity(os.stat(name, dir_fd=parent, follow_symlinks=False))
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -149,9 +163,10 @@ def _inspect(parent, name, size, digest, *, data=None, collect=None):
             if collect is not None:
                 collect(offset, chunk)
             offset += len(chunk)
-        if offset != size or sha.hexdigest() != digest or _identity(os.fstat(fd)) != identity:
+        if (offset != size or _identity(os.fstat(fd)) != identity
+                or _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity):
             raise ValueError("Attachment digest or identity changed")
-    return identity
+    return identity, sha.hexdigest()
 
 
 def _unlink(parent, name, expected):
