@@ -10,6 +10,7 @@ from functools import partial
 from html import escape
 from urllib.parse import urlencode
 
+import python_core_search_filters as search_filters
 from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
 from python_core_gantt_query import RANGE_INPUTS, extract_ranges, schedule_controls, with_ranges
@@ -140,7 +141,7 @@ def _issue(row, pid, people, start, due, day, repeated, base):
             f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}/calendar">⋯</a></article>')
 
 
-def _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled, menu_base):
+def _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled, menu_base, params):
     first, last = days[0].isoformat(), days[-1].isoformat()
     events = defaultdict(list)
     size = 0
@@ -173,7 +174,10 @@ def _events(db, access, pid, settings, clauses, args, days, language, roadmap_en
             count += 1
 
     scope, owners = [f"p.id IN ({_marks(access.trackers)})"], list(access.trackers)
-    apply_subprojects(pid, {}, settings, scope, owners)
+    if "search_field" in params:
+        search_filters.restrict_projects(db, access, pid, params, scope, owners)
+    else:
+        apply_subprojects(pid, {}, settings, scope, owners)
     versions = db.execute("SELECT v.id,v.name,v.project_id,v.effective_date,p.name AS project_name "
                           "FROM versions v JOIN projects p ON p.id=v.project_id WHERE " + " AND ".join(scope) +
                           " AND v.effective_date BETWEEN ? AND ? ORDER BY v.id", (*owners, first, last))
@@ -230,7 +234,7 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and schedule_allowed(db, access, scope, "calendar"):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?calendar=1">Edit query</a>')
-        elif "issue_id" not in params and rights(db, access, pid)[0]:
+        elif "issue_id" not in params and "search_field" not in params and rights(db, access, pid)[0]:
             new = f"/projects/{pid}/queries/new" if pid else "/queries/new"
             save = f'<button type="submit" name="calendar" value="1" formaction="{new}">Save query</button>'
     parts.append("</header>")
@@ -269,7 +273,7 @@ def _render(db, access, pid, settings, clauses, args, language, *, params, range
     current, today, days, off = _month(db, access, settings, language, options)
     base = f"/projects/{pid}/issues" if pid else "/issues"
     events, count = _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled,
-                            None if session and not session.issue_actions else base)
+                            None if session and not session.issue_actions else base, params)
     menus = count and (not session or bool(session.issue_actions))
     title = "Calendar"
     query = None
@@ -305,7 +309,7 @@ def _render(db, access, pid, settings, clauses, args, language, *, params, range
 def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
                   query_writes=False, roadmap_enabled=False, session=None):
     extra = ("year", "month", "calendar", *RANGE_INPUTS)
-    params = _parameters(query, extra=extra + ("author_id",) if session else extra)
+    params = _parameters(query, extra=extra + ("author_id",) if session else extra, search=session and session.search)
     if params.pop("calendar", "1") != "1" or params.pop("set_filter", "1") != "1":
         raise InvalidProjectQuery
     if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:
@@ -320,4 +324,5 @@ def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, c
     render = partial(_render, params=params, ranges=ranges, options=options, queries_enabled=queries_enabled,
                      query_writes=query_writes, roadmap_enabled=roadmap_enabled, session=session)
     return read_issues(path, {"id": None, "key": key}, with_ranges(filters, ranges), False, origin, thumbnails,
-                       language, credential=credential, issue_ids=ids, render_calendar=render, session=session)
+                       language, credential=credential, issue_ids=ids, render_calendar=render, session=session,
+                       search=search_filters.filters(params))

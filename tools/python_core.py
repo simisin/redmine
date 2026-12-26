@@ -75,6 +75,7 @@ from python_core_membership_writes import change_membership
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_relation_writes import change_relation
+from python_core_autocomplete import AUTOCOMPLETE, suggestions
 from python_core_browser_search import BROWSER_SEARCH, browser_search_page
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
@@ -445,6 +446,9 @@ class PythonCore:
         use_members = use_projects and self.browser_membership_mode != "off"
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         use_wiki = use_projects and self.browser_wiki_mode != "off"
+        autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
+        if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
+            return await respond(404)
         wiki_edits = use_wiki and self.browser_wiki_mode.startswith("edit")
         use_roadmap = use_projects and self.browser_roadmap_mode != "off"
         use_files = use_projects and self.browser_project_file_mode != "off"
@@ -612,7 +616,7 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or search_page or browser_upload or wiki_stream or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (browser or search_page or autocomplete or browser_upload or wiki_stream or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
                    or document_upload or comment or wiki_admin or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
@@ -882,7 +886,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            use_workspace = browser_route or browser_download or browser_upload or wiki_stream or browser_editor
+            use_workspace = autocomplete or browser_route or browser_download or browser_upload or wiki_stream or browser_editor
             use_browser = browser or use_workspace
             if use_browser:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
@@ -1064,6 +1068,9 @@ class PythonCore:
                             self.files if self.browser_wiki_files else None,
                         )
                         return await respond(*result)
+                    if autocomplete:
+                        result = await asyncio.to_thread(suggestions, self.database, session, autocomplete, raw_query)
+                        return await respond(*browser_response(result))
                     if search_page:
                         result = await asyncio.to_thread(
                             browser_search_page, self.database, session, search_page, raw_query, language,

@@ -2,15 +2,19 @@
 """Session-authenticated global and project search."""
 
 import re
+import secrets
+from dataclasses import replace
 from html import escape
+from pathlib import Path
 from urllib.parse import urlencode
 
 from python_core_activity import base
 from python_core_issue_bulk_form import page
 from python_core_issues import _marks, project_access
-from python_core_projects import InvalidProjectQuery, query_parameters, visible_project
+from python_core_projects import InvalidProjectQuery, global_permission, query_parameters, visible_project
 from python_core_repositories import ELIGIBLE, SHA
 from python_core_search import PROJECT_KEY, SOURCES, _access, _results, hit_query, selected_types
+from python_core_search_filters import issue_link
 from python_core_text import search_tokens
 from python_core_wiki_export import WIKI_VIEW_PATH
 from python_core_wiki_render import _start
@@ -24,7 +28,11 @@ LOCAL = {"": "This project", "subprojects": "This project and subprojects"}
 ATTACHMENTS = {"0": "Exclude attachments", "1": "Include attachments", "only": "Attachments only"}
 FLAGS = set(SOURCES) | {"titles_only", "open_issues", "all_words"}
 FIELDS = FLAGS | {"q", "scope", "attachments", "page"}
+SCRIPT = Path(__file__).with_suffix(".js")
 STYLE = """
+#suggestions{background:white;border:1px solid #8299ae;max-height:15rem;overflow:auto}
+#suggestions [role=option]{padding:.6rem;cursor:pointer}
+#suggestions [aria-selected=true],#suggestions [role=option]:hover{background:#13547c;color:white}
 form,article{background:#f6f8fa;padding:1rem;border-radius:.65rem;margin:.8rem 0;overflow-wrap:anywhere}
 fieldset{min-width:0;border:0;padding:0;margin:.8rem 0}legend{font-weight:bold;padding:0}
 input,select,button{font:inherit;max-width:100%;padding:.4rem;box-sizing:border-box}
@@ -153,10 +161,19 @@ def _label(kind):
     return kind.replace("_", " ").capitalize()
 
 
-def _form(target, params, scopes, allowed, selected):
+def _form(target, params, scopes, allowed, selected, pid, issues, wiki):
+    suggestions = ""
+    attrs = ""
+    if issues or wiki:
+        tips = " · ".join(t for t in ("# for issues" if issues else "", "[[ for Wiki pages" if wiki else "") if t)
+        attrs = (f' data-project="{pid or ""}" data-issues="{int(issues)}" data-wiki="{int(wiki)}"'
+                 ' role="combobox" autocomplete="off" aria-autocomplete="list" aria-controls="suggestions"'
+                 ' aria-expanded="false" aria-describedby="search-tips"')
+        suggestions = ('<div id="suggestions" role="listbox" aria-label="Suggestions" hidden></div>'
+                       f'<small id="search-tips">{tips}</small><br>')
     return "".join([
         f'<form method="get" action="{target}" role="search"><label for="q">Search terms or issue number</label>',
-        f'<input type="search" id="q" name="q" maxlength="256" value="{escape(params["q"])}">',
+        f'<input type="search" id="q" name="q" maxlength="256" value="{escape(params["q"])}"{attrs}>', suggestions,
         _select("scope", "Scope", scopes, params.get("scope", "")),
         _select("all_words", "Match", {"1": "All words", "": "Any word"}, params.get("all_words", "1")),
         _select("attachments", "Files", ATTACHMENTS, params.get("attachments", "0")),
@@ -179,11 +196,13 @@ def _highlight(value, pattern, size):
     return ("…" if start else "") + html + ("…" if start + size < len(text) else "")
 
 
-def _results_html(target, params, words, counts, events, number, limit):
+def _results_html(target, params, words, counts, events, number, limit, pid, show_list):
     total = sum(counts.values())
     parts = [f'<h2>Results ({total})</h2>']
     if not total:
         return parts + ["<p>No matching results.</p>"]
+    if show_list:
+        parts.append(f'<p><a href="{escape(issue_link(pid, params))}">Apply issues filter</a></p>')
     if len(counts) > 1:
         filters = {k: v for k, v in params.items() if k not in SOURCES and k != "page"}
         parts.append('<nav aria-label="Result types">')
@@ -226,8 +245,9 @@ def browser_search_page(path, session, route, query, language, *, issues, conten
         selected = selected_types(allowed, params)
         target = base(project) + "/search"
         heading = "Search" + (" · " + project["name"] if project else "")
+        wiki = bool(pid and session.wiki_mode != "off" and pid in allowed.get("wiki_pages", set()))
         parts = [_start(heading, STYLE), session.workspace_nav(), f"<h1>{escape(heading)}</h1>",
-                 _form(target, params, scopes, allowed, selected)]
+                 _form(target, params, scopes, allowed, selected, pid, issues, wiki)]
         words = search_tokens(params["q"])
         if words:
             enabled = {"projects", *content}
@@ -240,7 +260,17 @@ def browser_search_page(path, session, route, query, language, *, issues, conten
             number, limit = int(params.get("page", "1")), _limit(db)
             counts, hits = _matches(db, access, selected, params, words, number, limit)
             events = _events(db, caller, hits, language, enabled, registry)
-            parts.extend(_results_html(target, params, words, counts, events, number, limit))
+            show_list = issues and counts.get("issues") and params.get("attachments", "0") == "0"
+            if show_list:
+                local = params.get("scope", "") in ("", "subprojects")
+                show_list = pid in access.trackers if local else global_permission(db, caller, "view_issues")
+            parts.extend(_results_html(target, params, words, counts, events, number, limit, pid, show_list))
         elif params["q"]:
             parts.append("<p>Enter a longer search term.</p>")
-        return page(parts)
+        if not issues and not wiki:
+            return page(parts)
+        nonce = secrets.token_urlsafe(24)
+        parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
+        document = page(parts)
+        policy = document.policy + f"; connect-src 'self'; script-src 'nonce-{nonce}'".encode()
+        return replace(document, policy=policy)

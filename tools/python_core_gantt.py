@@ -12,6 +12,7 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode
 
+import python_core_search_filters as search_filters
 from python_catalog import MAX_VALUES, WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_field_forms import StaleField, revision
@@ -247,7 +248,7 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and gantt_allowed(db, access, scope):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?gantt=1">Edit query</a>')
-        elif "issue_id" not in params and rights(db, access, pid)[0]:
+        elif "issue_id" not in params and "search_field" not in params and rights(db, access, pid)[0]:
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
@@ -573,9 +574,9 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
     return WikiDocument(content, "html", None, policy)
 
 
-def _chart_query(route, query, queries_enabled, *, browser=False):
+def _chart_query(route, query, queries_enabled, *, browser=False, search=False):
     extra = (*OPTIONS, *RANGE_INPUTS, *DISPLAY)
-    params = _parameters(query, extra=extra + ("author_id",) if browser else extra)
+    params = _parameters(query, extra=extra + ("author_id",) if browser else extra, search=search)
     ranges = extract_ranges(params)
     display = display_inputs(params)
     for name in display:
@@ -593,10 +594,11 @@ def _chart_query(route, query, queries_enabled, *, browser=False):
 
 def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
                preferences_enabled=False, query_writes=False, session=None):
-    chart = _chart_query(route, query, queries_enabled, browser=session is not None)
+    chart = _chart_query(route, query, queries_enabled, browser=session is not None, search=session and session.search)
     fmt = route["format"]
     result = read_issues(path, {"id": None, "key": chart.key}, chart.filters, False, origin, thumbnails, language,
                          credential=credential, issue_ids=chart.ids, gantt=True, session=session,
+                         search=search_filters.filters(chart.params),
                          render_list=partial(_render, chart=chart, fmt=fmt, preferences_enabled=preferences_enabled,
                                              queries_enabled=queries_enabled, query_writes=query_writes, session=session))
     if fmt in ("pdf", "png"):
