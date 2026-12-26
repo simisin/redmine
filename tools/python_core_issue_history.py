@@ -6,16 +6,15 @@ from html import escape
 from python_tracker_xml_route import _text
 
 
-def _changes(details, fields, statuses, file_labels, journal, *, summarize_diffs=False):
+def _changes(details, fields, statuses, file_labels, journal, *, summarize_diffs=False, labels=None,
+             summary="%{label} updated"):
+    labels = labels or {}
     parts = ['<ul class="changes">']
     for change in details:
         key, kind = change["name"], change["property"]
         old, new = change["old_value"], change["new_value"]
         if kind == "cf":
-            if key in file_labels:
-                parts.append(f'<li><b>{escape(file_labels[key])}</b> updated</li>')
-                continue
-            name = fields.get(key, "Custom field #" + key)
+            name = file_labels.get(key) or fields.get(key, "Custom field #" + key)
         elif kind == "relation":
             name = "Relation · " + key
         elif kind == "attachment":
@@ -24,10 +23,11 @@ def _changes(details, fields, statuses, file_labels, journal, *, summarize_diffs
             name = key.removesuffix("_id").replace("_", " ").capitalize()
             if key == "status_id":
                 old, new = statuses.get(old, old), statuses.get(new, new)
-        parts.append(f'<li><b>{escape(name)}</b> ')
-        if summarize_diffs and "detail_id" in change:
-            parts.append("updated</li>")
+        title = f"<b>{escape(labels.get((kind, key), name))}</b>"
+        if (kind == "cf" and key in file_labels) or (summarize_diffs and "detail_id" in change):
+            parts.append("<li>" + escape(summary).replace("%{label}", title) + "</li>")
             continue
+        parts.append(f"<li>{title} ")
         if old:
             parts.append(f'<del>{escape(old)}</del>')
         if old and new:

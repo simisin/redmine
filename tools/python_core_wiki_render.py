@@ -743,7 +743,8 @@ def release_fragments(releases, formatting, issues):
     return json.dumps(fragments, ensure_ascii=False).encode()
 
 
-def issue_fragments(blocks, formatting, links, images, attachments, includes, issues, recent, message_files=None):
+def issue_fragments(blocks, formatting, links, images, attachments, includes, issues, recent, message_files=None,
+                    *, pdf=False, origin=None):
     """Keep headings, attachment scope and expansion limits consistent across a single issue."""
     # Keep hidden journal numbers unavailable as heading targets without passing any hidden IDs.
     reserved = ["history", *blocks]
@@ -757,7 +758,7 @@ def issue_fragments(blocks, formatting, links, images, attachments, includes, is
                          "issue_estimated_hours", "issue_notes", "issue_private_notes", "time_entry_hours",
                          "time_entry_activity_id", "time_entry_comments"))
     targets = HeadingTargets(reserved, reserved_pattern=re.compile(r"(?:(?:note|change)-|issue_custom_field_values_)[0-9]+"))
-    expansions = Expansions(includes, issues=issues, attachments=attachments)
+    expansions = Expansions(includes, pdf=pdf, issues=issues, attachments=attachments)
     remaining = MAX_OUTPUT
     result = {}
     for name, text in blocks.items():
@@ -766,7 +767,7 @@ def issue_fragments(blocks, formatting, links, images, attachments, includes, is
             images = message_files[name]["images"]
             expansions.attachments = message_files[name]["attachments"]
         # A fragment has its own section links but can never be a Wiki page title.
-        parser = WikiMarkup(("issue", name), links, targets=targets, images=images, recent=recent,
+        parser = WikiMarkup(("issue", name), links, targets=targets, origin=origin, images=images, recent=recent,
                             expansions=expansions)
         parser.feed_source(text, formatting, draft=True)
         fragment = targets.resolve(parser.result().encode())
@@ -896,6 +897,10 @@ if __name__ == "__main__":
     if "gantt" in payload:
         from python_core_gantt_export import render_chart
         result = render_chart(**payload["gantt"], pdf_renderer=offline_pdf, max_output=MAX_OUTPUT)
+    elif "issue_pdf" in payload:
+        from python_core_issue_print import print_layout
+        fragments = json.loads(issue_fragments(**payload["markup"], pdf=True)) if payload["markup"] else {}
+        result = offline_pdf(print_layout(payload["issue_pdf"], fragments, MAX_OUTPUT))
     elif "issue_table" in payload:
         from python_core_issue_export import pdf_markup
         result = offline_pdf(pdf_markup(**payload["issue_table"]))

@@ -95,25 +95,41 @@ def prepare_images(db, pages, includes, *, storage: FileChanges | None, thumbnai
         text = "\n".join(page["text"] for page in sources)
         if not images:
             continue
-        requested = set()
-        if thumbnails != "none":
-            for call in reference_macros(text):
-                if call["name"].lower() == "thumbnail":
-                    filename, size, _ = thumbnail_options(call)
-                    if size:
-                        requested.add(filename.casefold())
-        decoded = unquote_plus(unescape(text)).casefold() if "!" in text else ""
-        for name, item in images.items():
-            if name in requested or (item["thumbnail"] != "pdf" and name in decoded):
-                candidates[item["id"]] = (pid, index, name, item)
+        _collect_images(candidates, pid, index, images, text, thumbnails)
+    _embed_images(db, storage, "WikiPage", candidates)
+
+
+def issue_images(db, storage, iid, attachments, blocks, thumbnails):
+    """Bind verified inline images to this issue, independently of Wiki page IDs."""
+    candidates, index = {}, {}
+    _collect_images(candidates, iid, index, image_index(attachments, thumbnails), "\n".join(blocks), thumbnails)
+    _embed_images(db, storage, "Issue", candidates)
+    return index
+
+
+def _collect_images(candidates, pid, index, images, text, thumbnails):
+    requested = set()
+    if thumbnails != "none":
+        for call in reference_macros(text):
+            if call["name"].lower() == "thumbnail":
+                filename, size, _ = thumbnail_options(call)
+                if size:
+                    requested.add(filename.casefold())
+    decoded = unquote_plus(unescape(text)).casefold() if "!" in text else ""
+    for name, item in images.items():
+        if name in requested or (item["thumbnail"] != "pdf" and name in decoded):
+            candidates[item["id"]] = (pid, index, name, item)
+
+
+def _embed_images(db, storage, container, candidates):
     if not candidates:
         return
 
     marks = ",".join("?" for _ in candidates)
     rows = db.execute(f"""
         SELECT id, container_id, disk_directory, disk_filename, digest, filesize FROM attachments
-        WHERE container_type='WikiPage' AND id IN ({marks})
-    """, tuple(candidates)).fetchall()
+        WHERE container_type=? AND id IN ({marks})
+    """, (container, *candidates)).fetchall()
     remaining = MAX_IMAGE_BYTES
     for row in rows:
         pid, index, name, item = candidates[row["id"]]

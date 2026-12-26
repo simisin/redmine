@@ -32,7 +32,7 @@ from python_core_wiki_recent import resolve_recent
 from python_core_wiki_render import MAX_OUTPUT, _start
 from python_tracker_xml_route import _text
 
-ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html|atom))?")
+ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html|atom|pdf))?")
 STYLE = REACTION_STYLE + """
 nav{display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:.75rem;font-weight:600}
 header{border-bottom:1px solid #cedbe7;padding-bottom:1rem}
@@ -154,7 +154,8 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
     payload = issue_markup(db, caller, issue["project"]["id"], blocks, issue.get("attachments", []),
                            language, wiki_enabled, downloads, thumbnails, history_size)
     iid = issue["id"]
-    actions = [(f"/projects/{pid}/issues", "Issues"), (f"/issues/{iid}.atom", "History Atom")]
+    actions = [(f"/projects/{pid}/issues", "Issues"), (f"/issues/{iid}.atom", "History Atom"),
+               (f"/issues/{iid}.pdf", "PDF")]
     if time_enabled:
         access = project_access(db, caller=caller, project_id=pid)
         if pid in access.show_hours:
@@ -266,17 +267,24 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
     if session:
         # Keep the sandbox flags together so Strict cookies work on links and images.
         policy += b" allow-same-origin"
+    policy += b" allow-downloads"
     if downloads:
-        policy += b" allow-downloads; img-src 'self'"
+        policy += b"; img-src 'self'"
     if session:
         policy += b"; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
     return WikiDocument(content, "html", None, policy)
 
 
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
-                    credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
+                    credential, files=None, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
                     time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off",
                     watcher_mode="off", reaction_mode="off", journal_edits=False, session=None):
+    if route["format"] == "pdf":
+        from python_core_issue_pdf import issue_pdf
+        if query:
+            raise InvalidProjectQuery
+        return issue_pdf(path, route, origin, language, credential, session, files,
+                         thumbnails, repository_enabled)
     if route["format"] == "atom":
         if query:
             raise InvalidProjectQuery
@@ -285,6 +293,7 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
         return atom.document(*payload)
     if query and (not session or watcher_mode == "off"):
         raise InvalidProjectQuery
+    downloads = files is not None
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
     prepare = partial(_prepare, browser=session is not None, reaction_mode=reaction_mode,
                       journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
