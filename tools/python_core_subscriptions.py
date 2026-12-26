@@ -12,7 +12,7 @@ from python_core_forum_writes import access as forum_access
 from python_core_issue_bulk_form import page, token_input
 from python_core_issue_updates import visible_source
 from python_core_news import browser_news
-from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, project_row
 from python_core_resources import project_wiki, resource_permissions
 from python_core_wiki import wiki_location
 from python_core_wiki_links import wiki_base
@@ -76,13 +76,13 @@ def _wiki(db, caller, key, rid):
     if not row:
         raise ProjectNotFound
     project = project_row(db, str(row["project_id"]), caller)
-    resource_permissions(db, project, "wiki", caller)
+    grants = resource_permissions(db, project, "wiki", caller)
     if project_wiki(db, project)["id"] != row["id"]:
         raise ProjectNotFound
     if key == "wiki":
-        return project, "Wiki", wiki_base(project) + "index"
+        return project, "Wiki", wiki_base(project) + "index", grants
     url = wiki_location("", project["id"], project["identifier"], row).decode("ascii")
-    return project, row["title"], url
+    return project, row["title"], url, grants
 
 
 def _forum(db, caller, key, rid):
@@ -94,8 +94,21 @@ def _forum(db, caller, key, rid):
         bid, mid = identifier(row[0]), rid
     forum = forum_access(db, caller, {"key": None, "bid": bid, "mid": mid}, False)
     if mid:
-        return forum.project, forum.topic["subject"], forum.thread()
-    return forum.project, forum.board["name"], forum.board_url()
+        return forum.project, forum.topic["subject"], forum.thread(), forum.grants
+    return forum.project, forum.board["name"], forum.board_url(), forum.grants
+
+
+def watchable_source(db, caller, key, rid):
+    """Resolve the visible owner and its role grants in the caller's snapshot."""
+    if key == "issue":
+        project, access, issue = visible_source(db, caller, rid)
+        grants = permissions_for(access.roles[project["id"]])
+        return project, f'#{rid} {issue["subject"]}', f"/issues/{rid}", grants
+    if key in ("wiki", "wiki_page"):
+        return _wiki(db, caller, key, rid)
+    if key in ("board", "message"):
+        return _forum(db, caller, key, rid)
+    raise ProjectNotFound
 
 
 def _target(db, caller, key, rid):
@@ -111,13 +124,8 @@ def _target(db, caller, key, rid):
         if news_module(db, project["id"]) != rid:
             raise ProjectNotFound
         label, back = "News", f'/projects/{project["id"]}/news'
-    elif key == "issue":
-        project, _, issue = visible_source(db, caller, rid)
-        label, back = f'#{rid} {issue["subject"]}', f"/issues/{rid}"
-    elif key in ("wiki", "wiki_page"):
-        project, label, back = _wiki(db, caller, key, rid)
     else:
-        project, label, back = _forum(db, caller, key, rid)
+        project, label, back, _ = watchable_source(db, caller, key, rid)
     if project["status"] != 1:
         raise ProjectUnavailable
     return Target(rid, project["id"], f'{project["name"]} · {label}', back,
