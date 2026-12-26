@@ -220,14 +220,20 @@ class BrowserSession:
             links.insert(0, ("/", "Home"))
         return links
 
+    @property
+    def visitor(self):
+        return not self.secret.startswith(b"s")
+
     def workspace_nav(self):
+        if self.visitor:
+            return '<nav aria-label="Workspace"><a href="/">Home</a> <a href="/login">Sign in</a></nav>'
         links = "".join(f'<a href="{url}">{label}</a>' for url, label in self.navigation())
         return f'<nav aria-label="Workspace">{links}</nav>'
 
     @contextmanager
     def public_read(self, path):
-        """Only home and news feeds allow visitors. Never downgrade a signed-in cookie."""
-        if self.secret.startswith(b"s"):
+        """Only home and news allow visitors. Never downgrade a signed-in cookie."""
+        if not self.visitor:
             with self.snapshot(path) as (db, caller):
                 login_required(db)
                 yield db, caller

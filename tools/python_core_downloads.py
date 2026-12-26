@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Authenticated downloads from a bound Redmine attachment store."""
+"""Permission-checked downloads from a bound Redmine attachment store."""
 
 from __future__ import annotations
 
@@ -105,6 +105,9 @@ def _attachment(db, caller, identifier, filename=None, *, session=None):
                disk_filename, filesize, digest, content_type
         FROM attachments WHERE id=?
     """, (identifier,)).fetchone()
+    # Public browser access never extends to uploads or to other enabled file modes.
+    if caller is None and (not row or row["container_type"] != "News" or row["container_id"] is None):
+        raise ProjectNotFound
     if row is None or filename and filename != row["filename"]:
         raise ProjectNotFound
     if session is not None and not _browser_file(db, row, session):
@@ -142,6 +145,8 @@ def _preview_page(identifier, filename, kind, *, use_thumbnail=False):
 
 def _snapshot(path, credential, session, operation=None):
     if session is not None:
+        if session.visitor and "news" in session.content_files:
+            return session.public_read(path)
         return session.snapshot(path, operation if session.project_files else None)
     return authenticated_snapshot(path, credential, operation=operation)
 

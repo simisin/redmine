@@ -93,7 +93,9 @@ def _news(db, caller, language, locale, index):
         title = escape(_text(row["title"], required=True))
         if caller:
             project = f'<a href="/projects/{_id(row["project_id"])}">{project}</a>'
-            title = f'<a href="/news/{_id(row["id"])}">{title}</a>'
+        else:
+            project = f'<a href="/projects/{_id(row["project_id"])}/news">{project}</a>'
+        title = f'<a href="/news/{_id(row["id"])}">{title}</a>'
         count = row["comments_count"]
         if count:
             comments = _label(locale, "label_x_comments", "one" if count == 1 else "other")
@@ -106,7 +108,7 @@ def _news(db, caller, language, locale, index):
         when = timestamp(row["created_on"])
         byline = f"{escape(author)} · " if author else ""
         parts.append(f'<small>{byline}<time datetime="{when}">{when}</time></small></article>')
-    if caller and index:
+    if index:
         parts.append(f'<a href="/news">{_label(locale, "label_news_view_all")}</a>')
     return "".join(parts) + "</section>"
 

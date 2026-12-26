@@ -6040,6 +6040,55 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native public browser news matches Rails lists and article comments' do
+    paths = %w[/news /projects/ecookbook/news /news/1]
+    with_settings :text_formatting => 'none', :login_required => '0' do
+      guests = native_responses(
+        ['/login'] + paths, :writes => Array.new(paths.size + 1) {['GET', nil]}
+      ).drop(1)
+      paths.zip(guests).each do |path, result|
+        get path
+        assert_response :success
+        assert_equal 200, result['status'], path
+        html = Nokogiri::HTML(result.fetch('content_html'))
+        assert_empty html.css('form')
+        if path == '/news/1'
+          assert_equal News.find(1).title, html.at_css('h1').text
+          assert_equal css_select('.news .wiki').first.text.strip, html.at_css('.wiki').text.strip
+          assert_equal css_select('.journal-content').map {|item| item.text.strip},
+                       html.css('article .wiki').map {|item| item.text.strip}
+        else
+          links = css_select('#news-list h3 a[href^="/news/"]')
+          assert_not_empty links
+          assert_equal links.map {|a| [a['href'], a.text]}, html.css('article h2 a').map {|a| [a['href'], a.text]}
+        end
+      end
+    end
+  end
+
+  test 'native news draft preview matches Rails text without updating the article' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    draft = 'Draft & details'
+    with_settings :text_formatting => 'none' do
+      get '/news/preview', :params => {:project_id => 1, :id => 1, :text => draft}
+      assert_response :success
+      paths = ['/news/1/edit', '/news/preview?project_id=1&id=1']
+      pages = native_responses(
+        paths, :auth_headers => headers, :writes => [['GET', nil], ['POST', {'text' => draft}]],
+        :stored_state => ['SELECT description FROM news WHERE id=1']
+      )
+      assert_equal [200, 200], pages.pluck('status')
+      assert_equal Nokogiri::HTML.fragment(response.body).text.strip,
+                   Nokogiri::HTML(pages.last.fetch('content_html')).at_css('.wiki').text.strip
+      assert_equal pages.first.fetch('stored_state'), pages.last.fetch('stored_state')
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native news atom matches Rails for public and authenticated feeds' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
