@@ -21,6 +21,7 @@ from python_core_issue_list import _select
 from python_core_issue_view import issue_markup, markup_files
 from python_core_project_files import MAX_REQUEST, multipart_files
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, pagination, query_parameters
+from python_core_reactions import message_reactions
 from python_core_time_html import _hidden
 from python_core_wiki_export import _render
 from python_core_wiki_render import _start
@@ -55,6 +56,7 @@ class Options:
     issues: bool
     thumbnails: str
     session: BrowserSession | None = None
+    reaction_mode: str = "off"
 
 
 def forum_route(path, query):
@@ -282,14 +284,21 @@ def _topic(db, forum, query, options, language, quote):
     topic = forum.topic
     tid, bid = topic["id"], forum.board["id"]
     if "r" in params and "page" not in params:
-        before = db.execute("SELECT count(*) FROM messages WHERE board_id=? AND parent_id=? AND id<?",
-                            (bid, tid, identifier(params["r"]))).fetchone()[0]
+        # Imported replies can have IDs out of order with their creation dates.
+        rid = identifier(params["r"])
+        before = db.execute("""
+            SELECT count(*) FROM messages m
+            LEFT JOIN messages target ON target.id=? AND target.board_id=m.board_id AND target.parent_id=m.parent_id
+            WHERE m.board_id=? AND m.parent_id=? AND
+              CASE WHEN target.id IS NULL THEN m.id<? ELSE (m.created_on,m.id)<(target.created_on,target.id) END
+        """, (rid, bid, tid, rid)).fetchone()[0]
         params["page"] = str(1 + before // 25)
     offset, limit = pagination({"page": params.get("page", "1"), "limit": "25"})
     replies = db.execute("""
         SELECT * FROM messages WHERE board_id=? AND parent_id=? ORDER BY created_on,id LIMIT 26 OFFSET ?
     """, (bid, tid, offset)).fetchall()
     posts = [topic, *replies[:limit]]
+    reactions = message_reactions(db, forum, options.reaction_mode, posts)
     resolve = author_resolver(db, language, forum.caller)
     names = resolve({m["author_id"] for m in posts if m["author_id"]})
     files = {m["id"]: {} for m in posts}
@@ -321,7 +330,7 @@ def _topic(db, forum, query, options, language, quote):
                 label = f'<a download href="{escape(file["content_url"])}">{label}</a>'
             parts.append(f'<p>{label} · {file["filesize"]:,} B</p>')
         base = f"/boards/{bid}/topics"
-        parts.append("<nav>")
+        parts.extend(["<nav>", reactions.get(mid, "")])
         if can_reply:
             parts.append(f'<a href="{base}/quote/{mid}#reply">Quote</a>')
         if token and forum.may_change("edit", post):

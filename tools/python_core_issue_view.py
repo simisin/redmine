@@ -19,7 +19,7 @@ from python_core_issue_updates import issue_source
 from python_core_issues import project_access, read_issues
 from python_core_journal_editor import can_edit_note
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
-from python_core_reactions import prepare_reactions
+from python_core_reactions import REACTION_STYLE, prepare_reactions
 from python_core_resources import project_wiki, resource_permissions
 from python_core_time_writes import _loggable
 from python_core_wiki_attachments import image_index, prepare_images
@@ -31,16 +31,13 @@ from python_core_wiki_render import MAX_OUTPUT, _start
 from python_tracker_xml_route import _text
 
 ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html))?")
-STYLE = """
+STYLE = REACTION_STYLE + """
 nav{display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:.75rem;font-weight:600}
 header{border-bottom:1px solid #cedbe7;padding-bottom:1rem}
 header p{margin:.35rem 0;color:#425b70;font-weight:600}h1{margin:.5rem 0 1rem}
 dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr));gap:1rem;
 padding:1rem 1.25rem;background:#f1f6fa;border-radius:.6rem}
 dt{font-size:.875rem;color:#425b70}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
-.reaction{display:inline-block;padding:.25rem .7rem;margin:.4rem .6rem .4rem 0;
-border:1px solid #9ab2c5;border-radius:1rem;font-size:.9rem;font-weight:600}
-.reaction.mine{background:#d6f4ee;border-color:#167166;color:#064c45}
 header .reaction{margin-left:.5rem}
 progress{vertical-align:middle;max-width:55%;margin-right:.6rem;accent-color:#12675c}
 .wiki{display:flow-root;overflow-x:auto}.wiki h1{font-size:1.4rem}.wiki h2{font-size:1.2rem}

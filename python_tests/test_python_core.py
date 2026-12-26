@@ -8760,6 +8760,177 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return self._local_password(), credentials
 
+    def _content_reaction_login(self):
+        login = self._browser_content_login()
+        self.db.execute("DROP TABLE reactions")
+        self._reaction_table()
+        self.db.executescript("""
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            INSERT INTO reactions(reactable_type,reactable_id,user_id) VALUES
+                ('News',1,23),('Comment',1,23),('Message',1,23),('Message',2,23),('Issue',1,21);
+            UPDATE roles SET permissions='---\n- :view_news\n- :view_messages\n' WHERE id=9;
+        """)
+        return login
+
+    def _content_reaction_client(self, mode="edit", **changes):
+        settings = dict(browser_project_mode="read", browser_news_mode="read", browser_forum_mode="read",
+                        browser_content_reaction_mode=mode)
+        return self._browser(**(settings | changes))
+
+    async def test_browser_content_reaction_modes_and_scope(self):
+        password, (oauth, key, _) = self._content_reaction_login()
+        news, topic = "/news/1", "/boards/1/topics/1"
+        with self.assertRaises(ValueError):
+            self._content_reaction_client("write")
+        with self.assertRaises(ValueError):
+            self._content_reaction_client(browser_news_mode="off", browser_forum_mode="off", browser_document_mode="read")
+        for mode in ("off", "read", "edit"):
+            async with self._content_reaction_client(mode) as client:
+                if mode == "edit":
+                    self.assertEqual("/login", (await client.get(news + "/reaction")).headers["location"])
+                await self._sign_in(client, password)
+                for path in (news, topic):
+                    url = path + "/reaction"
+                    detail = await client.get(path)
+                    self.assertEqual(200, detail.status_code)
+                    self.assertEqual(mode != "off", 'title="Other User"' in detail.text)
+                    self.assertEqual(mode == "edit", url in detail.text)
+                    self.assertNotIn("authenticity_token", detail.text)
+                    if mode != "edit":
+                        self.assertEqual(404, (await client.get(url)).status_code)
+                        self.assertEqual(404, (await client.post(url)).status_code)
+                        continue
+                    self.assertEqual(200, (await client.head(url)).status_code)
+                    self.assertEqual(405, (await client.delete(url)).status_code)
+                    for auth in (key, oauth):
+                        self.assertEqual(404, (await client.get(url, headers=auth)).status_code)
+                self.assertEqual(404, (await client.get("/issues/1/reaction")).status_code)
+        for switch, path in (("browser_news_mode", news), ("browser_forum_mode", topic)):
+            async with self._content_reaction_client(**{switch: "off"}) as client:
+                await self._sign_in(client, password)
+                self.assertEqual(404, (await client.get(path + "/reaction")).status_code)
+
+    async def test_browser_content_reactions_hide_unavailable_principals_and_orphan_news(self):
+        password, _ = self._content_reaction_login()
+        async with self._content_reaction_client() as client:
+            await self._sign_in(client, password)
+            self.db.executescript("""
+                UPDATE roles SET users_visibility='members_of_visible_projects' WHERE id IN (8,9);
+                DELETE FROM members WHERE user_id=23;
+            """)
+            for path, links in [("/news/1", ["/news/1", "/news/1/comments/1"]),
+                                ("/boards/1/topics/1", ["/boards/1/topics/1", "/boards/1/topics/2"])]:
+                detail = await client.get(path)
+                self.assertEqual(200, detail.status_code)
+                self.assertNotIn('title="Other User"', detail.text)
+                for link in links:
+                    self.assertIn(f'href="{link}/reaction">Like · 0', detail.text)
+            url = "/news/1/reaction"
+            data = self._issue_action_form(await client.get(url), url)
+            self.db.executescript("""
+                UPDATE projects SET identifier='None' WHERE id=1;
+                UPDATE news SET project_id=NULL WHERE id=1;
+            """)
+            for path in ("/news/1", url, "/news/1/comments/1/reaction"):
+                self.assertEqual(404, (await client.get(path)).status_code)
+            response = await client.post(url, data=data, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(404, response.status_code)
+
+    async def test_browser_content_reactions_are_scoped_to_target_and_viewer(self):
+        password, _ = self._content_reaction_login()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._content_reaction_client() as client:
+            await self._sign_in(client, password)
+            original = self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall()
+            for kind, rid, path, back in [
+                ("News", 1, "/news/1", "/news/1"),
+                ("Comment", 1, "/news/1/comments/1", "/news/1#comment-1"),
+                ("Message", 1, "/boards/1/topics/1", "/boards/1/topics/1#message-1"),
+                ("Message", 2, "/boards/1/topics/2", "/boards/1/topics/1?r=2#message-2"),
+                ("Message", 3, "/boards/1/topics/3", "/boards/1/topics/3#message-3"),
+            ]:
+                url = path + "/reaction"
+                form = self._issue_action_form(await client.get(url), url)
+                result = await client.post(url, data=form, headers=origin)
+                self.assertEqual(302, result.status_code)
+                self.assertEqual(back, result.headers["location"])
+                state = self.db.execute("SELECT reactable_type,reactable_id,user_id FROM reactions ORDER BY id DESC LIMIT 1")
+                self.assertEqual((kind, rid, 21), state.fetchone())
+                self.assertEqual(409, (await client.post(url, data=form, headers=origin)).status_code)
+                self.assertIn(f'class="reaction mine" href="{url}"', (await client.get(back)).text)
+                remove = self._issue_action_form(await client.get(url), url)
+                self.assertEqual("delete", remove["_method"])
+                self.assertEqual(302, (await client.post(url, data=remove, headers=origin)).status_code)
+                self.assertEqual(original, self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall())
+
+    async def test_browser_content_reaction_denials_and_stale_forms(self):
+        password, _ = self._content_reaction_login()
+        origin = {"Origin": "https://redmine.example"}
+        note = "/news/1/comments/2/reaction"
+        reply = "/boards/1/topics/2/reaction"
+        async with self._content_reaction_client() as client:
+            await self._sign_in(client, password)
+            original = self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall()
+            for path in ("/news/1/comments/3", "/news/2/comments/1", "/boards/2/topics/1", "/news/99", "/documents/1"):
+                self.assertEqual(404, (await client.get(path + "/reaction")).status_code, path)
+            for path in ("/news/3", "/news/4", "/news/5", "/boards/3/topics/1"):
+                self.assertEqual(403, (await client.get(path + "/reaction")).status_code, path)
+            comment = await client.get(note)
+            self.assertIn("First &amp; best", comment.text)
+            fields = self._issue_action_form(comment, note)
+            other = self._issue_action_form(await client.get(reply), reply)
+            self.assertEqual(403, (await client.post(note, data=fields)).status_code)
+            self.assertEqual(403, (await client.post(reply, data=fields, headers=origin)).status_code)
+            self.assertEqual(400, (await client.post(note + "?id=1", data=fields, headers=origin)).status_code)
+            self.db.executescript("UPDATE comments SET content='Changed' WHERE id=2; UPDATE messages SET content='Edited' WHERE id=2")
+            for url, data in ((note, fields), (reply, other)):
+                self.assertEqual(409, (await client.post(url, data=data, headers=origin)).status_code)
+            self.db.executescript("UPDATE comments SET commented_id=2 WHERE id=2; UPDATE messages SET board_id=2 WHERE id=2")
+            for url, data in ((note, fields), (reply, other)):
+                self.assertEqual(404, (await client.post(url, data=data, headers=origin)).status_code)
+            self.db.executescript("""
+                UPDATE comments SET commented_id=1 WHERE id=2;
+                UPDATE messages SET board_id=1 WHERE id=2;
+                UPDATE projects SET status=5 WHERE id=1;
+            """)
+            for url, data in ((note, fields), (reply, other)):
+                self.assertEqual(403, (await client.post(url, data=data, headers=origin)).status_code)
+            for path in ("/news/1", "/boards/1/topics/1"):
+                detail = await client.get(path)
+                self.assertIn("Likes · 1", detail.text)
+                self.assertNotIn("/reaction", detail.text)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=1; INSERT INTO settings VALUES('reactions_enabled','0')")
+            for url, data in ((note, fields), (reply, other)):
+                self.assertEqual(403, (await client.post(url, data=data, headers=origin)).status_code)
+            self.db.executescript("""
+                DELETE FROM settings WHERE name='reactions_enabled';
+                DELETE FROM enabled_modules WHERE name='boards';
+                UPDATE roles SET permissions='---\n- :view_messages\n' WHERE id IN (8,9);
+            """)
+            for url, data in ((note, fields), (reply, other)):
+                self.assertEqual(403, (await client.post(url, data=data, headers=origin)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual(401, (await client.post(note, data=fields, headers=origin)).status_code)
+            self.assertEqual(original, self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall())
+
+    async def test_browser_forum_reaction_returns_to_imported_reply_page(self):
+        password, _ = self._content_reaction_login()
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO messages(board_id,parent_id,subject,content,author_id,created_on,updated_on)
+                VALUES(1,1,?,'Body',21,'2025-01-01','2025-01-01')
+            """, [(f"Imported {i}",) for i in range(25)])
+        async with self._content_reaction_client() as client:
+            await self._sign_in(client, password)
+            path = "/boards/1/topics/1"
+            url = "/boards/1/topics/2/reaction"
+            self.assertNotIn(url, (await client.get(path)).text)
+            self.assertIn(url, (await client.get(path + "?r=2")).text)
+            data = self._issue_action_form(await client.get(url), url)
+            saved = await client.post(url, data=data, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(path + "?r=2#message-2", saved.headers["location"])
+            self.assertIn(f'class="reaction mine" href="{url}"', (await client.get(saved.headers["location"])).text)
+
     async def test_browser_content_modes_and_authentication(self):
         password, (oauth, key, _) = self._browser_content_login()
         for switch in ("browser_news_mode", "browser_document_mode", "browser_forum_mode"):
@@ -13260,13 +13431,18 @@ Last & final' WHERE id=1;
             self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone()[0])
             self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
 
-    def _reaction_login(self):
-        credentials = self._browser_issue_login()
+    def _reaction_table(self):
         self.db.executescript("""
-            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
             CREATE TABLE reactions(id INTEGER PRIMARY KEY AUTOINCREMENT,reactable_type TEXT,reactable_id INTEGER,
                 user_id INTEGER,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,UNIQUE(reactable_type,reactable_id,user_id));
+        """)
+
+    def _reaction_login(self):
+        credentials = self._browser_issue_login()
+        self._reaction_table()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
             INSERT INTO users(id,type,status,admin,firstname,lastname,login)
                 VALUES(24,'User',3,0,'Locked','Person','locked');
             INSERT INTO reactions(reactable_type,reactable_id,user_id)
