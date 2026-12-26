@@ -227,7 +227,7 @@ def browser_response(result, *, workspace=None):
         return _redirect(result.path, result.cookie)
     if isinstance(result, WriteResponse):
         return result.status, result.body, (*result.response_headers("html"), (b"referrer-policy", b"same-origin"))
-    if workspace:
+    if workspace and result.format == "html":
         nav = b"<main>" + workspace.workspace_nav().encode()
         result = replace(result, content=result.content.replace(b"<main>", nav, 1))
     return _document(result)

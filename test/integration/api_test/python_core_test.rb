@@ -6040,6 +6040,46 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native news atom matches Rails for public and authenticated feeds' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    paths = %w[/news.atom /projects/ecookbook/news.atom /news.atom?page=2]
+    with_settings :text_formatting => 'none', :feeds_limit => '2' do
+      guests = native_responses(
+        ['/login'] + paths, :writes => Array.new(paths.size + 1) {['GET', nil]}
+      ).drop(1)
+      [false, true].each do |member|
+        log_user('jsmith', 'jsmith') if member
+        pages = member ? browser_reads(paths) : guests
+        api = native_responses(paths, :auth_headers => headers) if member
+        paths.zip(pages).each_with_index do |(path, result), index|
+          assert_equal 200, result['status'], path
+          get path
+          assert_response :success
+          bodies = [response.body, result.fetch('news_atom')]
+          bodies << api[index].fetch('news_atom') if member
+          feeds = bodies.map {|body| Nokogiri::XML(body) {|config| config.strict.nonet}.remove_namespaces!}
+          expected = feeds.shift
+          entries = lambda do |feed|
+            feed.xpath('/feed/entry').map do |entry|
+              [entry.at_xpath('title').text, entry.at_xpath('author/name').text,
+               member && entry.at_xpath('author/email')&.text,
+               Time.iso8601(entry.at_xpath('updated').text).utc, URI.parse(entry.at_xpath('id').text).request_uri,
+               URI.parse(entry.at_xpath('link/@href').text).request_uri]
+            end
+          end
+          assert_not_empty entries.call(expected) unless path.include?('page=2')
+          feeds.each do |feed|
+            assert_equal expected.at_xpath('/feed/title').text, feed.at_xpath('/feed/title').text
+            assert_equal entries.call(expected), entries.call(feed), path
+          end
+        end
+      end
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native issue atom matches Rails list, changes and individual history events' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -10248,6 +10288,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               if browser and "set-cookie" in result["headers"]:
                   value = result["headers"].pop("set-cookie").encode()
                   cookie = None if b"Max-Age=0" in value else value.split(b";", 1)[0]
+              if path.endswith("/news.atom"):
+                  result["news_atom"] = response.decode()
               if browser and path in ("/", "/robots.txt"):
                   result["welcome"] = response.decode()
               if (path.startswith(("/news/", "/documents/")) or path.endswith(("/news", "/documents", "/news/new", "/documents/new"))) and b"<!doctype html>" in response:

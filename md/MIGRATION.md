@@ -248,8 +248,10 @@ references. The global news link requires access to the index. A missing
 login policy requires sign-in. Crawler rules always use anonymous visibility
 and disallow all paths on a private site. They do not enforce access control.
 
-The home page uses the isolated Wiki formatter. Project-specific Wiki
-expansions, Atom discovery for news and activity, and plugin view hooks
+The home page uses the isolated Wiki formatter. It advertises the
+[news feed](#news-atom-feeds) when the visitor can open the global feed.
+Signed-in users with browser projects enabled also get discovery for
+`/activity.atom`. Project-specific Wiki expansions and plugin view hooks
 still require Rails. The default traffic owner remains Rails.
 
 Open `/login` with an active local account. The browser can edit the profile,
@@ -697,6 +699,27 @@ session secret. Contexts expire after one hour and are purged on the next
 navigation store access. Restart, eviction, or a normalized URL over
 the query limit can remove navigation. Use session affinity across workers
 for continuity. Direct issue access does not require a previous list.
+
+### News Atom feeds
+
+Open **News Atom** from a global or project news list. GET and HEAD on
+`/news.atom` and `/projects/{key}/news.atom` accept the same HTTPS header
+credentials as the news pages. A local session works with REST disabled.
+Feed discovery links never include credentials. URL keys are rejected.
+
+**Public visibility** applies when browser news is enabled and the site
+explicitly sets `login_required=0`. Guests can then read complete news
+descriptions in Atom even when REST is disabled. Anonymous project grants
+apply. Global feeds also require the global news permission. Guest feeds
+omit author email addresses and issue links. Signed-in feeds respect
+email privacy and only resolve issue references with issue reads enabled
+and the corresponding permission.
+
+Supply a positive `page` or scope the global URL with `project_id`. Each
+page covers ten authorized news items before applying `feeds_limit`.
+For example, with a limit of three, page two contains items 11 through 13.
+The isolated formatter handles descriptions without Wiki inclusions or
+embedded attachments. Keep Rails for subscriptions that require URL keys.
 
 ### Issue Atom feeds
 

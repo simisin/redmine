@@ -5485,6 +5485,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 feed = ElementTree.fromstring(result.content)
                 self.assertEqual("https://redmine.example" + path, feed.find("{*}link").get("href"))
                 self.assertTrue(feed.findall("{*}entry"))
+                if path == "/issues/changes.atom":
+                    self.assertEqual("https://redmine.example/", feed.find("{*}link[@rel='alternate']").get("href"))
                 if path in paths[2:]:
                     self.assertIn("Review text", result.text)
                     self.assertIn("Description", result.text)
@@ -9450,6 +9452,136 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return password
 
+    async def test_browser_news_atom_discovery_content_and_session_policy(self):
+        password = self._welcome_login()
+        self.db.executescript("""
+            UPDATE news SET description='**Release** #1 #2 <script>blocked()</script>' WHERE id=1;
+            UPDATE user_preferences SET hide_mail=0 WHERE user_id=21;
+        """)
+        path = "/news.atom"
+        project = "/projects/cookbook/news.atom"
+        async with self._browser(mode="off", browser_project_mode="read") as client:
+            self.assertEqual(404, (await client.get(path)).status_code)
+            self.assertNotIn("application/atom+xml", (await client.get("/")).text)
+        async with self._browser(mode="off", browser_project_mode="read", browser_news_mode="read",
+                                 browser_issue_mode="read") as client:
+            home = await client.get("/")
+            self.assertIn('type="application/atom+xml" href="/news.atom" title="Studio &amp; Co: Latest news"', home.text)
+            self.assertNotIn("/activity.atom", home.text)
+            guest = await client.get(path, headers={"Accept-Language": "ja"})
+            self.assertEqual(200, guest.status_code)
+            self.assertIn("Studio &amp; Co: ニュース", guest.text)
+            self.assertIn("Cookbook - Release &amp; notes", guest.text)
+            self.assertNotRegex(guest.text, "Private|Disabled|Archived|<email>|/issues/|<nav|existingfeed")
+            self.assertEqual(401, (await client.get("/projects/private/news.atom")).status_code)
+            self.assertEqual(403, (await client.get(path, headers={"Cookie": "other=1"})).status_code)
+            self.assertEqual(403, (await client.get(path, headers={"Sec-Fetch-Site": "cross-site"})).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='login_required'")
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+            cookie = await self._sign_in(client, password)
+            home = await client.get("/")
+            self.assertIn('href="/activity.atom"', home.text)
+            self.assertIn('href="/news.atom"', home.text)
+            member = await client.get(path)
+            scoped = await client.get("/news.atom?project_id=cookbook&page=1")
+            alternate = ElementTree.fromstring(scoped.content).find("{*}link[@rel='alternate']").get("href")
+            self.assertEqual(200, (await client.get(alternate)).status_code)
+            self.assertIn("Internal - Private", member.text)
+            self.assertIn("Test@example.test", member.text)
+            self.assertNotIn(cookie, member.text)
+            self.assertNotIn("existingfeed", member.text)
+            for url in (path, project):
+                index = await client.get(url[:-5])
+                self.assertIn(f'type="application/atom+xml" href="{url}"', index.text)
+                self.assertIn(f'href="{url}" type="application/atom+xml">News Atom</a>', index.text)
+                response = await client.get(url)
+                self.assertEqual(200, response.status_code)
+                self.assertTrue(response.headers["content-type"].startswith("application/atom+xml"))
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                head = await client.head(url)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+                self.assertEqual(str(len(response.content)), head.headers["content-length"])
+                self.assertEqual(405, (await client.post(url)).status_code)
+                self.assertEqual(405, (await client.delete(url)).status_code)
+            feed = ElementTree.fromstring(response.content)
+            self.assertEqual("Cookbook: News", feed.findtext("{*}title"))
+            self.assertEqual(["Schedule", "Release & notes"], [e.findtext("{*}title") for e in feed.findall("{*}entry")])
+            release = feed.findall("{*}entry")[-1]
+            self.assertEqual("https://redmine.example/news/1", release.findtext("{*}id"))
+            text = release.findtext("{*}content")
+            self.assertIn("<strong>Release</strong>", text)
+            self.assertIn('href="/issues/1"', text)
+            self.assertNotRegex(text, r"/issues/2|<script>")
+            self.db.executescript("""
+                UPDATE user_preferences SET hide_mail=1 WHERE user_id=21;
+                DELETE FROM member_roles WHERE member_id=5;
+            """)
+            self.assertNotRegex((await client.get(path)).text, "Test@example.test|Internal - Private")
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21")
+            self.assertEqual("/my/password", (await client.get(path)).headers["location"])
+            self.db.executescript("""
+                UPDATE settings SET value='0' WHERE name='login_required';
+                DELETE FROM tokens WHERE action='session';
+            """)
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+            self.assertNotIn("__Host-redmine-python", client.cookies)
+
+    async def test_news_atom_page_before_feed_limit_and_role_overrides(self):
+        self._welcome_login()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('feeds_limit','3');
+            INSERT INTO news(id,project_id,author_id,title,description,created_on)
+                SELECT id+10,1,21,'A'||id,'First','2026-03-0'||id FROM news;
+            INSERT INTO news(id,project_id,author_id,title,description,created_on)
+                SELECT id+20,1,21,'B'||id,'Second','2026-04-0'||id FROM news WHERE id<8;
+            UPDATE news SET created_on='2026-05-01' WHERE id IN (3,4,6);
+        """)
+        async with self._browser(browser_project_mode="read", browser_news_mode="read") as client:
+            for url in ("/news.atom", "/projects/1/news.atom", "/news.atom?project_id=cookbook"):
+                for page, expected in ((1, ["B7", "B6", "B5"]), (2, ["A4", "A3", "A2"]), (3, [])):
+                    target = url + ("&" if "?" in url else "?") + f"page={page}"
+                    result = await client.get(target)
+                    self.assertEqual(200, result.status_code)
+                    feed = ElementTree.fromstring(result.content)
+                    self.assertEqual("https://redmine.example" + target, feed.find("{*}link").get("href"))
+                    base = {"/news.atom": "/news", "/news.atom?project_id=cookbook": "/projects/cookbook/news",
+                            "/projects/1/news.atom": "/projects/1/news"}[url]
+                    alternate = feed.find("{*}link[@rel='alternate']").get("href")
+                    self.assertEqual(f"https://redmine.example{base}?page={page}", alternate)
+                    titles = [item.findtext("{*}title").removeprefix("Cookbook - ") for item in feed.findall("{*}entry")]
+                    self.assertEqual(expected, titles)
+            for query in ("key=x", "page=2&page=1", "page=-1", "page=0", "limit=10", "project_id=", "project_id=../x"):
+                self.assertEqual(400, (await client.get("/news.atom?" + query)).status_code, query)
+            self.assertEqual(400, (await client.get("/projects/1/news.atom?project_id=2")).status_code)
+            self.db.executescript("UPDATE settings SET value='15' WHERE name='feeds_limit'")
+            self.assertEqual(10, (await client.get("/news.atom")).text.count("<entry>"))
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE builtin=2")
+            self.assertNotIn("/news.atom", (await client.get("/")).text)
+            self.assertEqual(401, (await client.get("/news.atom")).status_code)
+            self.assertEqual(200, (await client.get("/projects/1/news.atom")).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='news'")
+            self.assertEqual(403, (await client.get("/projects/1/news.atom")).status_code)
+
+    async def test_news_atom_read_credentials_and_scopes(self):
+        oauth, key = self._account_credentials()
+        self._attachment_storage()
+        self._add_project_content()
+        self.db.executescript("INSERT INTO settings VALUES('text_formatting','none')")
+        paths = ("/news.atom", "/projects/cookbook/news.atom")
+        async with self._account_client("off", news_mode="oauth+api-key", document_mode="oauth+api-key") as client:
+            for url in ("/news/1.atom", "/documents.atom", "/projects/1/documents.atom", "/news.atom/new"):
+                self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+            for url in paths:
+                self.assertEqual(401, (await client.get(url)).status_code)
+                self.assertEqual(200, (await client.get(url, headers=oauth)).status_code)
+                self.assertEqual(200, (await client.get(url, headers=key)).status_code)
+                self.assertEqual(403, (await client.get(url, headers=key | oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project'")
+            for url in paths:
+                self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            self.db.executescript("INSERT INTO settings VALUES('feeds_limit','999')")
+            self.assertEqual(503, (await client.get("/news.atom", headers=key)).status_code)
+
     async def test_welcome_browser_transport_and_modes(self):
         self._welcome_login()
         for path in ("/", "/robots.txt"):
@@ -9492,7 +9624,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Studio &amp; Co", public.text)
             self.assertIn("<strong>Hello</strong>", public.text)
             self.assertNotIn("allow-scripts", public.headers["content-security-policy"])
-            for hidden in ("<script>", "Internal", "Private", "Disabled", "Archived", 'href="/news', 'href="/issues'):
+            for hidden in ("<script>", "Internal", "Private", "Disabled", "Archived", '<a href="/news', 'href="/issues'):
                 self.assertNotIn(hidden, public.text)
             cookie = await self._sign_in(client, password)
             member = await client.get("/")

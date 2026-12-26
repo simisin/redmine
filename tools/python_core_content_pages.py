@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 
 from python_catalog import MAX_ROWS, WriteOperation
+from python_core_atom import discovery
 from python_core_attachment_writes import _check_upload, receive_upload, stage_file
 from python_core_attachments import add_attachments, attachment_type, author_resolver
 from python_core_auth import authenticated_snapshot
@@ -25,6 +26,7 @@ from python_core_issue_list import _select
 from python_core_issue_view import issue_markup
 from python_core_membership_writes import bounded_rows
 from python_core_news import _comments, _projects, browser_news
+from python_core_news_atom import news_feed
 from python_core_project_files import MAX_REQUEST, multipart_files
 from python_core_project_tree import permitted
 from python_core_projects import (
@@ -44,7 +46,7 @@ from python_core_writes import WriteResponse, check_form_request, decode_body, i
 
 CONTENT = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/(?P<module>news|documents)"
-    r"(?:(?P<new>/new)|/(?P<id>[1-9][0-9]{0,18})(?:(?P<edit>/edit)|(?P<upload>/add_attachment)"
+    r"(?:(?P<atom>\.atom)|(?P<new>/new)|/(?P<id>[1-9][0-9]{0,18})(?:(?P<edit>/edit)|(?P<upload>/add_attachment)"
     r"|(?P<comment>/comments)(?:/(?P<cid>[1-9][0-9]{0,18}))?)?)?"
 )
 CSS = STYLE + REACTION_STYLE + """
@@ -75,6 +77,8 @@ def content_route(path, query, news_mode, document_mode):
     if not route:
         return None
     news = route["module"] == "news"
+    if route["atom"] and not news:
+        return None
     if (news_mode if news else document_mode) == "off":
         return None
     if route["key"] and route["id"] or not news and (route["comment"] or not route["key"] and not route["id"]):
@@ -88,7 +92,7 @@ def content_route(path, query, news_mode, document_mode):
 def content_methods(route):
     if route["comment"] or route["upload"]:
         return ("POST",)
-    if route["new"] or route["edit"] or not (route["key"] or route["id"]):
+    if route["atom"] or route["new"] or route["edit"] or not (route["key"] or route["id"]):
         return ("GET", "HEAD")
     return ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE") if route["id"] else ("GET", "HEAD", "POST")
 
@@ -187,11 +191,13 @@ def _news_list(db, caller, project, query, language, writable):
         WHERE n.project_id IN ({marks}) ORDER BY n.created_on DESC,n.id {order} LIMIT ? OFFSET ?
     """, (*pids, limit + 1, offset)).fetchall()
     authors = author_resolver(db, language, caller)({r["author_id"] for r in rows if r["author_id"]})
-    parts = [_start("News", CSS), "<header><h1>News</h1>"]
+    base = _base(project, "news") if project else "/news"
+    feed = base + ".atom"
+    parts = [_start("News", CSS, head=discovery(feed, "News")), "<header><h1>News</h1>",
+             f'<a href="{feed}" type="application/atom+xml">News Atom</a>']
     if project:
         parts.append(f'<small>{escape(project["name"])}</small>')
     if writable:
-        base = _base(project, "news") if project else "/news"
         parts.append(f'<a href="{base}/new">New news</a>')
     parts.append("</header>")
     if not rows:
@@ -511,6 +517,8 @@ def _upload(path, credential, route, options, identity, headers, body, language)
 
 async def content_page(path, credential, route, method, query, language, headers, host, options, receive, length, slots, body):
     try:
+        if route["atom"]:
+            return await asyncio.to_thread(news_feed, path, credential, route, query, language, host, options)
         if method in ("GET", "HEAD"):
             return await asyncio.to_thread(_read, path, credential, route, query, language, options)
         if not route["upload"]:

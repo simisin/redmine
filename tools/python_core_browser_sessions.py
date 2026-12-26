@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from python_catalog import WriteOperation, _boolean, browser_snapshot
+from python_catalog import WriteOperation, _boolean, anonymous_id, browser_snapshot
 from python_core_auth import Caller, _utc
 from python_core_projects import ProjectUnavailable
 from python_core_user_policy import password_digest
@@ -166,6 +166,13 @@ def session_user(db, host, secret, policy, now):
     return user
 
 
+def login_required(db):
+    rows = db.execute("SELECT value FROM settings WHERE name='login_required' LIMIT 2").fetchall()
+    if len(rows) > 1 or rows and rows[0][0] not in ("0", "1"):
+        raise ValueError("Invalid site login policy")
+    return not rows or rows[0][0] != "0"
+
+
 class BrowserRedirect(Exception):
     def __init__(self, path, cookie=None):
         self.path = path
@@ -216,6 +223,20 @@ class BrowserSession:
     def workspace_nav(self):
         links = "".join(f'<a href="{url}">{label}</a>' for url, label in self.navigation())
         return f'<nav aria-label="Workspace">{links}</nav>'
+
+    @contextmanager
+    def public_read(self, path):
+        """Only home and news feeds allow visitors. Never downgrade a signed-in cookie."""
+        if self.secret.startswith(b"s"):
+            with self.snapshot(path) as (db, caller):
+                login_required(db)
+                yield db, caller
+            return
+        with browser_snapshot(path, WriteOperation.BROWSER_SESSION) as db:
+            if login_required(db):
+                raise BrowserRedirect("/login")
+            anonymous_id(db)
+            yield db, None
 
     @contextmanager
     def snapshot(self, path, operation=None):
