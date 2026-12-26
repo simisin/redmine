@@ -116,7 +116,7 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
 
 
 def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, reaction_mode, journal_edits, browser, query,
-             navigation, session, wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled, time_enabled,
+             navigation, session, wiki_enabled, wiki_downloads, thumbnails, editor_enabled, creation_enabled, time_enabled,
              time_writable, repository_enabled):
     pid = issue["project"]["id"]
     if journal_edits and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
@@ -159,7 +159,7 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
         if (entry["notes"] or "").strip():
             blocks[f'journal-{entry["id"]}-notes'] = entry["notes"]
     payload = issue_markup(db, caller, issue["project"]["id"], blocks, issue.get("attachments", []),
-                           language, wiki_enabled, downloads, thumbnails, history_size)
+                           language, wiki_enabled, wiki_downloads, thumbnails, history_size)
     iid = issue["id"]
     actions = [(f"/projects/{pid}/issues", "Issues"), (f"/issues/{iid}.atom", "History Atom"),
                (f"/issues/{iid}.pdf", "PDF")]
@@ -182,7 +182,7 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
     return issue, statuses, payload, actions, display_fields(db, issue, keys)
 
 
-def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloads, thumbnails, history_size=0,
+def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, wiki_downloads, thumbnails, history_size=0,
                  *, issue_links=True):
     texts = list(blocks.values())
     if history_size + sum(len(text.encode()) for text in texts) > MAX_BODY:
@@ -191,7 +191,7 @@ def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloa
         return None
     links, includes, recent = {}, {}, {}
     if wiki_enabled and caller.permits_scope("view_wiki_pages"):
-        links, includes, recent = _wiki_context(db, caller, pid, texts, downloads, thumbnails)
+        links, includes, recent = _wiki_context(db, caller, pid, texts, wiki_downloads, thumbnails)
         texts.extend(page["text"] for page in includes.values())
     formatting = wiki_format(db)
     return dict(blocks=blocks, formatting=formatting, links=links, includes=includes, recent=recent,
@@ -212,7 +212,7 @@ def markup_files(files, thumbnails):
     return dict(images=image_index(files, thumbnails), attachments=attachments)
 
 
-def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails, *, session=None):
+def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails, *, session, wiki_downloads):
     reference = f'{issue["tracker"]["name"]} #{issue["id"]}'
     subject = escape(issue["subject"])
     badge = " · Private" if issue["is_private"] else ""
@@ -276,7 +276,7 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
         # Keep the sandbox flags together so Strict cookies work on links and images.
         policy += b" allow-same-origin"
     policy += b" allow-downloads"
-    if downloads:
+    if downloads or wiki_downloads:
         policy += b"; img-src 'self'"
     if session:
         policy += b"; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
@@ -288,12 +288,16 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off",
                     watcher_mode="off", reaction_mode="off", journal_edits=False, session=None,
                     navigation=None, remember=True):
+    # Browser storage can also be configured exclusively for other workspace modules.
+    downloads = files is not None and (session is None or session.issue_files != "off")
+    wiki_downloads = wiki_enabled and files is not None and (session is None or session.wiki_mode.endswith("+files"))
     if route["format"] == "pdf":
         from python_core_issue_pdf import issue_pdf
         if query:
             raise InvalidProjectQuery
         return issue_pdf(path, route, origin, language, credential, session, files,
-                         thumbnails, repository_enabled)
+                         thumbnails, repository_enabled, downloads=downloads,
+                         wiki_enabled=wiki_enabled, wiki_downloads=wiki_downloads)
     if route["format"] == "atom":
         if query:
             raise InvalidProjectQuery
@@ -302,12 +306,11 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
         return atom.document(*payload)
     if query and (not session or watcher_mode == "off"):
         raise InvalidProjectQuery
-    downloads = files is not None
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
     prepare = partial(_prepare, browser=session is not None, reaction_mode=reaction_mode,
                       session=session, navigation=navigation,
                       journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
-                      query=query, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
+                      query=query, wiki_enabled=wiki_enabled, wiki_downloads=wiki_downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
                       time_enabled=time_enabled, time_writable=time_writable, repository_enabled=repository_enabled)
     issue, statuses, payload, actions, custom = read_issues(
@@ -315,7 +318,8 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
     )
     # Release the snapshot before starting the isolated formatter.
     fragments = json.loads(_render(payload)) if payload else {}
-    document = _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails, session=session)
+    document = _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
+                        session=session, wiki_downloads=wiki_downloads)
     if remember and issue.get("commit_navigation"):
         issue["commit_navigation"]()
     return document

@@ -114,7 +114,8 @@ def _preview_files(db, access, issue, data, files, downloads, thumbnails):
     return items
 
 
-def _preview(db, caller, access, issue, headers, body, language, files, downloads, thumbnails, wiki_enabled):
+def _preview(db, caller, access, issue, headers, body, language, files, downloads, thumbnails, wiki_enabled,
+             wiki_downloads):
     def reject(_):
         raise InvalidProjectQuery
 
@@ -130,7 +131,7 @@ def _preview(db, caller, access, issue, headers, body, language, files, download
         raise InvalidProjectQuery from error
     items = _preview_files(db, access, issue, data, files, downloads, thumbnails)
     blocks = {"preview": text} if text.strip() else {}
-    return issue_markup(db, caller, issue["project_id"], blocks, items, language, wiki_enabled, downloads, thumbnails)
+    return issue_markup(db, caller, issue["project_id"], blocks, items, language, wiki_enabled, wiki_downloads, thumbnails)
 
 
 def new_preview(query):
@@ -217,7 +218,7 @@ def issue_editor(path, route, method, credential, query, headers, body, language
             if params.get("project_id") not in (None, project["identifier"], str(project["id"])):
                 raise InvalidProjectQuery
             payload = _preview(db, caller, access, issue, headers, body, language, files, downloads,
-                               thumbnails, wiki_enabled)
+                               thumbnails, wiki_enabled, session.wiki_mode.endswith("+files") if session else downloads)
         else:
             params = query_parameters(query, {"project_id", "tracker_id", "status_id", "lock_version"})
             if params:

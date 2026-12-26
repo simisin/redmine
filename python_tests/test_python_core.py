@@ -5210,6 +5210,123 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _browser_issue_wiki(self):
+        password, (oauth, key, root) = self._browser_wiki_login()
+        self.db.executescript("""
+            ALTER TABLE enumerations ADD COLUMN position_name TEXT DEFAULT 'default';
+            UPDATE wiki_pages SET title='Manual' WHERE id=1;
+            UPDATE wiki_contents SET text='**Release steps** {{include(Manual)}}' WHERE page_id=2;
+            UPDATE wiki_contents SET text='Check the build. ![Diagram](map.png) {{thumbnail(map.png,size=80)}}'
+                WHERE page_id=1;
+            UPDATE wiki_contents SET text='Restricted project text' WHERE page_id=3;
+            UPDATE issues SET description='[[abc|Instructions]] {{include(abc)}} ![Ticket](map.png)' WHERE id=1;
+            UPDATE journals SET notes='Read [[Manual]] {{include(private:Hidden)}}' WHERE id=1;
+            UPDATE journals SET notes='Restricted note',user_id=23 WHERE id=2;
+            DELETE FROM settings WHERE name='text_formatting';
+            INSERT INTO settings VALUES('text_formatting','common_mark');
+            UPDATE attachments SET container_id=1,filename='map.png',content_type='image/png' WHERE id IN (1,3);
+        """)
+        data = (Path(__file__).resolve().parents[1] / "test/fixtures/files/2010/11/101123161450_testfile_1.png").read_bytes()
+        with self.db:
+            for aid in (1, 3):
+                target = root / f"26120101010{aid}_map.png"
+                target.write_bytes(data)
+                target.chmod(0o600)
+                self.db.execute("UPDATE attachments SET disk_filename=?,disk_directory='',filesize=?,digest=? WHERE id=?",
+                                (target.name, len(data), hashlib.sha256(data).hexdigest(), aid))
+        return password, oauth, key, root
+
+    async def test_browser_issue_wiki_history_previews_and_revocation(self):
+        password, _, _, root = self._browser_issue_wiki()
+        options = dict(browser_issue_mode="read", browser_project_mode="read", browser_issue_write_mode="create+update",
+                       files=root, thumbnails="images")
+        async with self._browser(**options) as client:
+            await self._sign_in(client, password)
+            page = await client.get("/issues/1")
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("Release steps", page.text)
+            self.assertNotIn('class="wiki-page"', page.text)
+        async with self._browser(**options, browser_wiki_mode="read+files") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/issues/1")
+            self.assertEqual(200, page.status_code)
+            self.assertIn("img-src 'self'", page.headers["content-security-policy"])
+            self.assertIn('href="/projects/cookbook/wiki/Abc"', page.text)
+            self.assertIn('href="/projects/cookbook/wiki/Manual"', page.text.split('id="journal-1-notes"')[1])
+            self.assertNotRegex(page.text, "Restricted project text|Restricted note|info.pdf|/attachments/download/1/")
+            self.assertIn('src="/attachments/thumbnail/3/80"', page.text)
+            self.assertEqual(200, (await client.get("/attachments/download/3/map.png")).status_code)
+            self.assertEqual(403, (await client.get("/attachments/download/1/map.png")).status_code)
+            draft = {"text": "[[abc]] {{include(abc)}} ![Ticket](map.png)"}
+            for editor, query in (("/projects/1/issues/new", "project_id=1"), ("/issues/1/edit", "issue_id=1")):
+                headers = self._editor_headers(await client.get(editor), "preview")
+                preview = await client.post("/issues/preview?" + query, headers=headers, json=draft)
+                self.assertEqual(200, preview.status_code)
+                self.assertIn("<strong>Release steps</strong>", preview.text)
+                self.assertIn('src="/attachments/download/3/map.png"', preview.text)
+                self.assertNotIn('/attachments/download/1/', preview.text)
+            revoke = "UPDATE roles SET permissions=replace(permissions, ':view_wiki_pages', ':unused') WHERE id=?"
+            with self.db:
+                self.db.execute(revoke, (9,))
+            self.assertIn('class="wiki-page"', (await client.get("/issues/1")).text)
+            with self.db:
+                self.db.execute(revoke, (8,))
+            for response in (await client.get("/issues/1"),
+                             await client.post("/issues/preview?issue_id=1", headers=headers, json=draft)):
+                self.assertEqual(200, response.status_code)
+                self.assertNotRegex(response.text, "Release steps|Check the build|/attachments/download/3/|/attachments/thumbnail/3/")
+                self.assertNotIn('class="wiki-page"', response.text)
+            self.assertEqual(403, (await client.get("/attachments/download/3/map.png")).status_code)
+
+    async def test_browser_issue_pdf_wiki_and_issue_files_are_independent(self):
+        password, _, _, root = self._browser_issue_wiki()
+        for wiki, files in (("read", "read"), ("read+files", "off"), ("read+files", "read"), ("off", "off")):
+            async with self._browser(browser_issue_mode="read", browser_project_mode="read", browser_wiki_mode=wiki,
+                                     browser_issue_file_mode=files, files=root, thumbnails="images") as client:
+                await self._sign_in(client, password)
+                page = await client.get("/issues/1")
+                self.assertEqual(200, page.status_code)
+                self.assertEqual(files == "read", 'src="/attachments/download/1/map.png"' in page.text)
+                self.assertEqual(wiki == "read+files", 'src="/attachments/download/3/map.png"' in page.text)
+                with patch("python_core_issue_pdf._render", wraps=release_render) as worker:
+                    result = await client.get("/issues/1.pdf")
+                    self.assertEqual(200, result.status_code)
+                    self.assertTrue(result.content.startswith(b"%PDF-"))
+                    payload, = worker.call_args.args
+                self.assertNotRegex(json.dumps(payload), "Restricted project text|Restricted note")
+                markup = payload["markup"]
+                self.assertEqual(wiki != "off", bool(markup["includes"]))
+                self.assertEqual(files == "read", bool(payload["issue_pdf"]["attachments"]))
+                self.assertEqual(files == "read", bool(markup["images"]))
+                if files == "read":
+                    self.assertEqual(1, markup["images"]["map.png"]["id"])
+                images = markup["includes"].get(1, {}).get("images", {})
+                self.assertEqual(wiki == "read+files", bool(images))
+                if images:
+                    self.assertEqual(3, images["map.png"]["id"])
+                    self.assertIn("data", images["map.png"])
+                    self.assertNotIn("src", images["map.png"])
+                self.assertEqual(files == "read" or bool(images), b"/Subtype /Image" in result.content)
+
+    async def test_issue_pdf_wiki_scope_shared_budget_and_digest(self):
+        _, oauth, _, root = self._browser_issue_wiki()
+        self.db.executescript("""
+            UPDATE settings SET value='1' WHERE name='rest_api_enabled';
+            UPDATE oauth_access_tokens SET scopes='view_issues view_wiki_pages view_project';
+        """)
+        path = "/issues/1.pdf"
+        async with self._account_client(issue_mode="oauth", download_mode="oauth", wiki_mode="oauth",
+                                        files=root) as client:
+            target = root / "261201010103_map.png"
+            with patch("python_core_wiki_attachments.MAX_IMAGE_BYTES", target.stat().st_size):
+                self.assertEqual(503, (await client.get(path, headers=oauth)).status_code)
+            target.write_bytes(b"x" * target.stat().st_size)
+            self.assertEqual(503, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            with patch("python_core_issue_pdf._render", wraps=release_render) as worker:
+                self.assertEqual(200, (await client.get(path, headers=oauth)).status_code)
+                self.assertFalse(worker.call_args.args[0]["markup"]["includes"])
+
     async def test_browser_issue_pdf_history_permissions_and_download(self):
         password, _ = self._browser_issue_login()
         self.db.executescript("""

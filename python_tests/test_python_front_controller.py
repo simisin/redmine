@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from contextlib import ExitStack, closing
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -994,22 +994,18 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
              ) in self.dedicated_json_owner_modes():
             module = sys.modules[modules[name]]
             original_sqlite_file = module._sqlite_file
-            previous_database_path = None
             for fault in ("missing-wal", "missing-shm", "main-inode-swap",
                           "wal-inode-swap", "shm-inode-swap", "stale-setting",
                           "rollback-no-sidecars", "wal-unchanged"):
-                with self.subTest(mode=name, fault=fault):
-                    if previous_database_path is not None:
-                        for suffix in ("-wal", "-shm", ""):
-                            Path(f"{previous_database_path}{suffix}").unlink(
-                                missing_ok=True,
-                            )
-                    database_path, _original_body, token, front = getattr(self, prepare)()
-                    previous_database_path = database_path
-                    keeper = None
+                with self.subTest(mode=name, fault=fault), ExitStack() as stack:
+                    # Keep damaged databases and their sidecars isolated until test teardown.
+                    case = tempfile.mkdtemp(dir=self.directory.name)
+                    with patch.object(self, "directory", SimpleNamespace(name=case)):
+                        database_path, _original_body, token, front = getattr(self, prepare)()
+                    self.assertEqual(Path(case), database_path.parent)
                     if fault in {"missing-wal", "missing-shm", "wal-inode-swap",
                                  "shm-inode-swap", "wal-unchanged"}:
-                        keeper = sqlite3.connect(database_path)
+                        keeper = stack.enter_context(closing(sqlite3.connect(database_path)))
                         self.assertEqual(
                             "wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0],
                         )
@@ -1061,15 +1057,11 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                         (204, getattr(self, approval)(), [b""]),
                         (599, [], [b"unused"]),
                     ]
-                    try:
-                        with patch.object(module, "_sqlite_file", side_effect=checked_file):
-                            output = await self.request(
-                                front=front, method="GET", path=path, query=b"",
-                                chunks=[b""], headers=request_headers,
-                            )
-                    finally:
-                        if keeper is not None:
-                            keeper.close()
+                    with patch.object(module, "_sqlite_file", side_effect=checked_file):
+                        output = await self.request(
+                            front=front, method="GET", path=path, query=b"",
+                            chunks=[b""], headers=request_headers,
+                        )
                     self.assertFalse(
                         any(token in value for _, value in output[0]["headers"])
                         or any(token in item.get("body", b"") for item in output[1:]),

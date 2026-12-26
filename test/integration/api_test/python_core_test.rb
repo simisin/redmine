@@ -7514,16 +7514,20 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       response = native_responses(['/issues/1'], :auth_headers => headers).first
       assert_equal 200, response['status']
       summary = Nokogiri::HTML(response['issue_html'])
-      detail = browser_issue_pages(['/issues/1']).first
+      pages = browser_reads(['/projects/ecookbook/wiki/Another_page', '/issues/1'])
+      assert_equal [200, 200], pages.pluck('status')
+      detail = Nokogiri::HTML(pages.last['issue_html'])
       assert_equal issue.subject, detail.at_css('h1').text
       assert_equal summary.css('#history .note').pluck('id'), detail.css('#history .note').pluck('id')
       assert_equal summary.css('#history .journal-note').map(&:text), detail.css('#history .journal-note').map(&:text)
       ['#issue_description_wiki.wiki', '#journal-2-notes.wiki.journal-note'].each do |selector|
         expected = css_select(selector).first
-        actual = summary.at_css(selector)
         assert_equal 2, expected.css('a').size
-        assert_equal expected.css('a').pluck('href'), actual.css('a').pluck('href')
-        assert_equal expected.text.strip, actual.text.strip
+        [summary, detail].each do |document|
+          actual = document.at_css(selector)
+          assert_equal expected.css('a').pluck('href'), actual.css('a').pluck('href')
+          assert_equal expected.text.strip, actual.text.strip
+        end
       end
     end
   ensure
