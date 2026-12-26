@@ -676,7 +676,11 @@ queries, change the displayed dates and open visible issues. Changing the
 display does not update saved queries or preferences.
 
 Configure issue changes, file transfers and saved query editing separately.
-Keep Gantt defaults on Rails or use header credentials on a separate origin.
+To allow [saving Gantt defaults](#saving-gantt-defaults), set
+`REDMINE_PYTHON_CORE_BROWSER_GANTT_PREFERENCE_MODE=edit` with
+`read+schedule`. The default is `off`. The form uses the local session
+and a token bound to the action and revision. Saving rechecks the current
+schedule permission and saved query visibility. REST can stay disabled.
 Do not send a cookie together with a credential header.
 
 ### Browser issue actions
@@ -1961,7 +1965,7 @@ Right-click a row or its bar, press Shift+F10 on the subject, or choose **⋯** 
 
 #### Saving Gantt defaults
 
-Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` and `REDMINE_PYTHON_CORE_ISSUE_MODE` for the same credential type. Choose the number of months and zoom, select **Apply**, then **Save as defaults**. Only the displayed month count and zoom become personal defaults, shared by global and project charts. The redirect keeps the current date window and filters.
+For browser sessions, enable [Gantt preference editing](#browser-gantt-and-calendar). For header authentication, enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` and `REDMINE_PYTHON_CORE_ISSUE_MODE` for the same credential type. Choose the number of months and zoom, select **Apply**, then **Save as defaults**. Only the displayed month count and zoom become personal defaults, shared by global and project charts. The redirect keeps the current date window and filters.
 
 The form submits a same-origin HTTPS POST to `/issues/gantt/preferences` or `/projects/:project_id/issues/gantt/preferences`. The server rechecks access, the configured month limit and the caller's preference revision. If another edit changed the preferences, reload the chart after HTTP 409. Duplicate preference rows and unsupported preference documents disable saving. The two values use Rails integer keys `:gantt_months` and `:gantt_zoom` in `user_preferences.others`.
 
