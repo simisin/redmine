@@ -595,6 +595,35 @@ same-origin POSTs and an action-specific token. The JSON and XML write
 routes remain header-only. Restore `read` to disable manual changes or
 `off` to disable browser repository access, then restart.
 
+### Browser search
+
+Enable [browser projects](#browser-projects) and set
+`REDMINE_PYTHON_CORE_BROWSER_SEARCH_MODE=read` on the standalone HTTPS
+service. Restart the service and open **Search** from the project
+navigation or **Search project** from a project overview. The default
+is `off`. REST can stay disabled.
+
+Use `/search` or `/projects/{id-or-identifier}/search` to search all
+projects, memberships, bookmarks, the current project or its subtree.
+Filter by type, match all or any words, restrict to titles or open
+issues, or include or isolate attachment names and descriptions.
+Project file matches require the files module and file visibility.
+Search terms appear in the URL. Avoid entering secrets.
+
+Each page rechecks the session and permissions. Type counts and
+pagination use the same visible records. The page size follows
+`search_results_per_page` with a default of 10 and a maximum of 100.
+Queries accept up to 256 characters and five search terms within the
+2,048-byte query string limit, including space for pagination.
+Enter a visible issue number with or without `#` to open it when
+browser issue reads are enabled.
+
+Authorized matches remain visible as text when their browser reader
+is disabled. Revision links require a registered, synchronized Git
+repository with a recorded checkpoint and full commit ID. The destination rechecks
+repository access. Rails autocomplete, plugin search providers and
+conversion to an issue list filter remain separate.
+
 ### Browser issue reads
 
 After setting up [local browser sign-in](#local-browser-authentication), set

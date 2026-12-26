@@ -75,6 +75,7 @@ from python_core_membership_writes import change_membership
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_relation_writes import change_relation
+from python_core_browser_search import BROWSER_SEARCH, browser_search_page
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_imports import IMPORT_PATH, import_methods, import_page
@@ -148,6 +149,7 @@ class PythonCore:
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
+                 browser_search_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
                  browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
                  browser_wiki_mode: str = "off", browser_wiki_admin_mode: str = "off",
@@ -209,6 +211,9 @@ class PythonCore:
         if browser_project_mode != "off" and self.browser_attempts is None:
             raise ValueError("Browser projects require local browser authentication")
         self.browser_projects = frozenset(browser_project_mode.split("+")) - {"off"}
+        if browser_search_mode not in ("off", "read") or browser_search_mode == "read" and not self.browser_projects:
+            raise ValueError("Browser search requires project access and supports only read mode")
+        self.browser_search = browser_search_mode == "read"
         for mode in (browser_project_settings_mode, browser_membership_mode, browser_roadmap_mode, browser_project_file_mode):
             if mode not in ("off", "read", "edit"):
                 raise ValueError("Invalid browser project feature mode")
@@ -435,6 +440,7 @@ class PythonCore:
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
         use_projects = bool(self.browser_projects) and not header_auth
+        search_page = BROWSER_SEARCH.fullmatch(path) if use_projects and self.browser_search else None
         use_settings = use_projects and self.browser_project_settings_mode != "off"
         use_members = use_projects and self.browser_membership_mode != "off"
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
@@ -606,7 +612,7 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or browser_upload or wiki_stream or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (browser or search_page or browser_upload or wiki_stream or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
                    or document_upload or comment or wiki_admin or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
@@ -630,7 +636,7 @@ class PythonCore:
             browser_wiki = editor
         elif use_wiki and wiki_view and (reader is read_wiki_view or not linked["format"]):
             browser_wiki = linked
-        browser_editor = browser_editor or browser_wiki or browser_link or (use_repository and repository)
+        browser_editor = browser_editor or search_page or browser_wiki or browser_link or (use_repository and repository)
         if wiki_view and not browser_wiki and self.wiki_mode == "off":
             return await respond(404)
         wiki_route = wiki_stream or editor or wiki_admin or wiki_action or (linked if reader is read_wiki or wiki_view else None)
@@ -1039,7 +1045,7 @@ class PythonCore:
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
-                            self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files,
+                            self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files, self.browser_search,
                         )
                     if browser_upload or wiki_stream:
                         if self.uploads.locked():
@@ -1058,6 +1064,12 @@ class PythonCore:
                             self.files if self.browser_wiki_files else None,
                         )
                         return await respond(*result)
+                    if search_page:
+                        result = await asyncio.to_thread(
+                            browser_search_page, self.database, session, search_page, raw_query, language,
+                            issues=self.browser_issues, content=local_content, registry=self.registry if use_repository else None,
+                        )
+                        return await respond(*browser_response(result))
                     if browser_content:
                         writable = browser_content.startswith("edit")
                         can_upload = browser_content == "edit+files"
@@ -1614,6 +1626,7 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_search_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_SEARCH_MODE", "off"),
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
         browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
         browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),

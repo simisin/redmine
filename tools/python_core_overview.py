@@ -141,6 +141,8 @@ def overview(db, caller, project, language, enabled, jump, policy, bookmark, ses
     context = tree if policy.get("display_subprojects_issues", "1") == "1" else scope(db, caller, pid, False)
     links = _navigation(db, pid, context, enabled, browser=session is not None)
     if session:
+        if session.search:
+            links["search"] = "Search project"
         if "settings" in links and (project["status"] != 1 or not permitted(db, caller, pid, "edit_project")):
             links.pop("settings", None)
         if project["status"] == 1 and "members" in enabled and permitted(db, caller, pid, "manage_members"):

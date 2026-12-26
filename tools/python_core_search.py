@@ -142,8 +142,11 @@ def _access(db: sqlite3.Connection, pid: int | None, params: dict, caller: Calle
     # A single-project search drops unavailable types before applying the requested checkboxes.
     if pid is not None and scope not in ("all", "subprojects", "my_projects", "bookmarks"):
         allowed = {k: v for k, v in allowed.items() if v and k != "projects"}
-    selected = {k: v for k, v in allowed.items() if params.get(k, "").strip()}
-    return selected or allowed, access
+    return allowed, access
+
+
+def selected_types(allowed, params):
+    return {k: v for k, v in allowed.items() if params.get(k, "").strip()} or allowed
 
 
 def _matches(columns: tuple[str, ...], words: list[str], all_words: bool, args: list) -> str:
@@ -153,7 +156,8 @@ def _matches(columns: tuple[str, ...], words: list[str], all_words: bool, args: 
     return "(" + (" AND " if all_words else " OR ").join([f"({predicate})"] * len(words)) + ")"
 
 
-def _predicate(source: Source, words: list[str], params: dict, access: Access, args: list) -> str:
+def _predicate(source: Source, words: list[str], params: dict, access: Access, args: list,
+               file_projects=None) -> str:
     titles = bool(params.get("titles_only", "").strip())
     all_words = bool(params.get("all_words", "1").strip())
     attachments = params.get("attachments", "").strip() or "0"
@@ -189,15 +193,18 @@ def _predicate(source: Source, words: list[str], params: dict, access: Access, a
             scope = journal_scope(access.roles, args, access.caller, include_own=False)
             clauses.append(f'EXISTS (SELECT 1 {scope} AND {_matches(("j.notes",), words, all_words, args)})')
     if source.model != "Changeset" and (attachments == "only" or (not titles and attachments != "0")):
+        guard = ""
+        if source.model == "Project" and file_projects is not None:
+            guard = f"i.id IN ({_marks(file_projects)}) AND "
+            args.extend(file_projects)
         args.append(source.model)
-        clauses.append("EXISTS (SELECT 1 FROM attachments a WHERE a.container_type=? AND a.container_id=i.id "
+        clauses.append(guard + "EXISTS (SELECT 1 FROM attachments a WHERE a.container_type=? AND a.container_id=i.id "
                        f'AND {_matches(("a.filename", "a.description"), words, all_words, args)})')
     return "(" + " OR ".join(clauses or ["0"]) + ")"
 
 
-def _page(db: sqlite3.Connection, pid: int | None, words: list[str], params: dict,
-          offset: int, limit: int, caller: Caller | None) -> tuple[int, list]:
-    allowed, access = _access(db, pid, params, caller)
+def hit_query(allowed, access, words, params, *, file_projects=None):
+    """Build the authorized hit relation before pagination or type counts."""
     queries, args = [], []
     for priority, (kind, projects) in enumerate(allowed.items()):
         if not projects:
@@ -211,16 +218,22 @@ def _page(db: sqlite3.Connection, pid: int | None, words: list[str], params: dic
         else:
             visible = f"{source.project} IN ({_marks(projects)})"
             args.extend(projects)
-        condition = _predicate(source, words, params, access, args)
+        condition = _predicate(source, words, params, access, args, file_projects)
         # Rails ranks by epoch seconds. Ignore fractional seconds before comparing IDs.
         queries.append(f"""
             SELECT '{kind}' AS kind, i.id, strftime('%s',substr({source.date},1,19)) + 0 AS rank,
                    {priority} AS priority FROM {source.tables} WHERE {visible} AND {condition}
         """)
-    if not queries:
+    return " UNION ALL ".join(queries), args
+
+
+def _page(db: sqlite3.Connection, pid: int | None, words: list[str], params: dict,
+          offset: int, limit: int, caller: Caller | None) -> tuple[int, list]:
+    allowed, access = _access(db, pid, params, caller)
+    hits, args = hit_query(selected_types(allowed, params), access, words, params)
+    if not hits:
         return 0, []
     # The key-tracking connection permits direct reads and rejects named SQL sources.
-    hits = " UNION ALL ".join(queries)
     rows = db.execute(f"""
         SELECT count(*) OVER () AS total, kind, id FROM ({hits})
         ORDER BY rank DESC,id DESC,priority LIMIT ? OFFSET ?
@@ -290,7 +303,8 @@ def _event(kind: str, row: sqlite3.Row, origin: str, locale: str) -> dict:
             "description": description, "datetime": timestamp(row["event_date"])}
 
 
-def _results(db: sqlite3.Connection, page: list, origin: str, language: bytes, caller: Caller | None) -> list[dict]:
+def _results(db: sqlite3.Connection, page: list, origin: str, language: bytes, caller: Caller | None,
+             *, decorate=None) -> list[dict]:
     if not page:
         return []
     settings = caller_language(db, caller.user["id"] if caller else None, language_settings(db))
@@ -308,7 +322,10 @@ def _results(db: sqlite3.Connection, page: list, origin: str, language: bytes, c
             key = (kind, row["id"])
             if key in events:
                 raise ValueError("Ambiguous search result")
-            events[key] = _event(kind, row, origin, locale)
+            event = _event(kind, row, origin, locale)
+            if decorate:
+                decorate(event, kind, row)
+            events[key] = event
     if len(events) != len(page):
         raise ValueError("Missing search result")
     return [events[key] for key in page]

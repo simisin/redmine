@@ -189,6 +189,7 @@ class BrowserSession:
     wiki_mode: str = "off"
     wiki_admin: bool = False
     content_files: frozenset[str] = frozenset()
+    search: bool = False
 
     @property
     def time_writable(self):
@@ -204,6 +205,8 @@ class BrowserSession:
         links = [("/my/account", "My account"), ("/logout", "Sign out")]
         if self.dashboard:
             links.insert(0, ("/my/page", "My page"))
+        if self.search:
+            links.insert(0, ("/search", "Search"))
         if self.project_links:
             links.insert(0, ("/projects", "Projects"))
         return links

@@ -5227,6 +5227,21 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     originals&.each {|record, field, value| record.update_column(field, value)}
   end
 
+  test 'native browser search matches Rails global and project results for a local user' do
+    log_user('jsmith', 'jsmith')
+    paths = %w[/search?q=recipe /projects/ecookbook/search?q=recipe&issues=1
+               /search?q=recipe&scope=my_projects&issues=1&open_issues=1]
+    paths.zip(browser_reads(paths)).each do |path, result|
+      get path
+      assert_response :success
+      assert_equal 200, result['status'], path
+      expected = css_select('#search-results dt a').map {|link| link.text.strip}
+      assert_not_empty expected, path
+      html = Nokogiri::HTML(result['search_html'])
+      assert_equal expected, html.css('#search-results article h3').map {|node| node.text.strip}, path
+    end
+  end
+
   test 'native search matches Rails tokenization, associations and project scope' do
     assert_catalog_parity(
       %w[/search.json /search.xml /search.json?q=3 /search.xml?q=abcxyz /search.json?q=recipe
@@ -9572,6 +9587,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_project_settings_mode="edit" if browser else "off",
                            browser_membership_mode="edit" if browser else "off",
                            browser_roadmap_mode="edit" if browser else "off",
+                           browser_search_mode="read" if browser else "off",
                            browser_news_mode="edit" if browser else "off",
                            browser_document_mode="edit" if browser else "off",
                            browser_forum_mode="edit" if browser else "off",
@@ -9800,6 +9816,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if "/memberships" in path and path.endswith(("/new", "/edit")) and result["status"] == 200:
                   result["member_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
+              if browser and path.endswith("/search") and result["status"] == 200:
+                  result["search_html"] = response.decode()
               if browser and wiki:
                   # Inspect the queue without starting a delivery worker when REST is disabled.
                   with closing(sqlite3.connect(database)) as db:
