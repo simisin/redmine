@@ -146,6 +146,7 @@ class PythonCore:
                  repository_mode: str = "off", repository_write_mode: str = "off", browser_repository_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
+                 browser_gantt_preference_mode: str = "off",
                  browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
@@ -254,6 +255,11 @@ class PythonCore:
         self.browser_schedules = browser_issue_mode == "read+schedule"
         if self.browser_issues and self.browser_attempts is None:
             raise ValueError("Browser issue reads require local browser authentication")
+        if browser_gantt_preference_mode not in ("off", "edit"):
+            raise ValueError("Invalid browser Gantt preference mode")
+        self.browser_gantt_preferences = browser_gantt_preference_mode == "edit"
+        if self.browser_gantt_preferences and not self.browser_schedules:
+            raise ValueError("Browser Gantt preferences require browser schedule access")
         if browser_agile_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser agile mode")
         if browser_agile_mode != "off" and not self.browser_issues:
@@ -523,8 +529,10 @@ class PythonCore:
         browser_project = (directory or overview or activity) if use_projects else None
         browser_settings = use_settings and settings
         browser_members = use_members and member_page
+        use_gantt_preferences = self.browser_gantt_preferences and not header_auth
         gantt_save = (GANTT_SAVE.fullmatch(path)
-                      if "off" not in (self.issue_mode, self.preference_write_mode) else None)
+                      if use_gantt_preferences or "off" not in (self.issue_mode, self.preference_write_mode) else None)
+        browser_gantt_save = gantt_save if use_gantt_preferences else None
         use_session = not header_auth and self.browser_agile_mode != "off"
         agile = AGILE.fullmatch(path) if use_session or self.issue_mode != "off" else None
         browser_agile = agile if use_session else None
@@ -630,7 +638,7 @@ class PythonCore:
             self.browser_schedules or reader in (read_issue_list, read_issue_view)
         )
         browser_form = issue_form if session_issues and path != "/issues" else None
-        browser_route = browser_agile or browser_form or (linked if browser_issue else None)
+        browser_route = browser_gantt_save or browser_agile or browser_form or (linked if browser_issue else None)
         if browser_issue and not browser_form and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         if issue_view and not browser_issue and self.issue_mode == "off":
@@ -1149,7 +1157,7 @@ class PythonCore:
                         status, content, extra = await asyncio.to_thread(
                             browser_issue_request, self.database, session, browser_route, raw_query, headers, language,
                             self.browser_agile_mode, self.browser_writes, method, bytes(payload), self.files, self.thumbnails,
-                            repository_enabled=use_repository,
+                            repository_enabled=use_repository, gantt_preferences=self.browser_gantt_preferences,
                         )
                         return await respond(status, content, extra)
                     if browser:
@@ -1648,6 +1656,7 @@ def create_app() -> PythonCore:
         browser_query_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE", "off"),
         browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
+        browser_gantt_preference_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GANTT_PREFERENCE_MODE", "off"),
         browser_issue_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_FILE_MODE", "off"),
         browser_issue_write_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_WRITE_MODE", "off"),
         browser_agile_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_AGILE_MODE", "off"),

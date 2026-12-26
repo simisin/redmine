@@ -17,7 +17,7 @@ from python_core_browser_sessions import (
 )
 from python_core_calendar import CALENDAR_PATH, read_calendar
 from python_core_email_addresses import address_operation, address_page
-from python_core_gantt import GANTT_PATH, read_gantt
+from python_core_gantt import GANTT_PATH, GANTT_SAVE, read_gantt, save_gantt
 from python_core_issue_bulk_form import page
 from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
@@ -267,7 +267,7 @@ def browser_wiki_request(database, session, route, method, query, headers, body,
 
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
-                          files, thumbnails, *, repository_enabled=False):
+                          files, thumbnails, *, repository_enabled=False, gantt_preferences=False):
     host = session.host
     downloads = session.issue_files != "off"
     if not downloads:
@@ -296,10 +296,15 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                                   repository_enabled=repository_enabled,
                                   time_enabled=session.time_mode != "off", time_writable=session.time_writable,
                                   editor_enabled="update" in writes, creation_enabled="create" in writes)
+        elif session.schedules and gantt_preferences and route.re is GANTT_SAVE:
+            doc = save_gantt(database, route, method, None, query, headers, body, host=host,
+                             queries_enabled=True, session=session)
+            if isinstance(doc, WriteResponse):
+                return doc.status, doc.body, doc.response_headers("html")
         elif session.schedules and route.re in (GANTT_PATH, CALENDAR_PATH):
             options = dict(credential=None, session=session, queries_enabled=True, query_writes=session.query_writes)
             if route.re is GANTT_PATH:
-                doc = read_gantt(*args, **options)
+                doc = read_gantt(*args, preferences_enabled=gantt_preferences, **options)
             else:
                 doc = read_calendar(*args, roadmap_enabled=session.roadmap, **options)
         else:

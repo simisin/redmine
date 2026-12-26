@@ -14,7 +14,6 @@ from urllib.parse import urlencode
 
 import python_core_search_filters as search_filters
 from python_catalog import MAX_VALUES, WriteOperation
-from python_core_auth import authenticated_snapshot
 from python_core_field_forms import StaleField, revision
 from python_core_gantt_export import schedule_label
 from python_core_gantt_query import (DISPLAY, OPTIONS, RANGE_INPUTS, display_inputs, extract_ranges, saved_display,
@@ -26,8 +25,10 @@ from python_core_issue_includes import _rows
 from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issue_policy import CORE_FIELDS
-from python_core_issues import _marks, done_ratio, gantt_allowed, project_access, project_scope, read_issues, schedule_allowed
+from python_core_issues import (_marks, done_ratio, editor_snapshot, gantt_allowed, project_access, project_scope,
+                                read_issues, schedule_allowed)
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
+from python_core_queries import saved_query
 from python_core_query_writes import rights
 from python_core_time_html import _hidden
 from python_core_time_policy import local_day
@@ -226,7 +227,7 @@ def _issue_details(db, access, rows, ids, selected, settings, resolve, custom):
 
 
 def _controls(db, access, pid, base, chart, values, maximum, window, state, saved, *,
-              trackers, picker, query, queries_enabled, query_writes):
+              trackers, picker, query, queries_enabled, query_writes, session):
     def link(target, label, rel=""):
         if not 1585 <= target["year"] <= 9997:
             return ""
@@ -284,8 +285,10 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
         token = revision(None, "gantt", access.uid, pid, state, view)
         period = "1 month" if values["months"] == 1 else f'{values["months"]} months'
         label = "Saved defaults" if saved else "Displayed"
-        parts.append(f'<form class="defaults" method="post" action="{base}/gantt/preferences">'
-                     + _hidden("revision", token) + _hidden("view", view)
+        action = f"{base}/gantt/preferences"
+        csrf = _hidden("authenticity_token", session.form_token(f"{action}:{token}")) if session else ""
+        parts.append(f'<form class="defaults" method="post" action="{action}">'
+                     + csrf + _hidden("revision", token) + _hidden("view", view)
                      + f'<span>{label} · {period} at zoom {values["zoom"]}</span>'
                      '<button type="submit">Save as defaults</button></form>')
     parts.append(f'<nav aria-label="Timeline"><strong>{window["date_from"]} – {window["date_to"]}</strong>')
@@ -498,7 +501,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
              f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, chart, values, maximum, window,
                        state if preferences_enabled else None, saved, trackers=trackers, picker=picker,
-                       query=query, queries_enabled=queries_enabled, query_writes=query_writes)]
+                       query=query, queries_enabled=queries_enabled, query_writes=query_writes, session=session)]
     policy = FORM_POLICY
     links = _dependencies(db, ids)
     points = any("point" in line for line in lines)
@@ -608,19 +611,28 @@ def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, cred
     return result
 
 
-def save_gantt(path, route, method, credential, query, headers, body, *, host, queries_enabled):
+def save_gantt(path, route, method, credential, query, headers, body, *, host, queries_enabled, session=None):
     check_form_request(headers, host)
-    form = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields, max_form_fields=2)
+    form = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields,
+                       max_form_fields=3 if session else 2)
+    if session:
+        token = form.get("revision", "")
+        if not re.fullmatch("[0-9a-f]{64}", token):
+            raise InvalidProjectQuery
+        session.check_form_token(f"{route.string}:{token}", form.pop("authenticity_token", ""))
     if method != "POST" or query or form.keys() != {"revision", "view"} or not form["view"].isascii():
         raise InvalidProjectQuery
-    chart = _chart_query(route, form["view"].encode(), queries_enabled)
+    chart = _chart_query(route, form["view"].encode(), queries_enabled, browser=session is not None,
+                         search=session and session.search)
     if chart.key != route["key"] or chart.options.keys() != set(OPTIONS):
         raise InvalidProjectQuery
-    with authenticated_snapshot(path, credential, operation=WriteOperation.SAVE_PROJECT_PREFERENCES) as (db, caller):
+    with editor_snapshot(path, credential, session, WriteOperation.SAVE_PROJECT_PREFERENCES) as (db, caller):
         access = project_access(db, caller=caller)
         pid = project_scope(db, chart.key, access)
         if not gantt_allowed(db, access, pid):
             raise ProjectUnavailable
+        if session and "query_id" in chart.params:
+            saved_query(db, "IssueQuery", chart.params["query_id"], pid, caller, access.roles)
         _, state = _preferences_state(db, caller.uid)
         if state is None:
             raise ProjectUnavailable

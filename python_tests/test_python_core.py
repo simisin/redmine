@@ -5449,6 +5449,66 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('name="query_id" value="1"', saved.text)
                 self.assertNotIn("Edit query", saved.text)
 
+    async def test_browser_gantt_defaults_save_displayed_values_with_rest_disabled(self):
+        password, _ = self._browser_schedule_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+        origin = {"Origin": "https://redmine.example"}
+        target = "/projects/1/issues/gantt/preferences"
+        url = "/projects/cookbook/issues/gantt.html?author_id=me&year=2024&month=2&months=1&zoom=2"
+        async with self._browser(browser_issue_mode="read+schedule", browser_gantt_preference_mode="edit") as client:
+            await self._sign_in(client, password)
+            fields = await self._gantt_defaults(client, {}, url, browser=True)
+            self.assertEqual(405, (await client.get(target)).status_code)
+            saved = await client.post(target, data=fields, headers=origin)
+            self.assertEqual(302, saved.status_code)
+            location = saved.headers["location"]
+            self.assertEqual("/projects/1/issues/gantt?" + fields["view"], location)
+            self.assertIn("author_id=me", location)
+            self.assertIn("Saved defaults · 1 month at zoom 2", (await client.get(location)).text)
+            self.assertEqual(409, (await client.post(target, data=fields, headers=origin)).status_code)
+            other = await self._gantt_defaults(client, {}, "/issues/gantt", browser=True)
+            self.assertIn("months=1&zoom=2", other["view"])
+            self.assertNotIn("author_id", other["view"])
+            raw = self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
+            self.assertIn(":comments_sorting: desc", raw)
+            self.assertIn(":gantt_months: 1", raw)
+            self.assertIn(":gantt_zoom: 2", raw)
+
+    async def test_browser_gantt_defaults_require_matching_session_form_and_current_access(self):
+        password, (_, key) = self._browser_schedule_login()
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read", browser_gantt_preference_mode="edit")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read+schedule", browser_gantt_preference_mode="on")
+        origin = {"Origin": "https://redmine.example"}
+        url = "/projects/1/issues/gantt"
+        target = url + "/preferences"
+
+        def preferences():
+            return self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
+
+        async with self._browser(browser_issue_mode="read+schedule", browser_gantt_preference_mode="edit",
+                                 issue_mode="oauth+api-key", preference_write_mode="oauth+api-key") as client:
+            await self._sign_in(client, password)
+            old = preferences()
+            fields = await self._gantt_defaults(client, {}, url + "?months=1&zoom=2", browser=True)
+            saved = await self._gantt_defaults(client, {}, url + "?query_id=1&months=1&zoom=3", browser=True)
+            for headers in ({}, {"Origin": "https://other.example"}, origin | key, origin | {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.post(target, headers=headers, data=fields)).status_code)
+            for token in ("", saved["authenticity_token"]):
+                bad = dict(fields, authenticity_token=token)
+                self.assertEqual(403, (await client.post(target, headers=origin, data=bad)).status_code)
+            wrong = await client.post("/issues/gantt/preferences", headers=origin, data=fields)
+            self.assertEqual(403, wrong.status_code)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1")
+            self.assertEqual(403, (await client.post(target, headers=origin, data=saved)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(target, headers=origin, data=fields)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            expired = await client.post(target, headers=origin, data=fields)
+            self.assertEqual((302, "/login"), (expired.status_code, expired.headers["location"]))
+            self.assertEqual(old, preferences())
+
     async def test_browser_schedule_exports_and_permission_changes(self):
         password, _ = self._browser_schedule_login()
         async with self._browser(browser_issue_mode="read+schedule") as client:
@@ -6674,12 +6734,12 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
             self.assertEqual(403, (await client.get("/issues/gantt", headers=key)).status_code)
 
-    async def _gantt_defaults(self, client, headers, url):
+    async def _gantt_defaults(self, client, headers, url, *, browser=False):
         page = await client.get(url, headers=headers)
         self.assertEqual(200, page.status_code)
         form = page.text.split('<form class="defaults"', 1)[1].split("</form>", 1)[0]
         return {key: html.unescape(form.split(f'name="{key}" value="')[1].split('"')[0])
-                for key in ("revision", "view")}
+                for key in (("revision", "view", "authenticity_token") if browser else ("revision", "view"))}
 
     async def test_gantt_defaults_preserve_filters_and_unrelated_preferences(self):
         oauth, key = self._gantt_credentials()

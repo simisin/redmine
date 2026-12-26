@@ -6970,6 +6970,23 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'browser Gantt defaults are shared with Rails' do
+    result = browser_form_changes(
+      [['/projects/ecookbook/issues/gantt?months=2&zoom=1', '/projects/1/issues/gantt/preferences', {}]],
+      ['SELECT others FROM user_preferences WHERE user_id=2']
+    ).first
+    assert_equal 302, result['status']
+    raw = result['stored_state'].first.first.first
+    preference = UserPreference.type_for_attribute('others').deserialize(raw)
+    assert_equal [2, 1], preference.values_at(:gantt_months, :gantt_zoom)
+    User.current = User.find(2)
+    User.current.pref.update!(:others => preference)
+    chart = Redmine::Helpers::Gantt.new
+    assert_equal [2, 1], [chart.months, chart.zoom]
+  ensure
+    User.current = nil
+  end
+
   test 'native Gantt filters include the Rails schedule boundaries and draw progress' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     log_user('jsmith', 'jsmith')
@@ -9711,6 +9728,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_issue_actions="menu+watch+delete" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
+                           browser_gantt_preference_mode="edit" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
                            browser_issue_write_mode="create+update" if browser and (creation or updating) else "off",
                            browser_issue_file_mode="read+write" if issue_uploads else "read" if browser and downloads else "off",
@@ -9772,6 +9790,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           elif "/wiki/" in path:
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif path.endswith("/issues/gantt/preferences"):
+                              form = form.split(f'action="{path}"')[1].split("</form>")[0]
+                              for key in ("revision", "view"):
+                                  params[key] = html.unescape(form.split(f'name="{key}" value="')[1].split('"')[0])
                           elif "/time_entries" in path or path.endswith(("/queries", "/bulk_update")):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
                               if 'name="revision"' in form:
