@@ -82,10 +82,10 @@ def _path(title):
     return quote(title, safe=SEGMENT_SAFE)
 
 
-def _start(title, extra_style=""):
-    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+def _start(title, extra_style="", *, head="", language="en"):
+    return (f'<!doctype html><html lang="{escape(language)}"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{escape(title)}</title><style>{STYLE}{extra_style}</style></head><body><main>')
+            f'<title>{escape(title)}</title>{head}<style>{STYLE}{extra_style}</style></head><body><main>')
 
 
 def _nav(base, export, page=None, edits=False, version=None, create=False, edit=False, actions=None):

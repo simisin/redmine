@@ -1,37 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Read issue feeds from an authorized issue query or a visible history."""
 
-import json
-import re
 from collections import defaultdict
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlencode
-from xml.etree.ElementTree import Element, SubElement, tostring
 
 from python_catalog import MAX_BODY, MAX_ROWS, MAX_VALUES
+from python_core_atom import Event, document, prepare, single_line
 from python_core_issue_history import _changes, _status_names
 from python_core_issue_includes import _journal_details, _rows, issue_prose
 from python_core_locale import anonymous_locale, caller_language, label
 from python_core_projects import timestamp
-from python_core_users import _mail_policy, default_address
-from python_core_wiki_export import WikiDocument, _render, wiki_format
-from python_core_wiki_issues import resolve_issues
-from python_core_wiki_render import MAX_OUTPUT
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
-
-
-@dataclass
-class Event:
-    issue: int
-    title: str
-    updated: str
-    author: dict
-    text: str | None
-    journal: int | None = None
-    changes: str = ""
-    email: str | None = None
 
 
 def feed_path(key, params, changes):
@@ -44,10 +25,6 @@ def feed_path(key, params, changes):
     else:
         base = f"/projects/{key}/issues.atom" if key else "/issues.atom"
     return base + ("?" + urlencode(filters) if filters else "")
-
-
-def _line(title):
-    return _text(re.sub(r"[\r\n]+", " ", title if len(title) <= 300 else title[:297] + "..."))
 
 
 def _created(row):
@@ -67,7 +44,7 @@ def _issues(db, pid, limit, resolve, source, where, args, order, order_args):
     for row in sorted(rows, key=_created, reverse=True):
         prefix = "" if pid == row["project_id"] else row["project"] + " - "
         title = f'{prefix}{row["tracker"]} #{row["id"]} ({row["status"]}): {row["subject"]}'
-        events.append(Event(_id(row["id"]), _line(title), timestamp(row["created_on"]),
+        events.append(Event(f'/issues/{_id(row["id"])}', single_line(title), timestamp(row["created_on"]),
                             authors.get(row["author_id"], {}), issue_prose(row["description"], True)))
     return events
 
@@ -90,8 +67,8 @@ def _journals(db, journals):
         remaining -= len(changes.encode())
         if remaining < 0:
             raise ValueError("Excessive journal changes")
-        events.append(Event(row["issue"], row["title"], row["created_on"], row.get("user", {}),
-                            issue_prose(row["notes"], True), _id(row["id"]), changes))
+        events.append(Event(f'/issues/{row["issue"]}', row["title"], row["created_on"], row.get("user", {}),
+                            issue_prose(row["notes"], True), f'?journal_id={_id(row["id"])}', changes))
     return events
 
 
@@ -139,7 +116,8 @@ def collection(origin, key, params, changes, language, db, access, pid, settings
         if not 0 <= limit <= MAX_ROWS:
             raise ValueError("Unsupported feed limit")
         events = _issues(db, pid, limit, resolve, source, where, args, order, order_args)
-    return _prepare(db, access.caller, language, origin, path, app, _line(f"{prefix}: {caption}"), events)
+    return prepare(db, access.caller, language, origin, path, app, single_line(f"{prefix}: {caption}"), events,
+                   alternate="/" if changes else None)
 
 
 def history(origin, db, caller, issue, language, *, access):
@@ -148,61 +126,4 @@ def history(origin, db, caller, issue, language, *, access):
     iid = issue["id"]
     title = _text(f'{issue["project"]["name"]} - {issue["tracker"]["name"]} #{iid}: {issue["subject"]}')
     journals = [dict(journal, issue=iid, title=title) for journal in issue["journals"]]
-    return _prepare(db, caller, language, origin, f"/issues/{iid}.atom", app, title, _journals(db, journals))
-
-
-def _prepare(db, caller, language, origin, path, app, title, events):
-    emails, blocks = {}, {}
-    remaining = MAX_BODY
-    for index, event in enumerate(events):
-        uid = event.author.get("id")
-        if uid:
-            if uid not in emails:
-                hidden, _ = _mail_policy(db, uid)
-                emails[uid] = None if hidden else default_address(db, uid)
-            event.email = emails[uid]
-        if event.text and event.text.strip():
-            remaining -= len(event.text.encode())
-            if remaining < 0:
-                raise ValueError("Excessive feed text")
-            blocks[str(index)] = event.text
-    payload = None
-    if blocks:
-        formatting = wiki_format(db)
-        issues = resolve_issues(db, caller, list(blocks.values()), language, formatting)
-        payload = dict(blocks=blocks, formatting=formatting, issues=issues, images={}, attachments={},
-                       links={}, includes={}, recent={})
-    return origin, path, app, title, events, payload
-
-
-def document(origin, path, app, title, events, payload):
-    """Release the database snapshot before running the isolated markup worker."""
-    fragments = json.loads(_render(payload)) if payload else {}
-    root = Element("feed", xmlns="http://www.w3.org/2005/Atom")
-    SubElement(root, "title").text = title
-    SubElement(root, "link", rel="self", href=origin + path)
-    alternate = "/" if path.startswith("/issues/changes.atom") else path.replace(".atom", "", 1)
-    SubElement(root, "link", rel="alternate", href=origin + alternate)
-    SubElement(root, "id").text = origin + "/"
-    SubElement(root, "icon").text = origin + "/favicon.ico"
-    SubElement(root, "updated").text = events[0].updated if events else datetime.now(UTC).isoformat(timespec="seconds")
-    SubElement(SubElement(root, "author"), "name").text = app
-    SubElement(root, "generator", uri="https://www.redmine.org/").text = "Redmine"
-    for index, event in enumerate(events):
-        url = f"{origin}/issues/{event.issue}"
-        item = SubElement(root, "entry")
-        SubElement(item, "title").text = event.title
-        SubElement(item, "link", rel="alternate", href=url)
-        SubElement(item, "id").text = url + (f"?journal_id={event.journal}" if event.journal else "")
-        SubElement(item, "updated").text = event.updated
-        author = SubElement(item, "author")
-        SubElement(author, "name").text = event.author.get("name", "Anonymous")
-        if event.email:
-            SubElement(author, "email").text = event.email
-        content = SubElement(item, "content", type="html")
-        content.set("{http://www.w3.org/XML/1998/namespace}base", url)
-        content.text = event.changes + fragments.get(str(index), "")
-    data = tostring(root, encoding="utf-8", xml_declaration=True)
-    if len(data) > MAX_OUTPUT:
-        raise ValueError("Excessive feed output")
-    return WikiDocument(data, "atom", None)
+    return prepare(db, caller, language, origin, f"/issues/{iid}.atom", app, title, _journals(db, journals))

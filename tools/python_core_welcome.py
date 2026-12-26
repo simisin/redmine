@@ -3,13 +3,12 @@
 
 import json
 import re
-from datetime import UTC, datetime
 from html import escape
 
 from python_catalog import MAX_ROWS, WriteOperation, anonymous_id, browser_snapshot
 from python_core_attachments import author_resolver
-from python_core_auth import Caller
-from python_core_browser_sessions import BrowserRedirect, password_due, session_user, settings
+from python_core_atom import discovery
+from python_core_browser_sessions import login_required
 from python_core_downloads import CSP
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_news import visible_news_projects
@@ -68,14 +67,15 @@ def _robots(db, private):
     return WikiDocument(policy.encode(), "txt", None)
 
 
-def _label(locale, key, form=None):
+def _label(locale, key, form=None, *, html=True):
     try:
-        return escape(label(locale, key, form=form))
+        text = label(locale, key, form=form)
     except ValueError:
-        return escape(label("en", key, form=form))
+        text = label("en", key, form=form)
+    return escape(text) if html else text
 
 
-def _news(db, caller, language, locale):
+def _news(db, caller, language, locale, index):
     ids = visible_news_projects(db, caller)
     if not ids:
         return ""
@@ -106,7 +106,7 @@ def _news(db, caller, language, locale):
         when = timestamp(row["created_on"])
         byline = f"{escape(author)} · " if author else ""
         parts.append(f'<small>{byline}<time datetime="{when}">{when}</time></small></article>')
-    if caller and global_permission(db, caller, "view_news"):
+    if caller and index:
         parts.append(f'<a href="/news">{_label(locale, "label_news_view_all")}</a>')
     return "".join(parts) + "</section>"
 
@@ -126,39 +126,33 @@ def _navigation(session, issues, locale):
 
 
 def welcome(database, session, path, language, *, news, issues):
-    with browser_snapshot(database, WriteOperation.BROWSER_SESSION) as db:
-        rows = db.execute("""
-            SELECT name,value FROM settings WHERE name IN ('login_required','welcome_text','app_title') LIMIT 4
-        """).fetchall()
-        site = dict(rows)
-        if len(rows) != len(site) or site.get("login_required", "1") not in ("0", "1"):
-            raise ValueError("Invalid home settings")
-        private = site.get("login_required") != "0"
-        if path == "/robots.txt":
-            return _robots(db, private)
+    if path == "/robots.txt":
+        with browser_snapshot(database, WriteOperation.BROWSER_SESSION) as db:
+            return _robots(db, login_required(db))
 
-        now = datetime.now(UTC)
-        policy = settings(db)
-        user = session_user(db, session.host, session.secret, policy, now)
-        if not user and (private or session.secret.startswith(b"s")):
-            return BrowserRedirect("/login", b"" if session.secret.startswith(b"s") else None)
-        if user and password_due(user, policy, now):
-            return BrowserRedirect("/my/password")
-        if not user:
-            anonymous_id(db)
-        caller = Caller(user, None) if user else None
+    with session.public_read(database) as (db, caller):
+        rows = db.execute("SELECT name,value FROM settings WHERE name IN ('welcome_text','app_title') LIMIT 3").fetchall()
+        site = dict(rows)
+        if len(rows) != len(site):
+            raise ValueError("Invalid home settings")
         preferences = caller_language(db, caller.uid if caller else None, language_settings(db))
         locale = anonymous_locale(preferences, language)
         title = _text(site.get("app_title")) or "Redmine"
         text = bounded_text(site.get("welcome_text", DEFAULT_TEXT), MAX_TEXT) or ""
-        latest = _news(db, caller, language, locale) if news else ""
+        index = news and global_permission(db, caller, "view_news")
+        latest = _news(db, caller, language, locale, index) if news else ""
         formatting = wiki_format(db)
         references = resolve_issues(db, caller, [text], language, formatting) if caller and issues else {}
 
     # The isolated formatter must never hold the session transaction open.
     home = _label(locale, "label_home")
     nav = _navigation(session if caller else None, issues, locale)
-    parts = [_start(title, STYLE).replace('lang="en"', f'lang="{escape(locale)}"', 1),
+    feeds = ""
+    if index:
+        feeds += discovery("/news.atom", title + ": " + _label(locale, "label_news_latest", html=False))
+    if caller and session.project_links:
+        feeds += discovery("/activity.atom", title + ": " + _label(locale, "label_activity", html=False))
+    parts = [_start(title, STYLE, head=feeds, language=locale),
              f"<header>{home}<h1>{escape(title)}</h1>{nav}</header>", '<div class="columns">']
     if text.strip():
         payload = dict(blocks={"welcome": text}, formatting=formatting, issues=references,

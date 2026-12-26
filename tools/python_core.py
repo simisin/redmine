@@ -1677,7 +1677,7 @@ class PythonCore:
             except LoginRequired:
                 return await respond(401, extra=((b"www-authenticate", b'Basic realm="Redmine API"'),))
             except BrowserRedirect as redirect:
-                if browser_editor and method in ("GET", "HEAD"):
+                if (browser_editor or home) and method in ("GET", "HEAD"):
                     return await respond(*browser_response(redirect))
                 return await respond(401)
             except InvalidCredential:
