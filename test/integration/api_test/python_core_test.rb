@@ -5280,6 +5280,41 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native saved searches round trip Rails filters and scoped results' do
+    log_user('jsmith', 'jsmith')
+    fields = IssueQuery.column_names
+    state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Stored recipe search'"]
+    data = {'query[name]' => 'Stored recipe search', 'search_field' => 'any_searchable',
+            'match_words' => 'any', 'project_scope' => 'current', 'q' => 'recipe absentword',
+            'sort' => 'id:desc', 'status_id' => '*'}
+    path = '/projects/1/queries'
+    result = browser_form_changes([["#{path}/new", path, data]], state).first
+    assert_equal 302, result['status']
+    native = IssueQuery.instantiate(fields.zip(result.fetch('stored_state').first.fetch(0)).to_h)
+    User.current = User.find(2)
+    assert native.valid?, native.errors.full_messages.join(', ')
+    assert_equal ['recipe absentword'], native.values_for('any_searchable')
+    assert_equal '*~', native.operator_for('any_searchable')
+    assert_equal '!*', native.operator_for('subproject_id')
+    assert_not_empty native.issues
+    saved = []
+    [['*~', '!*'], ['~', '*'], ['!~', '*']].each do |operator, children|
+      query = IssueQuery.new(:name => "Rails #{operator}", :project_id => 1, :user => User.current, :filters => {})
+      query.add_filter('status_id', '*')
+      query.add_filter('any_searchable', operator, [operator == '*~' ? 'recipe absentword' : 'recipe'])
+      query.add_filter('subproject_id', children)
+      query.save!
+      saved << query
+    end
+    assert_equal native.issues.map(&:id).sort, saved.first.issues.map(&:id).sort
+    pages = browser_issue_pages(saved.map {|q| "/projects/1/issues?query_id=#{q.id}"})
+    saved.zip(pages).each do |query, page|
+      assert_equal query.issues.map {|i| "issue-#{i.id}"}.sort, page.css('tr.ticket').pluck('id').sort
+    end
+  ensure
+    saved&.each(&:destroy!)
+  end
+
   test 'native search matches Rails tokenization, associations and project scope' do
     assert_catalog_parity(
       %w[/search.json /search.xml /search.json?q=3 /search.xml?q=abcxyz /search.json?q=recipe

@@ -12,6 +12,7 @@ from datetime import date
 from python_core_auth import Caller
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination
 from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
+from python_core_search_filters import searchable
 from python_core_text import JOURNAL_USERS, MATCH, TEXT_FIELDS, issue_text, text_expression, text_match
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -136,7 +137,11 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
         is_custom = CUSTOM_FIELD.fullmatch(field) is not None
         if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
             raise ValueError("Too many custom filters")
-        if is_custom or field in CONDITIONS:
+        if field == "project_id" and operator == "=" and values in (["mine"], ["bookmarks"]):
+            result["project_scope"] = values[0]
+        elif field == "subproject_id" and operator in ("*", "!*") and values == [""]:
+            result[field] = operator
+        elif is_custom or field in CONDITIONS or field == "any_searchable":
             conditions[field] = (operator, values)
         elif field not in ID_FILTERS or not all(
             re.fullmatch(r"[0-9]{0,18}", v) or (field in ("author_id", "assigned_to_id", "watcher_id") and v == "me")
@@ -215,6 +220,8 @@ def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int |
                       caller: Caller | None, roles: dict, *, ignore_order=False) -> SavedIssueQuery:
     row = saved_query(db, "IssueQuery", identifier, project_id, caller, roles)
     params, conditions = _filters(row["filters"])
+    if "subproject_id" in params and row["project_id"] is None:
+        raise ValueError("Missing saved project scope")
     if not ignore_order:
         params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
     return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None)
@@ -278,12 +285,15 @@ def custom_condition(field, expression, args, today):
     return prefix, condition
 
 
-def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, roles: dict,
-                     clauses: list, args: list, caller: Caller | None = None) -> None:
+def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, access,
+                     clauses: list, args: list) -> None:
     today = date.today()
     for name, expression in conditions.items():
+        if name == "any_searchable":
+            clauses.append(searchable(access, *expression, args))
+            continue
         if name in TEXT_FIELDS or name in JOURNAL_USERS:
-            clauses.append(issue_text(name, expression, roles, args, caller))
+            clauses.append(issue_text(name, expression, access.roles, args, access.caller))
             continue
         if name in RANGE_FIELDS:
             kind = RANGE_FIELDS[name]

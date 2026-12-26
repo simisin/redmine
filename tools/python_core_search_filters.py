@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Translate Redmine search links into live issue list filters."""
+"""Translate Redmine searches into live and saved issue filters."""
 
 from urllib.parse import urlencode
 
 from python_core_projects import InvalidProjectQuery
-from python_core_text import search_tokens, text_match
+from python_core_text import search_tokens
 
 FIELDS = {"search_field", "match_words", "project_scope"}
 LOCAL = {"current": "This project", "subprojects": "Include subprojects"}
@@ -96,18 +96,52 @@ def restrict_projects(db, access, pid, params, clauses, args):
     args.extend(ids)
 
 
-def apply(db, access, pid, params, clauses, args):
-    # Import here because the API search engine also consumes issue visibility.
-    from python_core_search import SOURCES, _predicate
-
-    restrict_projects(db, access, pid, params, clauses, args)
+def search_condition(params):
     question = params.get("q", "").strip()
     if not question:
+        return {}
+    return {params.get("search_field", "subject"): ("*~" if params.get("match_words") == "any" else "~", question)}
+
+
+def restore_search(filters, params, pid):
+    """Extract only search combinations the form can reproduce without changing scope."""
+    scope = None
+    if "subproject_id" in filters and pid is not None:
+        operator, values = filters.pop("subproject_id")
+        if operator not in ("*", "!*") or values != [""]:
+            raise ValueError("Unsupported subproject selection")
+        scope = "current" if operator == "!*" else "subprojects"
+    elif "project_id" in filters and pid is None:
+        operator, values = filters.pop("project_id")
+        if operator != "=" or values not in (["mine"], ["bookmarks"]):
+            raise ValueError("Unsupported project selection")
+        scope = values[0]
+    fields = filters.keys() & TARGETS.keys()
+    if not fields and not scope:
         return
-    all_words = params["match_words"] == "all"
-    if params["search_field"] == "subject":
-        clauses.append(text_match("i.subject", "~" if all_words else "*~", [question], args))
-    else:
-        words = search_tokens(question)
-        options = {"all_words": "1" if all_words else ""}
-        clauses.append(_predicate(SOURCES["issues"], words, options, access, args) if words else "0")
+    field = next(iter(fields), "subject")
+    operator, values = filters.pop(field, ("~", [""]))
+    if len(fields) > 1 or operator not in ("~", "*~") or len(values) != 1:
+        raise ValueError("Unsupported search combination")
+    question = values[0]
+    if fields and (not question or question.strip() != question):
+        raise ValueError("Unsupported search terms")
+    params["q"] = question
+    if not scope and field == "subject" and operator == "~" and len(question) <= 128:
+        return
+    if pid is not None and not scope:
+        raise ValueError("Implicit subproject selection")
+    params.update(search_field=field, match_words="any" if operator == "*~" else "all", project_scope=scope or "all")
+
+
+def searchable(access, operator, values, args):
+    # Import here because the search engine also consumes issue visibility.
+    from python_core_search import SOURCES, _predicate
+
+    if operator not in ("~", "*~", "!~") or len(values) != 1 or not values[0].strip():
+        raise ValueError("Unsupported saved search")
+    words = search_tokens(values[0])
+    options = {"all_words": "1" if operator == "~" else ""}
+    predicate = _predicate(SOURCES["issues"], words, options, access, args) if words else "0"
+    # A NULL description must not hide non-matches from a negative search.
+    return f"({predicate}) IS NOT TRUE" if operator == "!~" else predicate

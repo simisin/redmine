@@ -9,7 +9,7 @@ from python_catalog import MAX_ROWS
 from python_core_activity import events, hours_text
 from python_core_calendar import _month
 from python_core_issue_columns import _cell, _extras, _preferences, _tracker_choices
-from python_core_issues import BASE, LINKS, LIST_COLUMNS, _filter, _marks, _sort, apply_subprojects
+from python_core_issues import BASE, LINKS, LIST_COLUMNS, _filter, _marks, _sort, issue_scope
 from python_core_my_layout import COLUMNS, DEFAULT_COLUMNS
 from python_core_project_pages import _timeline
 from python_core_projects import ProjectNotFound, ProjectUnavailable, InvalidProjectQuery
@@ -82,8 +82,10 @@ def _issues(db, access, name, options, queries, policy, language, links):
         try:
             saved = saved_issue_query(db, identifier, pid, access.caller, access.roles, ignore_order=True)
             params = saved.params
-            apply_subprojects(pid, params, policy, clauses, args)
-            apply_conditions(db, saved.conditions, pid, access.roles, clauses, args, access.caller)
+            scope, owners = issue_scope(db, access, pid, params, policy)
+            clauses.extend(scope)
+            args.extend(owners)
+            apply_conditions(db, saved.conditions, pid, access, clauses, args)
             group = saved.group_by
             field = custom_group(db, group, pid, clauses, args)
             if pid:

@@ -20694,12 +20694,108 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             ALTER TABLE queries ADD COLUMN description TEXT;
             CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
             INSERT INTO enabled_modules(project_id,name) VALUES(1,'calendar'),(1,'gantt');
-            UPDATE roles SET permissions=permissions || '- :view_calendar\n- :view_gantt\n' WHERE id=9;
+            UPDATE roles SET permissions=permissions || '- :view_calendar\n- :view_gantt\n- :save_queries\n' WHERE id=9;
             UPDATE issues SET start_date='2024-02-02',due_date='2024-02-29' WHERE id IN (1,2,4,5);
             UPDATE issues SET subject='Needle one' WHERE id=1;
             UPDATE versions SET effective_date='2024-02-29' WHERE id=13;
         """)
         return credentials
+
+    async def test_browser_saved_search_scopes_and_editor(self):
+        password, _ = self._browser_search_login()
+        origin = {"Origin": "https://redmine.example"}
+        fields = {"search_field": "any_searchable", "match_words": "any", "q": "needle missing",
+                  "status_id": "*", "sort": "updated_on:desc"}
+        modes = {"browser_project_mode": "read", "browser_search_mode": "read"}
+        async with self._browser_queries(**modes) as client:
+            await self._sign_in(client, password)
+            for scope, expected in (("subprojects", [1, 4, 5]), ("current", [1, 5]), ("all", [1, 3, 4, 5]),
+                                    ("mine", [1, 3, 5]), ("bookmarks", [3, 4])):
+                base = "/projects/1" if scope in ("subprojects", "current") else ""
+                path = base + "/queries"
+                params = fields | {"project_scope": scope}
+                page = await client.get(path + "/new", params=params)
+                self.assertIn(f'value="{scope}" selected', page.text)
+                data = self._query_form_fields(page) | params | {"query[name]": "Results"}
+                saved = await client.post(path, headers=origin, data=data)
+                self.assertEqual(302, saved.status_code, scope)
+                url = saved.headers["location"]
+                qid = url.split("?query_id=")[1]
+                result = await client.get(url)
+                self.assertEqual(200, result.status_code, scope)
+                self.assertEqual(expected, [n for n in range(1, 6) if f'id="issue-{n}"' in result.text], scope)
+                self.assertNotIn("needle missing", result.text)
+                csv = await client.get(url.replace("issues?", "issues.csv?"))
+                self.assertEqual(200, csv.status_code)
+                self.assertEqual(1 in expected, "Needle one" in csv.text)
+                self.assertNotIn("Sensitive issue", csv.text)
+                edit = f"/queries/{qid}"
+                page = await client.get(edit + "/edit")
+                self.assertIn('value="needle missing"', page.text)
+                self.assertIn(f'value="{scope}" selected', page.text)
+                self.assertIn('value="any" selected', page.text)
+                partial = self._query_form_fields(page) | {"status_id": "*", "sort": "id:desc", "query[name]": "Lost"}
+                self.assertEqual(400, (await client.post(edit, headers=origin, data=partial)).status_code)
+                if base:
+                    for view in ("calendar", "gantt"):
+                        chart = await client.get(f"{base}/issues/{view}?query_id={qid}&year=2024&month=2")
+                        self.assertEqual(200, chart.status_code)
+                        self.assertIn("Needle one", chart.text)
+                        self.assertEqual(4 in expected, 'href="/issues/4"' in chart.text)
+                        if view == "calendar":
+                            self.assertEqual(4 in expected, 'data-version="13"' in chart.text)
+                if scope == "bookmarks":
+                    local = await client.get("/projects/1" + url)
+                    self.assertIn('id="issue-4"', local.text)
+                    self.assertNotIn('id="issue-3"', local.text)
+                    self.db.executescript("UPDATE user_preferences SET others='--- {}\n' WHERE user_id=21;")
+                    self.assertNotIn('id="issue-', (await client.get(url)).text)
+            for extra in ({"project_scope": "current"}, {"search_field": "notes"}, {"match_words": "none"},
+                          {"type": "TimeEntryQuery"}, {"q": "a" * 257}, {"q": "a\nb"}):
+                bad = params | extra
+                self.assertEqual(400, (await client.get("/queries/new", params=bad)).status_code)
+                invalid = await client.post("/queries", headers=origin, data=data | bad)
+                self.assertIn(invalid.status_code, (400, 403))
+            terms = '"Alpha Beta" |: ' + "検索" * 100
+            response = await client.post(edit, data=partial | params | {"q": terms}, headers=origin)
+            self.assertEqual(302, response.status_code)
+            self.assertIn(html.escape(terms), (await client.get(edit + "/edit")).text)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            self.assertEqual(400, (await client.get("/queries/new", params=params)).status_code)
+            self.assertIn("keep_definition", self._query_form_fields(await client.get(edit + "/edit")))
+
+    async def test_saved_search_defaults_dashboard_and_private_journals(self):
+        password, _ = self._browser_search_login()
+        self.db.executescript("""
+            UPDATE projects SET default_issue_query_id=1 WHERE id=1;
+            UPDATE issues SET description=NULL WHERE id=5;
+            UPDATE journals SET notes='restrictedwords' WHERE id=2;
+        """)
+        async with self._browser(browser_issue_mode="read", browser_dashboard_mode="edit") as client:
+            await self._sign_in(client, password)
+            await self._dashboard_post(client, "add_block", {"block": "issuequery"})
+            await self._dashboard_post(client, "page", {"settings[issuequery][query_id]": "1"})
+
+            async def check(operator, word, expected):
+                filters = (f"---\nany_searchable:\n  :operator: '{operator}'\n  :values:\n  - {word}\n"
+                           "subproject_id:\n  :operator: '!*'\n  :values:\n  - ''\n")
+                with self.db:
+                    self.db.execute("UPDATE queries SET filters=? WHERE id=1", (filters,))
+                result = await client.get("/projects/1/issues")
+                self.assertEqual(200, result.status_code)
+                self.assertIn('name="query_id" value="1"', result.text)
+                self.assertEqual(expected, [n for n in range(1, 6) if f'id="issue-{n}"' in result.text])
+                page = await client.get("/my/page")
+                block = page.text.split('id="block-issuequery"')[1].split("</section>")[0]
+                self.assertIn(f"{len(expected)} total", block)
+
+            await check("~", "restrictedwords", [])
+            await check("!~", "needle missing", [5])
+            await check("~", "x", [])
+            await check("!~", "x", [1, 5])
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :view_private_notes\n' WHERE id=9;")
+            await check("~", "restrictedwords", [1])
 
     async def test_browser_search_issue_filter_round_trip(self):
         password, _ = self._browser_search_login()
@@ -20719,7 +20815,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("sort=updated_on%3Adesc", target)
                 response = await client.get(target)
                 self.assertEqual(200, response.status_code, suffix)
-                self.assertNotIn("Save query", response.text)
+                self.assertIn("Save query", response.text)
                 self.assertEqual(ids, [n for n in range(1, 6) if f'id="issue-{n}"' in response.text], suffix)
             local = link((await client.get(path)).text, "Apply issues filter")
             listing = (await client.get(local + "&per_page=1")).text
@@ -20731,7 +20827,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 chart = await client.get(route + "&year=2024&month=2")
                 self.assertEqual(200, chart.status_code, label)
                 self.assertIn('name="search_field"', chart.text)
-                self.assertNotIn("Save query", chart.text)
+                self.assertIn("Save query", chart.text)
                 self.assertIn("project_scope=current", link(chart.text, "Issue list"))
                 self.assertNotIn('data-version="13"', chart.text)
                 self.assertNotIn('href="/issues/4"', chart.text)

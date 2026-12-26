@@ -10,6 +10,7 @@ from python_core_issue_includes import _rows
 from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
 from python_core_queries import saved_filters, saved_sort
+from python_core_search_filters import restore_search, search_condition
 from python_core_writes import identifier
 from python_tracker_xml_route import _text
 
@@ -53,13 +54,16 @@ def current(db, access, raw_id, *, issues, times):
     return row, roles, revision, share
 
 
-def read_definition(row, *, schedule=None, browser=False):
+def read_definition(row, *, schedule=None, browser=False, search=False):
     """Return None when the form cannot represent the complete saved definition."""
     try:
         params = {"status_id": "*", "group_by": row["group_by"] or ""}
         if schedule == "gantt":
             params.update(saved_display(row["options"], editing=True))
-        for name, (operator, values) in saved_filters(row["filters"]).items():
+        filters = saved_filters(row["filters"])
+        if search:
+            restore_search(filters, params, row["project_id"])
+        for name, (operator, values) in filters.items():
             if schedule and name in RANGES:
                 restore_range(params, name, operator, values)
                 continue
@@ -99,8 +103,12 @@ def definition(params, selected, *, use_defaults, schedule=None):
         value = params.get(key)
         if value:
             filters[key] = (value, "") if value in ("*", "!*") else ("=", value)
-    if params.get("q", "").strip():
-        filters["subject"] = ("~", params["q"].strip())
+    filters.update(search_condition(params))
+    scope = params.get("project_scope")
+    if scope in ("mine", "bookmarks"):
+        filters["project_id"] = ("=", scope)
+    elif scope in ("current", "subprojects"):
+        filters["subproject_id"] = ("!*" if scope == "current" else "*", "")
     conditions = {key: (op, [value]) for key, (op, value) in filters.items()}
     if schedule:
         conditions.update(schedule_filters(params))
