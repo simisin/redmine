@@ -683,6 +683,29 @@ and a token bound to the action and revision. Saving rechecks the current
 schedule permission and saved query visibility. REST can stay disabled.
 Do not send a cookie together with a credential header.
 
+### Browser issue relations
+
+After enabling [browser issue reads](#browser-issue-reads), set
+`REDMINE_PYTHON_CORE_BROWSER_RELATION_MODE` and restart the Python service.
+The default is `off`. REST can stay disabled.
+
+- `read` shows visible **Related issues** on issue pages. Each link shows
+  the relation from the current issue's perspective and any delay in days.
+- `edit` adds **Manage relations** when the user can add or remove links.
+  Open `/issues/{id}/relations`, choose a relation type and enter up to
+  100 comma-separated issue numbers. **Precedes** and **Follows** can
+  reschedule issues. A negative delay permits overlap.
+
+Adding links requires **Manage issue relations** on the active source
+project. Removing a link requires that permission on either active endpoint
+project. Both issues must be visible. Removing a link preserves the issues
+and their current dates. The editor shares validation, journals, scheduling
+and notification handling with the [issue relation API](#issue-relation-writes).
+
+If another edit changed the visible relations, reload after HTTP 409.
+For a partially valid batch, HTTP 422 shows how many links were saved
+and which entries failed. Review the current list before retrying.
+
 ### Browser issue actions
 
 Enable [browser issue reads](#browser-issue-reads) on a dedicated HTTPS origin.

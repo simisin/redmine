@@ -1092,6 +1092,7 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                      WriteOperation.UPDATE_ISSUE_WITH_TIME, WriteOperation.UPLOAD,
                      WriteOperation.CREATE_TIME_ENTRY, WriteOperation.UPDATE_TIME_ENTRY, WriteOperation.DELETE_TIME_ENTRY,
                      WriteOperation.CREATE_TIME_ENTRY_UPLOAD, WriteOperation.UPDATE_TIME_ENTRY_UPLOAD,
+                     WriteOperation.CREATE_RELATION, WriteOperation.DELETE_RELATION,
                      WriteOperation.CREATE_QUERY, WriteOperation.UPDATE_QUERY, WriteOperation.UPDATE_GANTT_QUERY,
                      WriteOperation.DELETE_QUERY, WriteOperation.CREATE_PROJECT, WriteOperation.UPDATE_PROJECT,
                      WriteOperation.SAVE_PROJECT_PREFERENCES, WriteOperation.CREATE_MEMBERSHIP,
