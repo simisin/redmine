@@ -1108,6 +1108,13 @@ resulting C file before compilation. The local build is
 service. Both isolated renderers continue to block `PIL.ImageMath` and
 `PIL._imagingmath` before reading input.
 
+The installer makes up to three attempts per source download for HTTP
+502, 503 or 504, timeouts and connection resets. It waits one second
+before the second attempt and two before the third. A short numeric
+`Retry-After` can extend either wait to 30 seconds. Longer, repeated or
+unsupported server delays stop the download. A size or digest mismatch stops the
+build immediately. Investigate the source before changing any pin.
+
 The public base pin remains visible to Dependabot and pip-audit.
 CI checks the exact local version and reports
 [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).

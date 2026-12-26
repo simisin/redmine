@@ -7,13 +7,26 @@ import subprocess
 import sys
 import unittest
 from datetime import date
+from http.client import HTTPMessage
 from pathlib import Path
-from unittest.mock import patch
+from ssl import SSLCertVerificationError
+from unittest.mock import call, patch
+from urllib.error import HTTPError, URLError
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 import audit_python_dependencies as audit
 import install_python_wiki as installer
+
+
+ABC_DIGEST = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+
+def download_error(url, status, *waits):
+    headers = HTTPMessage()
+    for value in waits:
+        headers.add_header("Retry-After", value)
+    return HTTPError(url, status, "Download failed", headers, io.BytesIO())
 
 
 class DependencyAuditTest(unittest.TestCase):
@@ -80,12 +93,71 @@ class DependencyAuditTest(unittest.TestCase):
                 self._audit((1, [dep]), installed=release)
 
     def test_renderer_sources_are_size_and_digest_checked(self):
-        digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         with patch.object(installer, "urlopen", return_value=io.BytesIO(b"abc")):
-            self.assertEqual(b"abc", installer.verified(installer.FIX, digest, 3))
+            self.assertEqual(b"abc", installer.verified(installer.FIX, ABC_DIGEST, 3))
         for data, limit in ((b"bad", 3), (b"abc", 2), (b"abcd", 3)):
-            with patch.object(installer, "urlopen", return_value=io.BytesIO(data)), self.assertRaises(ValueError):
-                installer.verified(installer.FIX, digest, limit)
+            with patch.object(installer, "urlopen", return_value=io.BytesIO(data)) as fetch:
+                with self.assertRaises(ValueError):
+                    installer.verified(installer.FIX, ABC_DIGEST, limit)
+                fetch.assert_called_once_with(installer.FIX, timeout=60)
+
+    def test_retry_pinned_download_after_transient_http_failures(self):
+        for url in (installer.SOURCE, installer.FIX):
+            first = download_error(url, 503, "4")
+            second = download_error(url, 502)
+            result = io.BytesIO(b"abc")
+            with self.subTest(url=url), patch.object(installer, "urlopen", side_effect=[first, second, result]) as fetch, \
+                    patch.object(installer, "sleep") as sleep, patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(b"abc", installer.verified(url, ABC_DIGEST, 3))
+                self.assertEqual([call(url, timeout=60)] * 3, fetch.call_args_list)
+                self.assertEqual([call(4), call(2)], sleep.call_args_list)
+                self.assertTrue(first.closed and second.closed and result.closed)
+
+    def test_retry_stops_after_three_attempts_and_raises_the_last_failure(self):
+        url = installer.FIX
+        last = download_error(url, 504)
+        errors = [URLError(TimeoutError()), ConnectionResetError(), last]
+        with patch.object(installer, "urlopen", side_effect=errors) as fetch, \
+                patch.object(installer, "sleep") as sleep, patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(HTTPError) as caught:
+                installer.verified(url, ABC_DIGEST, 3)
+            self.assertIs(last, caught.exception)
+            self.assertTrue(last.closed)
+            self.assertEqual(3, fetch.call_count)
+            self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+    def test_download_retries_discard_partial_reads_and_still_check_the_digest(self):
+        class Interrupted(io.BytesIO):
+            def read(self, size):
+                super().read(1)
+                raise TimeoutError
+
+        for payload in (b"abc", b"bad", b"abcd"):
+            broken, response = Interrupted(b"abc"), io.BytesIO(payload)
+            with self.subTest(payload=payload), patch.object(installer, "urlopen", side_effect=[broken, response]) as fetch, \
+                    patch.object(installer, "sleep") as sleep, patch("sys.stderr", new=io.StringIO()):
+                if payload == b"abc":
+                    self.assertEqual(payload, installer.verified(installer.FIX, ABC_DIGEST, 3))
+                else:
+                    with self.assertRaises(ValueError):
+                        installer.verified(installer.FIX, ABC_DIGEST, 3)
+                self.assertTrue(broken.closed and response.closed)
+                self.assertEqual(2, fetch.call_count)
+                sleep.assert_called_once_with(1)
+
+    def test_no_retry_for_other_errors_or_unsupported_server_delays(self):
+        url = installer.FIX
+        errors = [URLError(SSLCertVerificationError()), URLError("unknown URL type"),
+                  download_error(url, 404), download_error(url, 503, "1", "60")]
+        errors.extend(download_error(url, 503, value) for value in ("31", "-1", "not numeric", "9" * 5000))
+        for error in errors:
+            with self.subTest(error=type(error)), patch.object(installer, "urlopen", side_effect=error) as fetch, \
+                    patch.object(installer, "sleep") as sleep:
+                with self.assertRaises(URLError) as caught:
+                    installer.verified(url, ABC_DIGEST, 3)
+                self.assertIs(error, caught.exception)
+                fetch.assert_called_once_with(url, timeout=60)
+                sleep.assert_not_called()
 
     def test_renderer_image_formats_and_font_support(self):
         from PIL import Image, ImageFont, features
