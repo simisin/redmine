@@ -97,6 +97,11 @@ def insert_watcher(db: sqlite3.Connection, issue: int, uid: int) -> None:
     """, (issue, uid, issue, uid))
 
 
+def remove_watcher(db: sqlite3.Connection, issue: int, uid: int) -> None:
+    db.execute("DELETE FROM watchers WHERE watchable_type='Issue' AND watchable_id=? AND user_id=?",
+               (issue, uid))
+
+
 def change_watchers(path: Path, match: re.Match, credential: tuple[bytes, bytes], headers: list, body: bytes) -> int:
     issue = identifier(match["issue"])
     remove = match["user"] is not None
@@ -111,8 +116,7 @@ def change_watchers(path: Path, match: re.Match, credential: tuple[bytes, bytes]
             uid = targets[0]
             if not db.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
                 return 404
-            db.execute("DELETE FROM watchers WHERE watchable_type='Issue' AND watchable_id=? AND user_id=?",
-                       (issue, uid))
+            remove_watcher(db, issue, uid)
         else:
             for uid in targets:
                 if eligible_watcher(db, issue, caller, uid):

@@ -9,6 +9,7 @@ from html import escape
 from python_catalog import MAX_BODY, MAX_ROWS
 from python_core_attachments import encoded_filename
 from python_core_browser_relations import relation_panel
+from python_core_browser_watchers import watcher_panel
 from python_core_downloads import CSP
 from python_core_issue_file_display import IssueFile, display_fields
 from python_core_issue_form import can_edit
@@ -137,8 +138,10 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
     return links, includes, resolve_recent(db, caller, project, sources)
 
 
-def _prepare(db, caller, issue, language, *, access, relation_mode, wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled,
-             time_enabled, time_writable, repository_enabled):
+def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, query, wiki_enabled, downloads, thumbnails,
+             editor_enabled, creation_enabled, time_enabled, time_writable, repository_enabled):
+    if watcher_mode != "off":
+        issue["watcher_panel"] = watcher_panel(db, access, issue, watcher_mode, query)
     if relation_mode != "off":
         issue["relation_panel"] = relation_panel(db, access, issue["id"], relation_mode)
     if repository_enabled:
@@ -254,6 +257,8 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
             else:
                 parts.append(f'<li><a href="{escape(file["content_url"])}">{escape(file["filename"])}</a></li>')
         parts.append("</ul></section>")
+    if issue.get("watcher_panel"):
+        parts.append(issue["watcher_panel"])
     if issue.get("relation_panel"):
         parts.append(issue["relation_panel"])
     if issue.get("revisions"):
@@ -282,11 +287,12 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
 
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
-                    time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off", session=None):
-    if query:
+                    time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off",
+                    watcher_mode="off", session=None):
+    if query and (not session or watcher_mode == "off"):
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
-    prepare = partial(_prepare, relation_mode=relation_mode, wiki_enabled=wiki_enabled,
+    prepare = partial(_prepare, relation_mode=relation_mode, watcher_mode=watcher_mode, query=query, wiki_enabled=wiki_enabled,
                       downloads=downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
                       time_enabled=time_enabled, time_writable=time_writable, repository_enabled=repository_enabled)
