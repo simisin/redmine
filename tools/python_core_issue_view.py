@@ -36,6 +36,10 @@ ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html|a
 STYLE = REACTION_STYLE + """
 nav{display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:.75rem;font-weight:600}
 header{border-bottom:1px solid #cedbe7;padding-bottom:1rem}
+.next-prev-links{align-items:center;gap:.5rem;font-variant-numeric:tabular-nums}
+.next-prev-links a,.next-prev-links [aria-disabled]{display:inline-block;padding:.55rem .7rem;border-radius:.5rem}
+.next-prev-links a{background:#e8f4f4}.next-prev-links [aria-disabled]{color:#586a78}
+.next-prev-links a:focus-visible{outline:3px solid #12675c}
 header p{margin:.35rem 0;color:#425b70;font-weight:600}h1{margin:.5rem 0 1rem}
 dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr));gap:1rem;
 padding:1rem 1.25rem;background:#f1f6fa;border-radius:.6rem}
@@ -112,7 +116,8 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
 
 
 def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, reaction_mode, journal_edits, browser, query,
-             wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled, time_enabled, time_writable, repository_enabled):
+             navigation, session, wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled, time_enabled,
+             time_writable, repository_enabled):
     pid = issue["project"]["id"]
     if journal_edits and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
         for entry in issue["journals"]:
@@ -126,6 +131,8 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
     if repository_enabled:
         from python_core_repositories import issue_revisions
         issue["revisions"] = issue_revisions(db, caller, issue["id"])
+    if navigation:
+        issue["neighbors"], issue["commit_navigation"] = navigation.prepare(db, access, session, issue["id"], language)
     quote = False
     if editor_enabled:
         try:
@@ -221,6 +228,7 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
     parts = [
         _start(f'{reference} · {issue["subject"]}', STYLE),
         f'<header>{nav}<p>{escape(issue["project"]["name"])} · {escape(reference)}{badge}</p><h1>{subject}</h1>',
+        issue.get("neighbors", ""),
         f'<progress aria-label="Progress" max="100" value="{ratio}"></progress>{ratio}% complete',
         issue.get("reaction", ""), "</header><dl>",
     ]
@@ -278,7 +286,8 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, files=None, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
                     time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off",
-                    watcher_mode="off", reaction_mode="off", journal_edits=False, session=None):
+                    watcher_mode="off", reaction_mode="off", journal_edits=False, session=None,
+                    navigation=None, remember=True):
     if route["format"] == "pdf":
         from python_core_issue_pdf import issue_pdf
         if query:
@@ -296,6 +305,7 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
     downloads = files is not None
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
     prepare = partial(_prepare, browser=session is not None, reaction_mode=reaction_mode,
+                      session=session, navigation=navigation,
                       journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
                       query=query, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
@@ -305,4 +315,7 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
     )
     # Release the snapshot before starting the isolated formatter.
     fragments = json.loads(_render(payload)) if payload else {}
-    return _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails, session=session)
+    document = _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails, session=session)
+    if remember and issue.get("commit_navigation"):
+        issue["commit_navigation"]()
+    return document

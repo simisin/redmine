@@ -67,6 +67,7 @@ from python_core_agile import AGILE, agile_methods, agile_page
 from python_core_calendar import CALENDAR_PATH, read_calendar
 from python_core_gantt import GANTT_PATH, GANTT_SAVE, read_gantt, save_gantt
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
+from python_core_issue_navigation import IssueNavigation
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
 from python_core_member_admin import MEMBER_ADMIN, member_admin, member_methods
@@ -259,6 +260,7 @@ class PythonCore:
         if browser_issue_mode not in ("off", "read", "read+schedule"):
             raise ValueError("Invalid browser issue mode")
         self.browser_issues = browser_issue_mode != "off"
+        self.issue_navigation = IssueNavigation() if self.browser_issues else None
         self.browser_schedules = browser_issue_mode == "read+schedule"
         if self.browser_issues and self.browser_attempts is None:
             raise ValueError("Browser issue reads require local browser authentication")
@@ -1227,6 +1229,7 @@ class PythonCore:
                         status, content, extra = await asyncio.to_thread(
                             browser_issue_request, self.database, session, browser_route, raw_query, headers, language,
                             self.browser_agile_mode, self.browser_writes, method, bytes(payload), self.files, self.thumbnails,
+                            navigation=self.issue_navigation,
                             repository_enabled=use_repository, gantt_preferences=self.browser_gantt_preferences,
                             relation_mode=self.browser_relation_mode, watcher_mode=self.browser_watcher_mode,
                             journal_edits=self.browser_journals, reaction_mode=self.browser_reaction_mode,

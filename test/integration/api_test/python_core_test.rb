@@ -5436,6 +5436,29 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native issue navigation follows the Rails project query across pages' do
+    with_settings :display_subprojects_issues => '0' do
+      log_user('jsmith', 'jsmith')
+      paths = %w[/issues/3 /issues/1]
+      pages = browser_issue_pages(['/projects/1/issues?sort=id&status_id=open&per_page=2'] + paths)
+      get '/projects/1/issues', :params => {:set_filter => '1', :sort => 'id:asc', :status_id => 'o', :per_page => '2'}
+      assert_response :success
+      paths.zip(pages.drop(1)).each do |path, native|
+        get path
+        assert_response :success
+        rails = response.parsed_body
+        %w[previous next].each do |direction|
+          selector = ".next-prev-links .#{direction} a"
+          links = lambda {|doc| doc.css(selector).map {|a| [a['href'], a['title'], a.text.strip]}}
+          assert_equal links.call(rails), links.call(native), path
+        end
+        selector = '.next-prev-links .position a'
+        assert_not_nil rails.at_css(selector), path
+        assert_equal rails.at_css(selector).text, native.at_css(selector).text, path
+      end
+    end
+  end
+
   test 'native saved searches round trip Rails filters and scoped results' do
     log_user('jsmith', 'jsmith')
     fields = IssueQuery.column_names
