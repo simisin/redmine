@@ -59,7 +59,7 @@ def _fields(issue):
             yield label, str(issue[key])
 
 
-def _changes(details, fields, statuses, file_labels):
+def _changes(details, fields, statuses, file_labels, journal):
     parts = ['<ul class="changes">']
     for change in details:
         key, kind = change["name"], change["property"]
@@ -84,6 +84,8 @@ def _changes(details, fields, statuses, file_labels):
             parts.append(" → ")
         if new:
             parts.append(f'<ins>{escape(new)}</ins>')
+        if journal and "detail_id" in change:
+            parts.append(f' <a href="/journals/{journal}/diff?detail_id={change["detail_id"]}">View changes</a>')
         parts.append("</li>")
     return "".join(parts) + "</ul>"
 
@@ -116,13 +118,15 @@ def _history(issue, statuses, fragments, file_labels):
         if entry["private_notes"]:
             parts.append(' <span class="private">Private</span>')
         parts.append(f'<time datetime="{stamp}">{date}</time>')
+        if entry.get("quotable"):
+            parts.append(f'<a href="/issues/{issue["id"]}/quoted?journal_id={entry["id"]}">Quote</a> ')
         if entry.get("editable") and (entry["notes"] or "").strip():
             parts.append(f'<a href="/journals/{entry["id"]}/edit">Edit note</a>')
         if entry.get("updated_by"):
             editor = escape(entry["updated_by"]["name"])
             parts.append(f'<small>Edited by {editor} · {escape(entry["updated_on"] or "")}</small>')
         if entry["details"]:
-            parts.append(_changes(entry["details"], fields, statuses, file_labels))
+            parts.append(_changes(entry["details"], fields, statuses, file_labels, entry.get("diff_journal")))
         name = f'journal-{entry["id"]}-notes'
         if name in fragments:
             parts.append(f'<div id="{name}" class="wiki journal-note">{fragments[name]}</div>')
@@ -144,7 +148,7 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
     return links, includes, resolve_recent(db, caller, project, sources)
 
 
-def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, journal_edits, query,
+def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, journal_edits, browser, query,
              wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled, time_enabled, time_writable, repository_enabled):
     pid = issue["project"]["id"]
     if journal_edits and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
@@ -157,12 +161,20 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
     if repository_enabled:
         from python_core_repositories import issue_revisions
         issue["revisions"] = issue_revisions(db, caller, issue["id"])
+    quote = False
     if editor_enabled:
         try:
             _, access, row = issue_source(db, caller, issue["id"])
             editor_enabled = can_edit(access, row)
+            quote = editor_enabled and allowed(access, row, "add_issue_notes")
         except ProjectUnavailable:
             editor_enabled = False
+    if browser:
+        private = quote and access.permits(pid, "set_notes_private")
+        issue["quote_description"] = quote
+        for entry in issue["journals"]:
+            entry["diff_journal"] = entry["id"]
+            entry["quotable"] = quote and (not entry["private_notes"] or private) and bool((entry["notes"] or "").strip())
     statuses = _status_names(db, issue["journals"])
     blocks = {}
     history_size = 0
@@ -170,7 +182,7 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
         blocks["issue_description_wiki"] = issue["description"]
     for entry in issue["journals"]:
         for change in entry["details"]:
-            if change["property"] == "attr" and change["name"] == "description":
+            if "detail_id" in change:
                 history_size += sum(len((change[key] or "").encode()) for key in ("old_value", "new_value"))
         if (entry["notes"] or "").strip():
             blocks[f'journal-{entry["id"]}-notes'] = entry["notes"]
@@ -251,7 +263,8 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
         parts.append(f"<div><dt>{escape(label)}</dt><dd>{content}</dd></div>")
     parts.append("</dl>")
     if "issue_description_wiki" in fragments:
-        parts.append('<section><h2>Description</h2><div id="issue_description_wiki" class="wiki">'
+        quote = f' <a href="/issues/{issue["id"]}/quoted">Quote</a>' if issue.get("quote_description") else ""
+        parts.append(f'<section><h2>Description{quote}</h2><div id="issue_description_wiki" class="wiki">'
                      + fragments["issue_description_wiki"] + "</div></section>")
     if issue.get("children"):
         parts.append("<section><h2>Subtasks</h2><ul>")
@@ -301,7 +314,7 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
     if query and (not session or watcher_mode == "off"):
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
-    prepare = partial(_prepare, journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
+    prepare = partial(_prepare, browser=session is not None, journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
                       query=query, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
                       time_enabled=time_enabled, time_writable=time_writable, repository_enabled=repository_enabled)

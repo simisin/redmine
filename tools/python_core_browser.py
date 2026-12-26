@@ -17,6 +17,7 @@ from python_core_browser_sessions import (
 )
 from python_core_browser_relations import RELATION_FORM, relation_request
 from python_core_browser_watchers import WATCHER_FORM, watcher_request
+from python_core_journal_actions import JOURNAL_DIFF, QUOTE_FORM, journal_diff, quote_request
 from python_core_journal_editor import JOURNAL_FORM, journal_request
 from python_core_calendar import CALENDAR_PATH, read_calendar
 from python_core_email_addresses import address_operation, address_page
@@ -295,6 +296,10 @@ def browser_issue_request(database, session, route, query, headers, language, ag
             doc = read_issue_list(*args, credential=None, session=session, creation_enabled="create" in writes,
                                   bulk_enabled="update" in writes, delete_enabled="delete" in session.issue_actions,
                                   downloads=downloads, queries_enabled=True, query_writes=session.query_writes)
+        elif route.re is JOURNAL_DIFF:
+            doc = journal_diff(database, session, route, query, language)
+        elif route.re is QUOTE_FORM and "update" in writes:
+            return browser_response(quote_request(database, session, route, method, query, headers, body, language))
         elif route.re is JOURNAL_FORM and journal_edits:
             return browser_response(journal_request(database, session, route, method, headers, body))
         elif route.re is WATCHER_FORM and watcher_mode == "edit":

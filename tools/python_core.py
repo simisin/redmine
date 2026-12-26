@@ -76,6 +76,7 @@ from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_browser_relations import RELATION_FORM
 from python_core_browser_watchers import WATCHER_FORM
+from python_core_journal_actions import JOURNAL_DIFF, QUOTE_FORM
 from python_core_journal_editor import JOURNAL_API, JOURNAL_FORM, JOURNAL_LIMIT, update_journal
 from python_core_relation_writes import change_relation
 from python_core_autocomplete import AUTOCOMPLETE, suggestions
@@ -600,6 +601,8 @@ class PythonCore:
         creating = False
         session_issues = self.browser_issues and not header_auth
         can_update = "update" in self.browser_writes if session_issues else self.issue_update_mode != "off"
+        journal_diff = JOURNAL_DIFF.fullmatch(path) if session_issues else None
+        quote_form = QUOTE_FORM.fullmatch(path) if session_issues and can_update else None
         can_create = "create" in self.browser_writes if session_issues else self.issue_write_mode != "off"
         use_actions = session_issues and "menu" in self.browser_actions
         if use_actions:
@@ -646,7 +649,7 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or journal or journal_form or watcher_form or relation_form or search_page or autocomplete
+        dynamic = (browser or journal_diff or quote_form or journal or journal_form or watcher_form or relation_form or search_page or autocomplete
                    or browser_upload or wiki_stream or related or repository or project or action or resource or queries
                    or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
@@ -662,7 +665,7 @@ class PythonCore:
             self.browser_schedules or reader in (read_issue_list, read_issue_view)
         )
         browser_form = issue_form if session_issues and path != "/issues" else None
-        browser_route = (journal_form or watcher_form or relation_form or browser_gantt_save or browser_agile or browser_form
+        browser_route = (journal_diff or quote_form or journal_form or watcher_form or relation_form or browser_gantt_save or browser_agile or browser_form
                          or (linked if browser_issue else None))
         if browser_issue and not browser_form and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
@@ -720,7 +723,11 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if journal_form:
+        if quote_form:
+            allowed = ("POST",) if quote_form["reply"] else ("GET", "HEAD", "POST")
+        elif journal_diff:
+            allowed = ("GET", "HEAD")
+        elif journal_form:
             allowed = ("GET", "HEAD") if journal_form["edit"] else ("POST",)
         elif journal:
             allowed = ("PUT", "PATCH")
@@ -876,7 +883,7 @@ class PythonCore:
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or (method == "DELETE" and not (emails or query_form or delete_form or time_page or admin_page))
-        editing = (journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
+        editing = (quote_form or journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if streaming else 6 if editing else 4
@@ -884,7 +891,7 @@ class PythonCore:
                 return await respond(400)
             length = int(lengths[0])
             limit = WORKFLOW_LIMIT if workflow_page or field_page else EDIT_LIMIT if editing else WRITE_LIMIT
-            if journal or journal_form:
+            if journal or journal_form or quote_form:
                 limit = JOURNAL_LIMIT
             elif browser_agile or browser and path != "/my/account" or emails or account and method == "PUT":
                 limit = WRITE_LIMIT

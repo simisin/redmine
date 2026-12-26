@@ -37,7 +37,7 @@ def can_edit_note(access, pid, author):
     )
 
 
-def _source(db, caller, jid):
+def visible_entry(db, caller, jid):
     entry = db.execute("""
         SELECT id,journalized_id,user_id,notes,private_notes,created_on,updated_on,updated_by_id
         FROM journals WHERE id=? AND journalized_type='Issue'
@@ -51,6 +51,12 @@ def _source(db, caller, jid):
     pid = issue["project_id"]
     if entry["private_notes"] and entry["user_id"] != access.uid and not access.permits(pid, "view_private_notes"):
         raise ProjectNotFound
+    return entry, project, access, issue
+
+
+def _source(db, caller, jid):
+    entry, project, access, issue = visible_entry(db, caller, jid)
+    pid = issue["project_id"]
     if project["status"] != 1 or not can_edit_note(access, pid, entry["user_id"]):
         raise ProjectUnavailable
     return entry, pid, access.permits(pid, "set_notes_private")

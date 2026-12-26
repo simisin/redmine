@@ -4626,6 +4626,36 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'browser quote drafts and journal differences match Rails' do
+    controller = JournalsController.new
+    paths = %w[/issues/6/quoted /issues/6/quoted?journal_id=4 /journals/3/diff /journals/3/diff?detail_id=4]
+    description, note, default_diff, selected_diff = browser_issue_pages(paths)
+    assert_equal controller.quote_issue(Issue.find(6)), description.at_css('#reply').text.delete_prefix("\n")
+    assert_equal controller.quote_issue_journal(Journal.find(4), :indice => 1), note.at_css('#reply').text.delete_prefix("\n")
+    detail = JournalDetail.find(4)
+    expected = Redmine::Helpers::Diff.new(detail.value, detail.old_value).to_html
+    [default_diff, selected_diff].each do |doc|
+      assert_equal expected, doc.at_css('.text-diff').inner_html
+    end
+  end
+
+  test 'browser quote reply preserves the original private journal and matches Rails writes' do
+    issue = Issue.generate!(:project => Project.find(1))
+    journal = Journal.create!(:journalized => issue, :user => User.find(2), :notes => 'Private source', :private_notes => true)
+    text = JournalsController.new.quote_issue_journal(journal, :indice => 1) + 'Acknowledged'
+    path = "/issues/#{issue.id}/quoted"
+    suffix = "?journal_id=#{journal.id}"
+    sql = "SELECT user_id,notes,private_notes FROM journals WHERE journalized_type='Issue' AND journalized_id=#{issue.id} ORDER BY id"
+    result = browser_form_changes([[path + suffix, "#{path}/reply#{suffix}", {'notes' => text}]], [sql], :login => 'admin').first
+    assert_equal 302, result['status']
+    log_user('admin', 'admin')
+    put "/issues/#{issue.id}", :params => {:issue => {:notes => text, :private_notes => '1'}}
+    assert_response :redirect
+    assert_equal ActiveRecord::Base.connection.select_rows(sql), result['stored_state'].first
+  ensure
+    issue&.reload&.destroy!
+  end
+
   test 'journal edits match Rails for private notes, blank text and authorship' do
     https!
     issue = Issue.generate!(:project => Project.find(1))
@@ -9770,7 +9800,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml", "/issues"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
           updating = seed or version_callbacks or writes and any(
-              "/relations" in path or path.startswith(("/issues/", "/issues.")) and (method in ("PUT", "PATCH", "DELETE") or path.endswith(("/edit", "/bulk_update")))
+              "/relations" in path or "/quoted" in path or path.startswith(("/issues/", "/issues.")) and (method in ("PUT", "PATCH", "DELETE") or path.endswith(("/edit", "/bulk_update")))
               for (method, _), path in zip(writes, sys.argv[7:])
           )
           wiki = writes and any("/wiki/" in path or path.startswith("/wiki_pages/auto_complete") for path in sys.argv[7:])
@@ -9883,7 +9913,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               body, media = json.dumps(params).encode(), b"application/json"
                       elif browser:
                           form = response.decode()
-                          if path == "/projects" or path.startswith("/journals/") or path.endswith(("/bookmark", "/activity")):
+                          if "/quoted" in path:
+                              form = form.split(f'<form method="post" action="{target}">')[1].split("</form>")[0]
+                              params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif path == "/projects" or path.startswith("/journals/") or path.endswith(("/bookmark", "/activity")):
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
                           elif "/wiki/" in path:
@@ -10233,7 +10266,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
               elif browser and path == "/issues/preview":
                   result["preview"] = response.decode()
-              elif browser and (path.endswith(("/issues", "/issues/gantt", "/issues/calendar", "/issues/board", "/issues/backlog")) or
+              elif browser and (path.endswith(("/quoted", "/diff", "/issues", "/issues/gantt", "/issues/calendar", "/issues/board", "/issues/backlog")) or
                                 path.startswith("/issues/") and path[8:].isdigit()):
                   result["issue_html"] = response.decode()
               elif not browser:
