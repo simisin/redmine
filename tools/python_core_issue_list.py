@@ -8,6 +8,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode
 
+import python_core_issue_atom as atom
 import python_core_issue_export as export
 import python_core_search_filters as search_filters
 from python_core_issue_columns import choices, table
@@ -25,7 +26,10 @@ from python_core_wiki_render import MAX_OUTPUT, _start
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
-ISSUE_LIST_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues(?:\.(?P<format>html|csv|pdf))?")
+ISSUE_LIST_PATH = re.compile(
+    r"(?:(?P<changes>/issues/changes)(?=\.atom\Z)|(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues)"
+    r"(?:\.(?P<format>html|csv|pdf|atom))?"
+)
 SCRIPT = Path(__file__).with_suffix(".js")
 FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
@@ -196,6 +200,9 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
+    for changes, caption in ((False, "Issues Atom"), (True, "Changes Atom")):
+        url = atom.feed_path(pid, params, changes)
+        parts.append(f'<a href="{escape(url)}" type="application/atom+xml">{caption}</a>')
     if pid and (not session or session.agile):
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     schedules = session.schedules if session else "author_id" not in params
@@ -314,6 +321,12 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     defaults = None if explicit or bypass or reset else params
     if defaults is None and not params.keys() & selection:
         params["without_default"] = "1"
+    if fmt == "atom":
+        prepare = partial(atom.collection, origin, key, params, bool(route["changes"]), language)
+        payload = read_issues(path, {"id": None, "key": key}, query_bytes, True, origin, thumbnails,
+                              language, credential=credential, session=session, issue_ids=issue_ids,
+                              default_list=defaults, search=search_filters.filters(params), render_feed=prepare)
+        return atom.document(*payload)
     if fmt in ("csv", "pdf"):
         table = read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
                             language, credential=credential, session=session, exporting=True, issue_ids=issue_ids,

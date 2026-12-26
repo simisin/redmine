@@ -5952,6 +5952,38 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue atom matches Rails list, changes and individual history events' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    # Rails leaves ties unordered. Give each fixture a distinct timestamp for the ordering comparison.
+    Journal.find_each {|journal| journal.update_column(:created_on, journal.created_on + journal.id.seconds)}
+    paths = %w[/issues.atom /projects/ecookbook/issues.atom /issues/changes.atom
+               /issues/changes.atom?project_id=ecookbook /issues/1.atom]
+    with_settings :text_formatting => '', :feeds_limit => '5' do
+      paths.zip(native_responses(paths, :auth_headers => headers)).each do |path, result|
+        assert_equal 200, result['status'], path
+        get path
+        assert_response :success
+        feeds = [response.body, result.fetch('issue_atom')].map {|body| Nokogiri::XML(body).remove_namespaces!}
+        unless path == '/issues/1.atom'
+          assert_equal feeds.first.at_xpath('/feed/title').text, feeds.last.at_xpath('/feed/title').text, path
+        end
+        entries = feeds.map do |feed|
+          feed.xpath('/feed/entry').map do |entry|
+            [entry.at_xpath('title').text, entry.at_xpath('author/name').text, entry.at_xpath('author/email')&.text,
+             Time.iso8601(entry.at_xpath('updated').text).utc, URI.parse(entry.at_xpath('id').text).request_uri,
+             URI.parse(entry.at_xpath('link/@href').text).request_uri]
+          end
+        end
+        assert_not_empty entries.first
+        assert_equal entries.first, entries.last, path
+      end
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native time atom matches Rails event titles, author, timestamps and links' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -10288,6 +10320,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["directory_body"] = response.decode()
                   if "/email_addresses" in path or path in ("/my", "/my/account", "/my/page", "/projects/ecookbook") or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
+                  if "/issues" in path and path.endswith(".atom"):
+                      result["issue_atom"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
                           path.endswith(("/issues", "/issues/board", "/issues/backlog", "/issues/gantt", "/issues/calendar", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
                       result["issue_html"] = response.decode()

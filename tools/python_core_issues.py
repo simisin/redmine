@@ -605,16 +605,18 @@ def _list_sizes(db):
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
+                render_feed=None,
                 issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None, search=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     # Browser schedules can combine six list filters, the current author and four ranges.
-    fields = 10 if render_calendar or render_list else 8
+    listing = render_list or render_feed
+    fields = 10 if render_calendar or listing else 8
     if session and (gantt or render_calendar):
         fields = 11
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD, max_fields=fields)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
-    if (render_list or render_calendar) and "subject" in direct:
+    if (listing or render_calendar) and "subject" in direct:
         # The search box accepts one literal operand, including pipes and leading operators.
         direct["subject"] = ("~", [params["subject"]])
     requested = issue_includes(params.pop("include", ""), bool(detail))
@@ -625,11 +627,12 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         raise InvalidProjectQuery
     metadata = {}
     group = group_field = None
-    if session is not None and (credential is not None or not (render_detail or render_list or render_calendar)):
+    authenticated = render_detail or listing or render_calendar
+    if session is not None and (credential is not None or not authenticated):
         raise ProjectUnavailable
     source = session.snapshot(path) if session is not None else resource_snapshot(path, credential)
     with source as (db, caller):
-        if (render_detail or render_list or render_calendar) and caller is None:
+        if authenticated and caller is None:
             raise LoginRequired
         if gantt:
             sizes = ()
@@ -707,6 +710,9 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         else:
             order, order_args = _sort(params.get("sort", "id:desc"), group, group_field)
         where = " WHERE " + " AND ".join(clauses)
+        if render_feed:
+            # Feed limits apply to the entire authorized query, independently of list pagination.
+            return render_feed(db, access, project_id, settings, BASE + LINKS, where, args, order, order_args)
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}

@@ -6,6 +6,7 @@ import re
 from functools import partial
 from html import escape
 
+import python_core_issue_atom as atom
 from python_catalog import MAX_BODY, MAX_ROWS
 from python_core_attachments import encoded_filename
 from python_core_browser_relations import relation_panel
@@ -13,6 +14,7 @@ from python_core_browser_watchers import watcher_panel
 from python_core_downloads import CSP
 from python_core_issue_file_display import IssueFile, display_fields
 from python_core_issue_form import can_edit
+from python_core_issue_history import _changes, _status_names
 from python_core_issue_includes import _rows
 from python_core_issue_moves import allowed
 from python_core_issue_updates import issue_source
@@ -30,7 +32,7 @@ from python_core_wiki_recent import resolve_recent
 from python_core_wiki_render import MAX_OUTPUT, _start
 from python_tracker_xml_route import _text
 
-ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html))?")
+ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html|atom))?")
 STYLE = REACTION_STYLE + """
 nav{display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:.75rem;font-weight:600}
 header{border-bottom:1px solid #cedbe7;padding-bottom:1rem}
@@ -59,48 +61,6 @@ def _fields(issue):
                        ("spent_hours", "Spent hours"), ("updated_on", "Updated")):
         if issue.get(key) is not None:
             yield label, str(issue[key])
-
-
-def _changes(details, fields, statuses, file_labels, journal):
-    parts = ['<ul class="changes">']
-    for change in details:
-        key, kind = change["name"], change["property"]
-        old, new = change["old_value"], change["new_value"]
-        if kind == "cf":
-            if key in file_labels:
-                parts.append(f'<li><b>{escape(file_labels[key])}</b> updated</li>')
-                continue
-            name = fields.get(key, "Custom field #" + key)
-        elif kind == "relation":
-            name = "Relation · " + key
-        elif kind == "attachment":
-            name = "Attachment"
-        else:
-            name = key.removesuffix("_id").replace("_", " ").capitalize()
-            if key == "status_id":
-                old, new = statuses.get(old, old), statuses.get(new, new)
-        parts.append(f'<li><b>{escape(name)}</b> ')
-        if old:
-            parts.append(f'<del>{escape(old)}</del>')
-        if old and new:
-            parts.append(" → ")
-        if new:
-            parts.append(f'<ins>{escape(new)}</ins>')
-        if journal and "detail_id" in change:
-            parts.append(f' <a href="/journals/{journal}/diff?detail_id={change["detail_id"]}">View changes</a>')
-        parts.append("</li>")
-    return "".join(parts) + "</ul>"
-
-
-def _status_names(db, journals):
-    ids = {value for entry in journals for change in entry["details"] if change["name"] == "status_id"
-           for value in (change["old_value"], change["new_value"]) if value}
-    statuses = {}
-    if ids:
-        marks = ",".join("?" for _ in ids)
-        rows = db.execute(f"SELECT id,name FROM issue_statuses WHERE id IN ({marks})", tuple(ids))
-        statuses = {str(row[0]): _text(row[1], required=True) for row in rows}
-    return statuses
 
 
 def _history(issue, statuses, fragments, file_labels):
@@ -194,7 +154,7 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
     payload = issue_markup(db, caller, issue["project"]["id"], blocks, issue.get("attachments", []),
                            language, wiki_enabled, downloads, thumbnails, history_size)
     iid = issue["id"]
-    actions = [(f"/projects/{pid}/issues", "Issues")]
+    actions = [(f"/projects/{pid}/issues", "Issues"), (f"/issues/{iid}.atom", "History Atom")]
     if time_enabled:
         access = project_access(db, caller=caller, project_id=pid)
         if pid in access.show_hours:
@@ -317,6 +277,12 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
                     time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off",
                     watcher_mode="off", reaction_mode="off", journal_edits=False, session=None):
+    if route["format"] == "atom":
+        if query:
+            raise InvalidProjectQuery
+        payload = read_issues(path, route, b"include=journals", True, origin, thumbnails, language,
+                              credential=credential, render_detail=partial(atom.history, origin), session=session)
+        return atom.document(*payload)
     if query and (not session or watcher_mode == "off"):
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
