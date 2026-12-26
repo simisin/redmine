@@ -34,7 +34,7 @@ def label(locale: str, key: str, *, indent: int = 2, form: str | None = None) ->
         value = json.loads(value)
     elif re.fullmatch(r"'(?:[^']|'')*'", value):
         value = value[1:-1].replace("''", "'")
-    elif not value or not value[0].isalpha() or "#" in value:
+    elif not value or "#" in value or not (value[0].isalpha() or form and value[0].isdecimal()):
         raise ValueError("Unsupported locale label")
     return _text(value, required=True)
 

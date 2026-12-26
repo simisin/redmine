@@ -201,7 +201,7 @@ class BrowserSession:
     def check_form_token(self, action, received):
         check_token(self.secret, received, self.form_token(action))
 
-    def navigation(self):
+    def navigation(self, *, home=True):
         links = [("/my/account", "My account"), ("/logout", "Sign out")]
         if self.dashboard:
             links.insert(0, ("/my/page", "My page"))
@@ -209,6 +209,8 @@ class BrowserSession:
             links.insert(0, ("/search", "Search"))
         if self.project_links:
             links.insert(0, ("/projects", "Projects"))
+        if home:
+            links.insert(0, ("/", "Home"))
         return links
 
     def workspace_nav(self):

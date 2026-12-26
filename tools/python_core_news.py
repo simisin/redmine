@@ -56,6 +56,11 @@ def _projects(db: sqlite3.Connection, key: str | None, caller: Caller | None) ->
 
     if not global_permission(db, caller, "view_news"):
         raise ProjectUnavailable if caller else LoginRequired
+    return visible_news_projects(db, caller)
+
+
+def visible_news_projects(db: sqlite3.Connection, caller: Caller | None) -> list[int]:
+    """News.latest checks project grants even when the global news index is unavailable."""
     visible, args = project_visibility("p", caller, permission="view_news")
     projects = db.execute(f"""
         SELECT p.id FROM projects p WHERE {visible} AND p.status IN (1,5)
