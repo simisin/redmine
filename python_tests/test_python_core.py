@@ -13092,6 +13092,145 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("DELETE FROM enabled_modules WHERE name='issue_tracking';")
             self.assertEqual(403, (await client.get(path, headers=key)).status_code)
 
+    def _browser_relation_login(self):
+        credentials = self._browser_issue_login()
+        self.db.executescript("""
+            ALTER TABLE issues ADD COLUMN lock_version INTEGER DEFAULT 0;
+            DELETE FROM issue_relations;
+            UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=9;
+            INSERT INTO settings VALUES('notified_events','--- []\n');
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            INSERT INTO issues(id,project_id,is_private,root_id,subject) VALUES(7,1,0,7,'A & <peer>'),(8,1,0,8,'Eight');
+            UPDATE issues SET start_date='2026-12-17',due_date='2026-12-18';
+        """)
+        return credentials
+
+    def _relation_form(self, response, action):
+        self.assertEqual(200, response.status_code)
+        form = response.text.split(f'<form method="post" action="{action}">')[1].split("</form>")[0]
+        keys = ["revision", "authenticity_token"]
+        if action.startswith("/relations/"):
+            keys.extend(["_method", "issue_id"])
+        return {key: form.split(f'name="{key}" value="')[1].split('"')[0] for key in keys}
+
+    async def test_browser_relation_permissions_and_visible_peers(self):
+        password, (_, key) = self._browser_relation_login()
+        self.db.executescript("""
+            INSERT INTO issue_relations VALUES(1,1,2,'blocks',NULL),(2,7,1,'precedes',-1);
+        """)
+        path = "/issues/1/relations"
+        with self.assertRaises(ValueError):
+            self._browser(browser_relation_mode="edit")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read", browser_relation_mode="write")
+        for mode in ("off", "read", "edit"):
+            async with self._browser(browser_issue_mode="read", browser_relation_mode=mode) as client:
+                if mode == "edit":
+                    self.assertEqual("/login", (await client.get(path)).headers["location"])
+                await self._sign_in(client, password)
+                view = await client.get("/issues/1")
+                self.assertEqual(200, view.status_code)
+                self.assertNotIn("Hidden issue", view.text)
+                self.assertNotIn("Blocks #2", view.text)
+                self.assertEqual(mode != "off", "Follows #7 (-1 day) · A &amp; &lt;peer&gt;" in view.text)
+                self.assertEqual(mode == "edit", "Manage relations" in view.text)
+                self.assertIn("form-action 'none'", view.headers["content-security-policy"])
+                if mode != "edit":
+                    self.assertEqual(404, (await client.get(path)).status_code)
+                    self.assertEqual(404, (await client.post(path)).status_code)
+                    continue
+                self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+                self.assertEqual(405, (await client.get("/relations/2")).status_code)
+                self.assertEqual(405, (await client.delete("/relations/2")).status_code)
+                self.assertEqual(200, (await client.head(path)).status_code)
+                editor = await client.get(path)
+                self.assertNotIn('action="/relations/1"', editor.text)
+                self.assertIn('action="/relations/2"', editor.text)
+                self.assertEqual(9, editor.text.count("<option "))
+                self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9")
+                self.assertEqual(403, (await client.get(path)).status_code)
+                self.assertNotIn("Manage relations", (await client.get("/issues/1")).text)
+
+    async def test_browser_relation_batch_schedule_journals_and_removal(self):
+        password, _ = self._browser_relation_login()
+        path = "/issues/1/relations"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read", browser_relation_mode="edit") as client:
+            await self._sign_in(client, password)
+            data = self._relation_form(await client.get(path), path)
+            data.update({"relation[issue_to_id]": "7,#2,5,8", "relation[relation_type]": "precedes", "relation[delay]": "2"})
+            result = await client.post(path, headers=origin, data=data)
+            self.assertEqual(422, result.status_code)
+            self.assertIn("Added 2 of 4 relations", result.text)
+            self.assertIn("Entry 2", result.text)
+            self.assertIn("Entry 3", result.text)
+            self.assertNotIn("Hidden issue", result.text)
+            self.assertEqual([(1, 7, 2), (1, 8, 2)], self.db.execute(
+                "SELECT issue_from_id,issue_to_id,delay FROM issue_relations ORDER BY id").fetchall())
+            self.assertEqual([(1,), (1,)], self.db.execute("SELECT lock_version FROM issues WHERE id IN (7,8)").fetchall())
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+            peer = await client.get("/issues/7")
+            self.assertIn("Follows #1 (2 days)", peer.text)
+            remove = "/relations/1"
+            fields = self._relation_form(await client.get("/issues/7/relations"), remove)
+            bad = dict(fields, issue_id="8")
+            self.assertEqual(409, (await client.post(remove, headers=origin, data=bad)).status_code)
+            self.assertEqual(403, (await client.post("/relations/2", headers=origin, data=fields)).status_code)
+            last_detail = self.db.execute("SELECT MAX(id) FROM journal_details").fetchone()[0]
+            deleted = await client.post(remove, headers=origin, data=fields)
+            self.assertEqual(302, deleted.status_code)
+            self.assertEqual("/issues/7#relations", deleted.headers["location"])
+            self.assertEqual([(8,)], self.db.execute("SELECT issue_to_id FROM issue_relations").fetchall())
+            self.assertEqual([("precedes", "7"), ("follows", "1")], self.db.execute(
+                "SELECT prop_key,old_value FROM journal_details WHERE property='relation' AND id>? ORDER BY id",
+                (last_detail,)).fetchall())
+
+    async def test_browser_relation_removal_with_management_only_on_the_other_project(self):
+        password, _ = self._browser_relation_login()
+        self.db.executescript("""
+            UPDATE projects SET status=5 WHERE id=1;
+            INSERT INTO issue_relations VALUES(1,1,3,'relates',NULL);
+        """)
+        path, remove = "/issues/1/relations", "/relations/1"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read", browser_relation_mode="edit") as client:
+            await self._sign_in(client, password)
+            form = await client.get(path)
+            self.assertNotIn("Add relations", form.text)
+            fields = self._relation_form(form, remove)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5")
+            self.assertEqual(403, (await client.post(remove, headers=origin, data=fields)).status_code)
+            self.assertNotIn("Related to #3", (await client.get("/issues/1")).text)
+            self.assertTrue(self.db.execute("SELECT 1 FROM issue_relations WHERE id=1").fetchone())
+            self.db.executescript("INSERT INTO member_roles VALUES(5,9,10,NULL)")
+            fields = self._relation_form(await client.get(path), remove)
+            self.assertEqual(302, (await client.post(remove, headers=origin, data=fields)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM issue_relations").fetchone())
+
+    async def test_browser_relation_form_guards_and_transaction_rollback(self):
+        password, _ = self._browser_relation_login()
+        path = "/issues/1/relations"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read", browser_relation_mode="edit") as client:
+            await self._sign_in(client, password)
+            data = self._relation_form(await client.get(path), path)
+            data.update({"relation[issue_to_id]": "7", "relation[relation_type]": "precedes", "relation[delay]": "0"})
+            for headers in ({}, {"Origin": "https://other.example"}, origin | {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.post(path, headers=headers, data=data)).status_code)
+            for change, code in [({"authenticity_token": ""}, 403), ({"issue_id": "7"}, 400),
+                                 ({"relation[issue_to_id]": "7," * 101}, 400)]:
+                self.assertEqual(code, (await client.post(path, headers=origin, data=data | change)).status_code)
+            self.assertEqual(400, (await client.post(path + "?x=1", headers=origin, data=data)).status_code)
+            self.assertEqual(403, (await client.post("/issues/7/relations", headers=origin, data=data)).status_code)
+            self.db.executescript("CREATE TRIGGER fail_add AFTER INSERT ON issue_relations BEGIN DELETE FROM users; END;")
+            self.assertEqual(503, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT lock_version FROM issues WHERE id=7").fetchone()[0])
+            self.db.executescript("DROP TRIGGER fail_add; UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual("/login", (await client.post(path, headers=origin, data=data)).headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM issue_relations").fetchone())
+
     def _relation_credentials(self):
         credentials = self._issue_credentials()
         self.db.executescript("""

@@ -727,6 +727,6 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                          numbered=render_detail is not None)
         if detail:
             if render_detail:
-                return render_detail(db, caller, items[0], language)
+                return render_detail(db, caller, items[0], language, access=access)
             return document("issue", items[0], route["format"])
         return document("issues", items, route["format"], **metadata)

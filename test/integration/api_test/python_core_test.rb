@@ -3793,6 +3793,39 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'browser issue relations match Rails dates, direction and journals on create and removal' do
+    issues = Array.new(2) do
+      Issue.generate!(:project => Project.find(1), :start_date => '2026-12-17', :due_date => '2026-12-18')
+    end
+    source, target = issues.map(&:id)
+    path = "/issues/#{source}/relations"
+    state = [
+      'SELECT issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY id',
+      'SELECT id,start_date,due_date,lock_version FROM issues ORDER BY id',
+      'SELECT j.journalized_id,j.user_id,d.property,d.prop_key,d.old_value,d.value ' \
+      "FROM journal_details d JOIN journals j ON j.id=d.journal_id WHERE j.journalized_type='Issue' ORDER BY d.id"
+    ]
+    log_user('admin', 'admin')
+    with_settings(:notified_events => [], :non_working_week_days => %w[6 7]) do
+      attributes = {:issue_to_id => target.to_s, :relation_type => 'follows', :delay => '2'}
+      data = attributes.transform_keys {|key| "relation[#{key}]"}
+      added = browser_form_changes([[path, path, data]], state, :login => 'admin').first
+      assert_equal 302, added['status']
+      post path, :params => {:relation => attributes}
+      assert_response :redirect
+      assert_equal state.map {|sql| ActiveRecord::Base.connection.select_rows(sql)}, added['stored_state']
+      link = IssueRelation.find_by!(:issue_from_id => target, :issue_to_id => source)
+      action = "/relations/#{link.id}"
+      removed = browser_form_changes([[path, action, {}]], state, :login => 'admin').first
+      assert_equal 302, removed['status']
+      delete action
+      assert_response :redirect
+      assert_equal state.map {|sql| ActiveRecord::Base.connection.select_rows(sql)}, removed['stored_state']
+    end
+  ensure
+    issues&.each {|issue| issue.reload.destroy!}
+  end
+
   test 'relation writes match Rails validation, direction, batches, dates and journals' do
     https!
     user = User.generate!(:language => 'en')
@@ -9729,6 +9762,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_gantt_preference_mode="edit" if browser else "off",
+                           browser_relation_mode="edit" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
                            browser_issue_write_mode="create+update" if browser and (creation or updating) else "off",
                            browser_issue_file_mode="read+write" if issue_uploads else "read" if browser and downloads else "off",
@@ -9790,6 +9824,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           elif "/wiki/" in path:
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif path.endswith("/relations") or path.startswith("/relations/"):
+                              form = form.split(f'action="{path}"')[1].split("</form>")[0]
+                              keys = ("revision", "issue_id", "_method") if path.startswith("/relations/") else ("revision",)
+                              for key in keys:
+                                  params[key] = form.split(f'name="{key}" value="')[1].split('"')[0]
                           elif path.endswith("/issues/gantt/preferences"):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
                               for key in ("revision", "view"):

@@ -15,6 +15,7 @@ from python_core_browser_sessions import (
     COOKIE_PATTERN, BrowserRedirect, BrowserSession, check_token, cookie_header, csrf, end_session, local_user, new_session,
     password_due, rotate_session, session_user, settings,
 )
+from python_core_browser_relations import RELATION_FORM, relation_request
 from python_core_calendar import CALENDAR_PATH, read_calendar
 from python_core_email_addresses import address_operation, address_page
 from python_core_gantt import GANTT_PATH, GANTT_SAVE, read_gantt, save_gantt
@@ -267,7 +268,7 @@ def browser_wiki_request(database, session, route, method, query, headers, body,
 
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
-                          files, thumbnails, *, repository_enabled=False, gantt_preferences=False):
+                          files, thumbnails, *, repository_enabled=False, gantt_preferences=False, relation_mode="off"):
     host = session.host
     downloads = session.issue_files != "off"
     if not downloads:
@@ -291,8 +292,11 @@ def browser_issue_request(database, session, route, query, headers, language, ag
             doc = read_issue_list(*args, credential=None, session=session, creation_enabled="create" in writes,
                                   bulk_enabled="update" in writes, delete_enabled="delete" in session.issue_actions,
                                   downloads=downloads, queries_enabled=True, query_writes=session.query_writes)
+        elif route.re is RELATION_FORM and relation_mode == "edit":
+            return browser_response(relation_request(database, session, route, method, query, headers, body, language))
         elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session, downloads=downloads,
+                                  relation_mode=relation_mode,
                                   repository_enabled=repository_enabled,
                                   time_enabled=session.time_mode != "off", time_writable=session.time_writable,
                                   editor_enabled="update" in writes, creation_enabled="create" in writes)

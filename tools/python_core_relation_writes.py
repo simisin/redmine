@@ -210,6 +210,24 @@ def insert_relation(db, history, left, right, stored, delay, schedule=None):
     return rid, schedule
 
 
+def create_relations(db, access, caller, issue, targets, kind, raw_delay):
+    """Share one source journal and schedule, recording a result for every requested target."""
+    history = schedule = None
+    results = []
+    for iid in targets:
+        target = _issue(db, access, iid) if iid else None
+        errors, left, right, stored, delay = _validate(
+            db, issue, target if target and target["allowed"] else None, kind, raw_delay
+        )
+        rid = None
+        if not errors:
+            if history is None:
+                history = _RelationHistory(db, caller, issue["id"])
+            rid, schedule = insert_relation(db, history, left, right, stored, delay, schedule)
+        results.append((rid, errors))
+    return results
+
+
 def change_relation(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
                     query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
     if query or method == "DELETE" and body:
@@ -232,18 +250,8 @@ def change_relation(path: Path, route: re.Match, method: str, credential: tuple[
             return WriteResponse(404)
         if not issue["allowed"] or not _manages(access, issue):
             return WriteResponse(403)
-        history = schedule = None
         # The API reports the last target. Earlier valid targets survive later validation errors.
-        for iid in targets:
-            target = _issue(db, access, iid) if iid else None
-            errors, left, right, stored, delay = _validate(
-                db, issue, target if target and target["allowed"] else None, kind, attrs.get("delay")
-            )
-            if errors:
-                continue
-            if history is None:
-                history = _RelationHistory(db, caller, identifier)
-            rid, schedule = insert_relation(db, history, left, right, stored, delay, schedule)
+        rid, errors = create_relations(db, access, caller, issue, targets, kind, attrs.get("delay"))[-1]
         if errors:
             return validation_errors(db, caller.user["id"], language, errors, route["format"])
         row = db.execute("SELECT * FROM issue_relations WHERE id=?", (rid,)).fetchone()
