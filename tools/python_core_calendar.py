@@ -18,7 +18,7 @@ from python_core_issue_columns import _tracker_choices
 from python_core_issue_list import _parameters, _select, filter_controls, list_query, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issue_policy import CORE_FIELDS
-from python_core_issues import BASE, LINKS, _marks, apply_subprojects, gantt_allowed, read_issues, schedule_allowed
+from python_core_issues import BASE, LINKS, _marks, gantt_allowed, read_issues, schedule_allowed
 from python_core_locale import anonymous_locale, caller_language, label
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_query_writes import rights
@@ -141,7 +141,7 @@ def _issue(row, pid, people, start, due, day, repeated, base):
             f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}/calendar">⋯</a></article>')
 
 
-def _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled, menu_base, params):
+def _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled, menu_base, scope, owners):
     first, last = days[0].isoformat(), days[-1].isoformat()
     events = defaultdict(list)
     size = 0
@@ -173,11 +173,8 @@ def _events(db, access, pid, settings, clauses, args, days, language, roadmap_en
                 add(events if day == due else starts, day, item)
             count += 1
 
-    scope, owners = [f"p.id IN ({_marks(access.trackers)})"], list(access.trackers)
-    if "search_field" in params:
-        search_filters.restrict_projects(db, access, pid, params, scope, owners)
-    else:
-        apply_subprojects(pid, {}, settings, scope, owners)
+    scope = [f"p.id IN ({_marks(access.trackers)})", *scope]
+    owners = [*access.trackers, *owners]
     versions = db.execute("SELECT v.id,v.name,v.project_id,v.effective_date,p.name AS project_name "
                           "FROM versions v JOIN projects p ON p.id=v.project_id WHERE " + " AND ".join(scope) +
                           " AND v.effective_date BETWEEN ? AND ? ORDER BY v.id", (*owners, first, last))
@@ -234,7 +231,7 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and schedule_allowed(db, access, scope, "calendar"):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?calendar=1">Edit query</a>')
-        elif "issue_id" not in params and "search_field" not in params and rights(db, access, pid)[0]:
+        elif "issue_id" not in params and rights(db, access, pid)[0]:
             new = f"/projects/{pid}/queries/new" if pid else "/queries/new"
             save = f'<button type="submit" name="calendar" value="1" formaction="{new}">Save query</button>'
     parts.append("</header>")
@@ -268,12 +265,12 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
     return "".join(parts) + "</nav>"
 
 
-def _render(db, access, pid, settings, clauses, args, language, *, params, ranges, options,
+def _render(db, access, pid, settings, clauses, args, language, scope, owners, *, params, ranges, options,
             queries_enabled, query_writes, roadmap_enabled, session):
     current, today, days, off = _month(db, access, settings, language, options)
     base = f"/projects/{pid}/issues" if pid else "/issues"
     events, count = _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled,
-                            None if session and not session.issue_actions else base, params)
+                            None if session and not session.issue_actions else base, scope, owners)
     menus = count and (not session or bool(session.issue_actions))
     title = "Calendar"
     query = None

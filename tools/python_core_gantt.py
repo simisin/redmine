@@ -248,7 +248,7 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and gantt_allowed(db, access, scope):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?gantt=1">Edit query</a>')
-        elif "issue_id" not in params and "search_field" not in params and rights(db, access, pid)[0]:
+        elif "issue_id" not in params and rights(db, access, pid)[0]:
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:

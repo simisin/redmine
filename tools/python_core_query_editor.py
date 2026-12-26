@@ -6,6 +6,7 @@ import secrets
 from html import escape
 
 import python_core_gantt_query as chart
+import python_core_search_filters as search_filters
 import python_core_time_queries as time_queries
 from python_catalog import WriteOperation
 from python_core_issue_columns import _selection, choices
@@ -57,7 +58,8 @@ def _options(db, access, pid, params, *, schedule, browser):
         raise InvalidProjectQuery
     subject = params.get("q", "")
     _validate_text(subject)
-    if len(subject) > 128:
+    search_filters.validate(params, pid)
+    if len(subject) > (256 if "search_field" in params else 128):
         raise InvalidProjectQuery
     trackers, available, selected, _ = choices(db, access, pid, params)
     controls = filter_controls(db, params, trackers)
@@ -84,8 +86,10 @@ def _definition(db, access, pid, params, time, schedule, browser):
     return _options(db, access, pid, params, schedule=schedule, browser=browser)
 
 
-def _draft(db, access, pid, row, time, schedule, browser):
-    params = time_queries.read_definition(row) if time else read_definition(row, schedule=schedule, browser=browser)
+def _draft(db, access, pid, row, time, schedule, browser, search):
+    params = time_queries.read_definition(row) if time else read_definition(
+        row, schedule=schedule, browser=browser, search=search
+    )
     if params is not None:
         try:
             return params, _definition(db, access, pid, params, time, schedule, browser)
@@ -168,6 +172,9 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
     elif route["id"] and query not in (b"", b"gantt=1", b"calendar=1"):
         raise InvalidProjectQuery
     extra = time_queries.DIRECT | {"type", "group_by", "gantt", "calendar"} | GANTT_FIELDS
+    search = browser and session.search
+    if search:
+        extra.update(search_filters.FIELDS)
     if browser and writing:
         extra.add("authenticity_token")
     if not writing and not route["id"]:
@@ -238,9 +245,14 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         issue_filters = FILTERS | {"author_id"} if browser else FILTERS
         filters = time_queries.DIRECT if time else issue_filters
         if time:
+            if params.keys() & search_filters.FIELDS:
+                raise InvalidProjectQuery
             filters = filters | {"group_by"}
-        elif schedule:
-            filters = filters | GANTT_FIELDS
+        else:
+            if search:
+                filters = filters | search_filters.FIELDS
+            if schedule:
+                filters = filters | GANTT_FIELDS
         if not writing and params.keys() - (filters | {"sort", "c[]", "per_page", "limit", "page"}):
             raise InvalidProjectQuery
         if writing and params.keys() & (FILTERS if time else time_queries.DIRECT - issue_filters):
@@ -257,7 +269,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             roles = {str(_id(r["id"])): _text(r["name"], required=True) for r in
                      _rows(db, "SELECT id,name FROM roles WHERE builtin=0 ORDER BY position,id", ())}
         if row:
-            original, (controls, fields) = _draft(db, access, pid, row, time, schedule, browser)
+            original, (controls, fields) = _draft(db, access, pid, row, time, schedule, browser, search)
             if not writing:
                 params = dict(original or {})
                 params.update({"query[name]": row["name"], ROLE_FIELD: role_ids})
@@ -274,6 +286,8 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             required = {"sort"} if time else {"status_id", "sort"}
             if gantt:
                 required.update(chart.DISPLAY)
+            if row and "search_field" in original:
+                required.update(search_filters.FIELDS | {"q"})
             if "keep_definition" in params or (row and not required <= params.keys()):
                 raise InvalidProjectQuery
             controls, fields = _definition(db, access, pid, params, time, schedule, browser)
