@@ -14,7 +14,8 @@ from python_core_attachments import add_attachments, author_resolver
 from python_core_browser_sessions import BrowserSession
 from python_core_content_pages import CSS as CONTENT_STYLE
 from python_core_field_forms import InvalidField, StaleField, deletion, revision, text_input
-from python_core_forum_writes import ThreadLimit, access, preflight, require_post, watching, write
+from python_core_follows import watching
+from python_core_forum_writes import ThreadLimit, access, preflight, require_post, write
 from python_core_issue_bulk_form import page, token_input
 from python_core_issues import editor_snapshot
 from python_core_issue_list import _select

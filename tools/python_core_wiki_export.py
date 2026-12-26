@@ -19,6 +19,7 @@ from urllib.parse import quote
 from python_catalog import MAX_BODY, LoginRequired, _identity
 from python_core_attachments import add_attachments, author_resolver
 from python_core_downloads import CSP, _disposition
+from python_core_follows import watch_link
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, query_parameters, resource_snapshot,
 )
@@ -157,6 +158,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         raise InvalidProjectQuery
     download = index == "export" or (not index and route["format"] is not None)
     filename = None
+    subscription = ""
     with (session.snapshot(path) if session else resource_snapshot(path, credential)) as (db, caller):
         if caller is None:
             raise LoginRequired
@@ -207,6 +209,11 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 pages[pid]["edit"] = True
             if not download and not version and session:
                 pages[pid]["actions"] = page_actions(db, caller, project, page, session)
+        if session and editor_enabled and project["status"] == 1 and not download and not version:
+            if listing:
+                subscription = watch_link(db, caller.uid, "wiki", wiki_id)
+            elif pages[pid].get("edit"):
+                subscription = watch_link(db, caller.uid, "wiki_page", pid)
         if fmt == "zip":
             zone = user_zone(db, caller.user["id"])
         elif not listing and fmt in ("html", "pdf"):
@@ -236,6 +243,9 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                                create=create and not download, links=links, includes=includes, recent=recent, origin=origin,
                                issues=issues, multiple=bool(index), inline=not download, export=export,
                                edits=edits, version=version))
+    if subscription:
+        # Only a navigation link enters the sandbox. The form lives on its own page.
+        content = content.replace(b"<main>", f"<main><nav>{subscription}</nav>".encode(), 1)
     policy = CSP
     if files is not None and fmt == "html" and not listing:
         if download:

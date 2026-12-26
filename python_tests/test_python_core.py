@@ -9718,6 +9718,207 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             """)
             self.assertEqual(503, (await client.get("/robots.txt")).status_code)
 
+    async def _subscription_form(self, client, url):
+        page = await client.get(url)
+        return self._issue_action_form(page, url.replace("&", "&amp;"))
+
+    async def test_browser_news_subscription_modes_and_scope(self):
+        password, (oauth, key, _) = self._browser_content_login()
+        prefix = "/watchers/watch?object_type="
+        url = prefix + "news&object_id=1"
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='login_required';
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            UPDATE roles SET permissions='---\n- :view_news\n' WHERE id=9;
+        """)
+        async with self._browser(browser_project_mode="read", browser_news_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("/watchers/watch", (await client.get("/news/1")).text)
+            self.assertEqual(404, (await client.get(url)).status_code)
+        async with self._browser(browser_project_mode="read", browser_news_mode="edit") as client:
+            self.assertNotIn("/watchers/watch", (await client.get("/news/1")).text)
+            self.assertEqual("/login", (await client.get(url)).headers["location"])
+            for headers in (oauth, key):
+                self.assertEqual(404, (await client.get(url, headers=headers)).status_code)
+            await self._sign_in(client, password)
+            for other in ("wiki", "board", "issue", "enabled_module", "user"):
+                self.assertEqual(404, (await client.get(prefix + other + "&object_id=1")).status_code)
+            self.assertNotIn("/watchers/watch", (await client.get("/news")).text)
+            for rid in (3, 4, 5, 6):
+                self.assertEqual(403, (await client.get(prefix + f"news&object_id={rid}")).status_code)
+            self.assertEqual(200, (await client.head(url)).status_code)
+            self.assertEqual(405, (await client.put(url)).status_code)
+            self.assertEqual(403, (await client.get(url, headers={"Sec-Fetch-Site": "cross-site"})).status_code)
+            fields = await self._subscription_form(client, url)
+            origin = {"Origin": "https://redmine.example"}
+            target = "/projects/cookbook/news"
+            mid = self.db.execute("SELECT id FROM enabled_modules WHERE project_id=1 AND name='news'").fetchone()[0]
+            module = prefix + f"enabled_module&object_id={mid}"
+            self.assertEqual(403, (await client.post(url, data=fields)).status_code)
+            self.assertEqual(403, (await client.post(module, headers=origin, data=fields)).status_code)
+            self.assertEqual(403, (await client.post(url, headers=origin, data=fields | {"_method": "delete"})).status_code)
+            self.assertEqual(400, (await client.post(url, headers=origin, data=fields | {"user_id": "23"})).status_code)
+            for source, action, kind, rid in ((target, module, "EnabledModule", mid), ("/news/1", url, "News", 1)):
+                before = self._watchers()
+                self.assertIn(f'href="{action.replace("&", "&amp;")}">Watch</a>', (await client.get(source)).text)
+                fields = await self._subscription_form(client, action)
+                result = await client.post(action, headers=origin, data=fields)
+                self.assertEqual(302, result.status_code)
+                self.assertEqual(200, (await client.get(result.headers["location"])).status_code)
+                self.assertIn((kind, rid, 21), self._watchers())
+                self.assertEqual(409, (await client.post(action, headers=origin, data=fields)).status_code)
+                self.assertIn(">Unwatch</a>", (await client.get(source)).text)
+                remove = await self._subscription_form(client, action)
+                self.assertEqual("delete", remove.pop("_method"))
+                result = await client.request("DELETE", action, headers=origin, data=remove)
+                self.assertEqual(302, result.status_code)
+                self.assertEqual(before, self._watchers())
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='news'")
+            self.assertEqual(403, (await client.post(url, headers=origin, data=fields)).status_code)
+            self.assertEqual(404, (await client.get(module)).status_code)
+
+    async def test_browser_subscription_multiple_targets_atomic_and_stale(self):
+        password, _ = self._browser_content_login()
+        base = "/watchers/watch?object_type=news"
+        url = base + "&object_id%5B%5D=1&object_id%5B%5D=2"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read", browser_news_mode="edit") as client:
+            await self._sign_in(client, password)
+            before = self._watchers()
+            for suffix in ("", "&object_id=0", "&object_id=1&object_id=2", "&object_id[]=1&object_id=2",
+                           "&object_id[]=1&object_id[]=1", "&object_type=news&object_id=1", "&object_id=1&back_url=/",
+                           "".join(f"&object_id[]={n}" for n in range(1, 34))):
+                self.assertEqual(400, (await client.get(base + suffix)).status_code, suffix)
+            self.assertEqual(403, (await client.get(url + "&object_id[]=3")).status_code)
+            fields = await self._subscription_form(client, url)
+            self.db.executescript("UPDATE news SET project_id=2 WHERE id=2")
+            self.assertEqual(403, (await client.post(url, headers=origin, data=fields)).status_code)
+            self.assertEqual(before, self._watchers())
+            self.db.executescript("""
+                UPDATE news SET project_id=1 WHERE id=2;
+                CREATE UNIQUE INDEX test_subscription_collision ON watchers(user_id)
+                    WHERE watchable_type='News' AND user_id=21;
+            """)
+            self.assertEqual(503, (await client.post(url, headers=origin, data=fields)).status_code)
+            self.assertEqual(before, self._watchers())
+            self.db.executescript("DROP INDEX test_subscription_collision")
+            self.assertEqual(302, (await client.post(url, headers=origin, data=fields)).status_code)
+            for rid in (1, 2):
+                self.assertIn(("News", rid, 21), self._watchers())
+            remove = await self._subscription_form(client, url)
+            self.db.executescript("DELETE FROM watchers WHERE watchable_type='News' AND watchable_id=2")
+            self.assertEqual(409, (await client.post(url, headers=origin, data=remove)).status_code)
+            mixed = await self._subscription_form(client, url)
+            self.assertEqual("delete", mixed["_method"])
+            self.assertEqual(302, (await client.post(url, headers=origin, data=mixed)).status_code)
+            self.assertEqual(before, self._watchers())
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual(401, (await client.post(url, headers=origin, data=fields)).status_code)
+
+    async def test_browser_subscription_nonmember_news_comment_delivery(self):
+        password, _ = self._browser_content_login()
+        self.db.executescript("""
+            DELETE FROM members WHERE user_id=21 AND project_id=1;
+            UPDATE roles SET permissions='---\n- :view_news\n- :comment_news\n' WHERE id=8;
+            UPDATE users SET mail_notification='none' WHERE id=23;
+            UPDATE users SET (salt,hashed_password)=(SELECT salt,hashed_password FROM users WHERE id=21) WHERE id=23;
+            UPDATE settings SET value='---\n- news_comment_added\n' WHERE name='notified_events';
+        """)
+        origin = {"Origin": "https://redmine.example"}
+        url = "/watchers/watch?object_type=news&object_id=1"
+        modes = dict(browser_project_mode="read", browser_news_mode="edit")
+        async with self._browser(**modes) as client, self._browser(**modes) as writer:
+            await self._sign_in(client, password)
+            signed_in = await self._browser_post(writer, "/login", {"username": "other", "password": password})
+            self.assertEqual("/my/account", signed_in.headers["location"])
+
+            async def comment():
+                fields = self._project_form_fields(await writer.get("/news/1"))
+                data = fields | {"comment[comments]": "Notification test"}
+                result = await writer.post("/news/1/comments?form=1", headers=origin, data=data)
+                self.assertEqual(302, result.status_code)
+
+            def pending():
+                return self.db.execute("SELECT user_id FROM python_content_notifications WHERE state='pending'").fetchall()
+
+            await comment()
+            self.assertEqual([], pending())
+            fields = await self._subscription_form(client, url)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=fields)).status_code)
+            await comment()
+            self.assertEqual([(21,)], pending())
+            # Only the separate delivery worker requires REST access.
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='rest_api_enabled'")
+            _, message = content_mail.queue.claim(self.path)
+            self.assertEqual("test@example.test", message["To"].lower())
+            self.assertIn("Notification test", message.get_body(("plain",)).get_content())
+            await comment()
+            remove = await self._subscription_form(client, url)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=remove)).status_code)
+            self.assertIsNone(content_mail.queue.claim(self.path)[1])
+            await comment()
+            self.assertIsNone(content_mail.queue.claim(self.path))
+
+    async def test_browser_subscription_forum_modes_groups_and_topics(self):
+        password, _ = self._browser_content_login()
+        base = "/watchers/watch?object_type="
+        async with self._browser(browser_project_mode="read", browser_forum_mode="edit",
+                                 browser_news_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(base + "news&object_id=1")).status_code)
+            self.assertEqual(404, (await client.get(base + "message&object_id=2")).status_code)
+            self.assertEqual(403, (await client.get(base + "board&object_id=3")).status_code)
+            before = self._watchers()
+            for key, rid, path in (("board", 1, "/projects/cookbook/boards/1"), ("message", 3, "/boards/1/topics/3")):
+                url = base + f"{key}&object_id={rid}"
+                for removing in (False, True):
+                    fields = await self._subscription_form(client, url)
+                    self.assertEqual(removing, "_method" in fields)
+                    result = await client.post(url, headers={"Origin": "https://redmine.example"}, data=fields)
+                    self.assertEqual(path, result.headers["location"])
+                    self.assertIn(("Board", 1, 22), self._watchers())
+            self.assertEqual(before, self._watchers())
+
+    async def test_browser_subscription_issue_requires_watcher_mode(self):
+        password, _ = self._browser_watcher_login()
+        url = "/watchers/watch?object_type=issue&object_id=1"
+        async with self._browser(browser_issue_mode="read", browser_watcher_mode="read") as client:
+            self.assertEqual(404, (await client.get(url)).status_code)
+        async with self._browser(browser_issue_mode="read", browser_watcher_mode="edit") as client:
+            await self._sign_in(client, password)
+            fields = await self._subscription_form(client, url)
+            self.assertEqual("delete", fields["_method"])
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id IN (8,9)")
+            denied = await client.post(url, headers={"Origin": "https://redmine.example"}, data=fields)
+            self.assertIn(denied.status_code, (403, 404))
+            self.assertIn(("Issue", 1, 21), self._watchers())
+
+    async def test_browser_subscription_wiki_index_page_and_exports(self):
+        password, _ = self._browser_wiki_login()
+        base = "/projects/cookbook/wiki/"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="edit") as client:
+            await self._sign_in(client, password)
+            for path in ("abc/2", "abc.html", "export.html"):
+                self.assertNotIn("/watchers/watch", (await client.get(base + path)).text)
+            for key, rid, paths, kind in (("wiki", 1, ("index", "date_index"), "Wiki"), ("wiki_page", 2, ("abc",), "WikiPage")):
+                url = f"/watchers/watch?object_type={key}&object_id={rid}"
+                for path in paths:
+                    result = await client.get(base + path)
+                    self.assertIn(f'href="{url.replace("&", "&amp;")}">Watch</a>', result.text)
+                    self.assertNotIn("authenticity_token", result.text)
+                fields = await self._subscription_form(client, url)
+                result = await client.post(url, headers=origin, data=fields)
+                self.assertEqual(base + paths[0], result.headers["location"])
+                self.assertIn((kind, rid, 21), self._watchers())
+                self.assertIn(">Unwatch</a>", (await client.get(base + paths[0])).text)
+            remove = await self._subscription_form(client, url)
+            self.db.executescript("UPDATE wiki_pages SET title='Moved' WHERE id=2")
+            self.assertEqual(409, (await client.post(url, headers=origin, data=remove)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki'")
+            self.assertEqual(403, (await client.post(url, headers=origin, data=remove)).status_code)
+            self.assertIn(("WikiPage", 2, 21), self._watchers())
+
     async def test_browser_news_guest_read_only_in_edit_mode(self):
         password, _ = self._content_reaction_login()
         self.db.executescript("""

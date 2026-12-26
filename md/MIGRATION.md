@@ -848,6 +848,42 @@ Closing the project leaves counts visible. Disabling reactions in Redmine
 hides the controls and counts. If content changes during confirmation,
 reload the page after HTTP 409.
 
+### Personal subscriptions
+
+On a plugin-free SQLite site with local HTTPS login, use **Watch** or
+**Unwatch** and confirm on the **Notifications** page. Local subscriptions
+and queueing work with REST disabled. Delivery workers require REST access.
+Enable the corresponding browser mode for each area.
+
+| Source | Browser mode | Subscription |
+| --- | --- | --- |
+| Project news list | News edit | New articles in this project |
+| News article | News edit | Comments on this article |
+| Wiki title or date index | Wiki edit | New and updated Wiki pages |
+| Current editable Wiki page | Wiki edit | Updates to this page |
+
+The news and Wiki controls also work in file-enabled edit modes. The global
+news list, anonymous pages, historical Wiki revisions and exported files
+have no subscription controls. A direct subscription is independent of
+group watches, author notifications and project membership. Unwatching
+leaves those other sources intact. Mail requires the relevant event,
+recipient settings, continued visibility and a running notification worker.
+
+The local browser uses `/watchers/watch` with `object_type` and `object_id`
+in the query. It recognizes `enabled_module` for the actual news module ID,
+`news`, `wiki` and `wiki_page`. The same route accepts `issue` with browser
+issue watcher editing enabled, plus `board` and `message` (root topics)
+with forum editing enabled. Existing issue and forum controls remain available.
+
+GET and HEAD only read the selection. Use the confirmation form for a
+same-origin POST or DELETE with a current revision and session token.
+A POST with `_method=delete` also removes a direct subscription. Use
+repeated `object_id[]` for up to 32 distinct records of one type. A
+selection with any directly watched item offers **Unwatch** for the set.
+Every project must be active and every record visible at submission.
+Reload after a conflict. The server commits the selection atomically and
+accepts only the current user as the subscriber.
+
 ### Browser issue watchers
 
 Enable [browser issue reads](#browser-issue-reads), set
