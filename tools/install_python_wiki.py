@@ -8,6 +8,8 @@ import tarfile
 import tempfile
 from importlib.metadata import version
 from pathlib import Path
+from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements-python-wiki.txt"
@@ -21,9 +23,42 @@ FIX_HASH = "f0a2b2b6be3127f25d3e03abcbfc6d0fe91832d81a6ca02a19d71e7c19e00d2a"
 PATCHED_HASH = "d697d3af7939a965bd9d1d8778b4e5a65d9393cbaa9b74f8146e1f6a3de7d1dc"
 
 
+def _retry_delay(error, delay):
+    if isinstance(error, HTTPError):
+        if error.code not in (502, 503, 504):
+            return None
+        # Do not retry ahead of a server deadline we cannot honor.
+        waits = [v for k, v in (error.headers or {}).items() if k.lower() == "retry-after"]
+        if len(waits) > 1:
+            return None
+        if waits:
+            value = waits[0].strip()
+            if not (1 <= len(value) <= 2 and value.isascii() and value.isdecimal()):
+                return None
+            delay = max(delay, int(value))
+            if delay > 30:
+                return None
+    elif isinstance(error, URLError) and not isinstance(error.reason, (TimeoutError, ConnectionResetError)):
+        return None
+    return delay
+
+
 def verified(url, digest, limit):
-    with urlopen(url, timeout=60) as response:
-        data = response.read(limit + 1)
+    for wait in (1, 2, None):
+        try:
+            with urlopen(url, timeout=60) as response:
+                data = response.read(limit + 1)
+            break
+        except (URLError, TimeoutError, ConnectionResetError) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            if wait is None:
+                raise
+            delay = _retry_delay(error, wait)
+            if delay is None:
+                raise
+            print(f"Temporary download failure for {url}. Retrying in {delay}s.", file=sys.stderr)
+            sleep(delay)
     if len(data) > limit or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"Unexpected contents from {url}")
     return data
