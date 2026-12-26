@@ -139,6 +139,32 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('aria-label="Workspace"', api.text)
             self.assertEqual("/login", (await client.get(self.base)).headers["location"])
 
+    async def test_browser_search_revision_link_requires_synchronized_git(self):
+        password = self.browser_password()
+        async with self.browser(browser_search_mode="read") as client:
+            await self.core._sign_in(client, password)
+            path = "/search?q=Second&changesets=1"
+            result = await client.get(path)
+            self.assertIn(f'href="{self.detail}"', result.text)
+            self.assertIn("&lt;unsafe&gt;", result.text)
+            self.assertEqual(200, (await client.get(self.detail)).status_code)
+            self.db.executescript("UPDATE projects SET identifier='old.name' WHERE id=1;")
+            legacy = await client.get(path)
+            self.assertIn("Results (1)", legacy.text)
+            self.assertNotIn("/repository/", legacy.text)
+            self.db.executescript("""
+                UPDATE projects SET identifier='cookbook' WHERE id=1;
+                UPDATE repositories SET url='unregistered';
+            """)
+            response = await client.get(path)
+            self.assertIn("Results (1)", response.text)
+            self.assertNotIn(self.detail, response.text)
+            with self.db:
+                self.db.execute("UPDATE repositories SET url=?,git_host_checkpoint_sha=NULL", (str(self.mirror),))
+            text = (await client.get(path)).text
+            self.assertIn("Results (1)", text)
+            self.assertNotIn(self.detail, text)
+
     async def test_browser_files_history_comparison_and_statistics(self):
         password = self.browser_password()
         async with self.browser() as client:

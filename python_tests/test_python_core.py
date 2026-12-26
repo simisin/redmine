@@ -20686,6 +20686,126 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return oauth, key
 
+    async def test_browser_search_modes_session_and_issue_shortcut(self):
+        password, (oauth, key) = self._browser_project_login(activity=True)
+        with self.assertRaises(ValueError):
+            self._browser(browser_search_mode="read")
+        with self.assertRaises(ValueError):
+            self._browser(browser_project_mode="read", browser_search_mode="edit")
+        async with self._browser(browser_project_mode="read") as client:
+            self.assertEqual(404, (await client.get("/search")).status_code)
+        options = dict(browser_project_mode="read", browser_search_mode="read")
+        async with self._browser(**options, browser_issue_mode="read") as client:
+            self.assertEqual("/login", (await client.get("/search")).headers["location"])
+            await self._sign_in(client, password)
+            menu = await client.get("/projects/1")
+            self.assertIn('href="/search">Search</a>', menu.text)
+            self.assertIn('href="/projects/cookbook/search">Search project</a>', menu.text)
+            self.assertEqual(405, (await client.post("/search")).status_code)
+            for headers in (key, oauth):
+                self.assertEqual(404, (await client.get("/search", headers=headers)).status_code)
+            self.assertEqual(403, (await client.get("/search", headers={"Sec-Fetch-Site": "cross-site"})).status_code)
+            self.assertEqual(403, (await client.get("/search.json?q=needle")).status_code)
+            self.assertEqual(403, (await client.get("/projects/archive/search?q=1&scope=all")).status_code)
+            for q in ("1", "%23001"):
+                jump = await client.get("/projects/1/search?q=" + q)
+                self.assertEqual(302, jump.status_code)
+                self.assertEqual("/issues/1", jump.headers["location"])
+            for q in ("2", "%232", "9999999999999999999"):
+                response = await client.get("/search?q=" + q)
+                self.assertEqual(200, response.status_code)
+                self.assertNotIn("Sensitive issue", response.text)
+            for query in ("q=foo&q=bar", "page=-1", "scope=subprojects", "q=%00", "limit=20",
+                          "issues=2", "attachments=both", "q=" + "a" * 257):
+                self.assertEqual(400, (await client.get("/search?" + query)).status_code, query)
+            head = await client.head("/search?q=needle")
+            self.assertEqual(200, head.status_code)
+            self.assertEqual(b"", head.content)
+            self.assertIn("no-store", head.headers["cache-control"])
+            self.assertNotIn("etag", head.headers)
+            self.db.executescript("UPDATE users SET status=3 WHERE id=21;")
+            self.assertEqual("/login", (await client.get("/search?q=needle")).headers["location"])
+            self.db.executescript("UPDATE users SET status=1 WHERE id=21;")
+        async with self._browser(**options) as client:
+            await self._sign_in(client, password)
+            self.assertEqual(200, (await client.get("/search?q=1")).status_code)
+            text = (await client.get("/search?q=needle")).text
+            for href in ("/issues/", "/news/", "/documents/", "/boards/", "/projects/cookbook/wiki/"):
+                self.assertNotIn(f'href="{href}', text)
+
+    async def test_browser_search_types_labels_and_filters(self):
+        password, _ = self._browser_project_login(activity=True)
+        self.db.executescript("""
+            UPDATE issues SET subject='Needle <img src=x> & "text"' WHERE id=1;
+            UPDATE projects SET description='needle' WHERE id=1;
+            UPDATE news SET description='<script>Needle</script>',created_on=NULL WHERE id=1;
+            INSERT INTO settings VALUES('search_results_per_page','20');
+        """)
+        async with self._browser(browser_project_mode="read", browser_issue_mode="read", browser_search_mode="read",
+                                 browser_wiki_mode="read", browser_document_mode="read", browser_forum_mode="read",
+                                 browser_news_mode="read") as client:
+            await self._sign_in(client, password)
+            text = (await client.get("/search?q=needle")).text
+            for value in ('href="/issues/1"', 'href="/news/1"', 'href="/projects/cookbook"',
+                          'href="/documents/1"', 'href="/boards/1/topics/1?r=2#message-2"',
+                          'href="/projects/cookbook/wiki/Start%20&amp;%20%22help%22"',
+                          "Issues (4)", "Revision abcdef12", "&lt;script&gt;<mark>Needle</mark>&lt;/script&gt;",
+                          "<mark>Needle</mark> &lt;img src=x&gt; &amp; &quot;text&quot;"):
+                self.assertIn(value, text)
+            for value in ("Sensitive issue", "<script>", "<img ", "/repository/"):
+                self.assertNotIn(value, text)
+            query = await client.get("/search", params={"q": '"><script>.*'})
+            self.assertIn('&quot;&gt;&lt;script&gt;.*', query.text)
+            self.assertNotIn("<script>", query.text)
+            self.assertEqual(200, (await client.get("/search", params={"q": "日" * 220})).status_code)
+            self.assertEqual(400, (await client.get("/search", params={"q": "日" * 226})).status_code)
+            local = "/projects/cookbook/search?issues=1&q=needle"
+            for extra, count in (("", 2), ("&scope=subprojects", 3), ("&scope=all", 4), ("&scope=bookmarks", 2),
+                                 ("&scope=my_projects", 3), ("&open_issues=1", 1), ("&titles_only=1", 1),
+                                 ("+missing", 0), ("+missing&all_words=", 2)):
+                response = await client.get(local + extra)
+                self.assertIn(f"Results ({count})", response.text, extra)
+            response = await client.get("/search?q=needle+missing&issues=1&all_words=")
+            self.assertIn("Results (4)", response.text)
+
+    async def test_browser_search_pagination_and_permission_changes(self):
+        password, _ = self._browser_project_login(activity=True)
+        self.db.executescript("""
+            INSERT INTO settings VALUES('search_results_per_page','2');
+            INSERT INTO attachments(id,container_type,container_id,filename,filesize,author_id,created_on)
+                VALUES(16,'Project',1,'unique.zip',11,21,'2025-03-05');
+        """)
+        async with self._browser(browser_project_mode="read", browser_issue_mode="read",
+                                 browser_search_mode="read") as client:
+            await self._sign_in(client, password)
+            path = "/search?q=needle&scope=all&issues=1"
+            text = (await client.get(path)).text
+            self.assertIn("Results (4)", text)
+            self.assertIn('href="/issues/5"', text)
+            self.assertNotIn('href="/issues/1"', text)
+            link = html.unescape(text.split('>Next</a>')[0].rsplit('href="', 1)[1].split('"')[0])
+            self.assertEqual(path + "&page=2", link)
+            second = (await client.get(link)).text
+            self.assertIn('href="/issues/1"', second)
+            self.assertIn('href="/issues/3"', second)
+            self.assertIn(">Previous</a>", second)
+            self.assertIn("Results (4)", (await client.get(path + "&page=99")).text)
+            files = "/search?q=unique.zip&attachments=only&projects=1"
+            self.assertIn("Results (1)", (await client.get(files)).text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='files' AND project_id=1;")
+            self.assertIn("Results (0)", (await client.get(files)).text)
+            self.db.executescript("""
+                INSERT INTO enabled_modules(project_id,name) VALUES(1,'files');
+                DELETE FROM member_roles WHERE member_id=5;
+                UPDATE roles SET permissions=replace(permissions,'- :view_files\n','') WHERE id=9;
+            """)
+            self.assertIn("Results (0)", (await client.get(files)).text)
+            self.assertIn("Results (0)", (await client.get("/search?q=Private+note&issues=1")).text)
+            after = (await client.get(link)).text
+            self.assertIn("Results (3)", after)
+            self.assertNotIn('href="/issues/3"', after)
+            self.assertEqual(403, (await client.get("/projects/private/search?q=needle&scope=all")).status_code)
+
     async def test_authenticated_search_permissions_and_type_selection(self):
         oauth, key = self._search_credentials()
         path = "/search.json?q=needle"

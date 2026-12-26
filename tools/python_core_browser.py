@@ -229,10 +229,11 @@ def browser_response(result, *, workspace=None):
 
 
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
-                      issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled, content_files):
+                      issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled, content_files,
+                      search):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
                           file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode,
-                          wiki_admin_enabled, content_files)
+                          wiki_admin_enabled, content_files, search)
 
 
 def browser_wiki_request(database, session, route, method, query, headers, body, language, thumbnails,
