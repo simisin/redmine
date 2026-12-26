@@ -4626,6 +4626,39 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'browser issue watcher additions and removals match Rails for users and groups' do
+    user = User.generate!
+    group = Group.generate!
+    role = Role.generate!(:permissions => [:view_issues])
+    membership = User.add_to_project(user, Project.find(1), role)
+    issue = Issue.generate!(:project => Project.find(1))
+    path = "/issues/#{issue.id}/watchers"
+    selections = [user.id, group.id]
+    sql = "SELECT user_id FROM watchers WHERE watchable_type='Issue' AND watchable_id=#{issue.id} ORDER BY user_id"
+    changes = [
+      [path, path, {'watcher[user_ids][]' => selections}],
+      [path, "#{path}/#{group.id}", {}],
+      [path, "#{path}/#{user.id}", {}]
+    ]
+    results = browser_form_changes(changes, [sql], :login => 'admin')
+    assert_equal [302, 302, 302], results.pluck('status')
+    log_user('admin', 'admin')
+    post path, :params => {:watcher => {:user_ids => selections}}
+    assert_response :success
+    assert_equal ActiveRecord::Base.connection.select_rows(sql), results.first['stored_state'].first
+    changes.drop(1).each_with_index do |(_, action, _), index|
+      delete action
+      assert_response :success
+      assert_equal ActiveRecord::Base.connection.select_rows(sql), results[index + 1]['stored_state'].first
+    end
+  ensure
+    issue&.reload&.destroy!
+    membership&.destroy!
+    role&.destroy!
+    group&.destroy!
+    user&.destroy!
+  end
+
   test 'issue watcher writes match Rails for users, groups, duplicates and unavailable records' do
     https!
     user = User.generate!
@@ -9763,6 +9796,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_gantt_preference_mode="edit" if browser else "off",
                            browser_relation_mode="edit" if browser else "off",
+                           browser_watcher_mode="edit" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
                            browser_issue_write_mode="create+update" if browser and (creation or updating) else "off",
                            browser_issue_file_mode="read+write" if issue_uploads else "read" if browser and downloads else "off",
@@ -9824,6 +9858,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           elif "/wiki/" in path:
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif path.startswith("/issues/") and "/watchers" in path:
+                              form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
+                              params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                              if 'name="_method" value="delete"' in form:
+                                  params["_method"] = "delete"
                           elif path.endswith("/relations") or path.startswith("/relations/"):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
                               keys = ("revision", "issue_id", "_method") if path.startswith("/relations/") else ("revision",)

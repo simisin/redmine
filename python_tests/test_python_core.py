@@ -12933,6 +12933,203 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return oauth, key
 
+    def _browser_watcher_login(self):
+        credentials = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE roles SET permissions=permissions || '- :view_members\n- :add_issue_watchers\n- :delete_issue_watchers\n'
+                WHERE id=9;
+            INSERT INTO users(id,type,status,admin,firstname,lastname,login) VALUES
+                (24,'User',3,0,'Locked','Person','locked'),
+                (25,'Group',1,0,NULL,'Team <B>',NULL);
+            INSERT INTO members(id,user_id,project_id) VALUES(9,25,1);
+        """)
+        return credentials
+
+    def _watcher_form(self, response, action):
+        self.assertEqual(200, response.status_code)
+        form = response.text.split(f'<form method="post" action="{action}">')[1].split("</form>")[0]
+        keys = ["revision", "authenticity_token"]
+        if 'name="watcher_page"' in form:
+            keys.append("watcher_page")
+        if 'name="_method"' in form:
+            keys.append("_method")
+        return {key: form.split(f'name="{key}" value="')[1].split('"')[0] for key in keys}
+
+    async def test_browser_watcher_modes_and_issue_access(self):
+        password, (_, key) = self._browser_watcher_login()
+        url = "/issues/1/watchers"
+        with self.assertRaises(ValueError):
+            self._browser(browser_watcher_mode="read")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read", browser_watcher_mode="on")
+        for mode in ("off", "read", "edit"):
+            async with self._browser(browser_issue_mode="read", browser_watcher_mode=mode) as client:
+                if mode == "edit":
+                    self.assertEqual("/login", (await client.get(url)).headers["location"])
+                await self._sign_in(client, password)
+                detail = await client.get("/issues/1")
+                self.assertEqual(200, detail.status_code)
+                self.assertIn("form-action 'none'", detail.headers["content-security-policy"])
+                self.assertEqual(mode != "off", 'id="watchers"' in detail.text)
+                self.assertEqual(mode == "edit", "Manage watchers" in detail.text)
+                if mode != "edit":
+                    self.assertEqual(404, (await client.get(url)).status_code)
+                    self.assertEqual(404, (await client.post(url + "/me")).status_code)
+                    continue
+                self.assertIn("QA &amp; Ops (group)", detail.text)
+                self.assertEqual(200, (await client.head(url)).status_code)
+                self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+                self.assertEqual(405, (await client.get(url + "/me")).status_code)
+                self.assertEqual(405, (await client.delete(url + "/22")).status_code)
+                self.assertEqual(403, (await client.get("/issues/2/watchers")).status_code)
+                self.db.executescript("UPDATE projects SET status=5 WHERE id=1")
+                self.assertEqual(403, (await client.get(url)).status_code)
+                self.assertNotIn("Manage watchers", (await client.get("/issues/1")).text)
+
+    async def test_browser_watcher_personal_subscription_and_private_list(self):
+        password, _ = self._browser_watcher_login()
+        url = "/issues/1/watchers"
+        origin = {"Origin": "https://redmine.example"}
+        self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9")
+        async with self._browser(browser_issue_mode="read", browser_watcher_mode="edit") as client:
+            await self._sign_in(client, password)
+            detail = (await client.get("/issues/1")).text.split('id="watchers"')[1].split("</section>")[0]
+            self.assertNotIn("QA &amp; Ops", detail)
+            editor = await client.get(url)
+            for text in ("Current watchers", "QA &amp; Ops", "Remove", "Add watchers"):
+                self.assertNotIn(text, editor.text)
+            self.assertEqual(403, (await client.get(url + "?q=team")).status_code)
+            me = url + "/me"
+            fields = self._watcher_form(editor, me)
+            self.assertEqual("delete", fields["_method"])
+            self.assertEqual(302, (await client.post(me, headers=origin, data=fields)).status_code)
+            self.assertEqual([("Issue", 1, 22), ("Message", 1, 21)], self._watchers())
+            self.assertEqual(409, (await client.post(me, headers=origin, data=fields)).status_code)
+            fields = self._watcher_form(await client.get(url), me)
+            self.assertNotIn("_method", fields)
+            result = await client.post(me, headers=origin, data=fields)
+            self.assertEqual("/issues/1#watchers", result.headers["location"])
+            self.assertIn(("Issue", 1, 21), self._watchers())
+
+    async def test_browser_watcher_search_add_remove_and_stale_list(self):
+        password, _ = self._browser_watcher_login()
+        url = "/issues/1/watchers"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read", browser_watcher_mode="edit") as client:
+            await self._sign_in(client, password)
+            editor = await client.get(url)
+            self.assertIn("Team &lt;B&gt; (group)", editor.text)
+            self.assertNotIn("Other User", editor.text)
+            self.assertIn("Other User", (await client.get(url + "?q=User+Other")).text)
+            for term in ("Locked", "%25", "example.test"):
+                self.assertNotIn('class="choice"', (await client.get(url + "?q=" + term)).text)
+            fields = self._watcher_form(editor, url)
+            old = self._watcher_form(editor, url + "/22")
+            self.assertEqual(422, (await client.post(url, headers=origin, data=fields)).status_code)
+            data = fields | {"watcher[user_ids][]": ["23", "25", "25"]}
+            added = await client.post(url, headers=origin, data=data)
+            self.assertEqual((302, "/issues/1#watchers"), (added.status_code, added.headers["location"]))
+            self.assertEqual([("Issue", 1, uid) for uid in (21, 22, 23, 25)] + [("Message", 1, 21)], self._watchers())
+            self.assertEqual(409, (await client.post(url + "/22", headers=origin, data=old)).status_code)
+            self.db.executescript("UPDATE users SET status=3 WHERE id=23")
+            updated = await client.get(url)
+            self.assertIn("Cannot view this issue", updated.text)
+            fields = self._watcher_form(updated, url + "/23")
+            self.assertEqual(302, (await client.post(url + "/23", headers=origin, data=fields)).status_code)
+            self.assertNotIn(("Issue", 1, 23), self._watchers())
+            fields = self._watcher_form(await client.get(url), url + "/22")
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :view_issue_watchers\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(url + "/22", headers=origin, data=fields)).status_code)
+            self.assertNotIn("Remove", (await client.get(url)).text)
+
+    async def test_browser_watcher_add_only_hides_other_subscriptions(self):
+        password, _ = self._browser_watcher_login()
+        url = "/issues/1/watchers"
+        self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :add_issue_watchers\n' WHERE id=9")
+        async with self._browser(browser_issue_mode="read", browser_watcher_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("Team &lt;B&gt;", (await client.get(url)).text)
+            page = await client.get(url + "?q=QA")
+            self.assertIn("QA &amp; Ops", page.text)
+            self.assertNotIn("Current watchers", page.text)
+            self.db.executescript("DELETE FROM watchers WHERE user_id=22")
+            self.assertEqual(page.text, (await client.get(url + "?q=QA")).text)
+            data = self._watcher_form(page, url) | {"watcher[user_ids][]": "22"}
+            for _ in range(2):
+                result = await client.post(url, headers={"Origin": "https://redmine.example"}, data=data)
+                self.assertEqual(302, result.status_code)
+            self.assertEqual(1, self._watchers().count(("Issue", 1, 22)))
+
+    async def test_browser_watcher_roster_and_search_paging(self):
+        password, _ = self._browser_watcher_login()
+        url = "/issues/1/watchers"
+        origin = {"Origin": "https://redmine.example"}
+        with self.db:
+            self.db.executemany("INSERT INTO users(id,type,status,admin,lastname) VALUES(?,'Group',1,0,?)",
+                                [(n, f"Team {n}") for n in range(100, 456)])
+            self.db.executemany("INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('Issue',1,?)",
+                                [(n,) for n in range(100, 354)])
+        async with self._browser(browser_issue_mode="read", browser_watcher_mode="edit") as client:
+            await self._sign_in(client, password)
+            first = await client.get(url + "?q=Team")
+            self.assertEqual(100, first.text.count('class="choice"'))
+            self.assertIn("?q=Team&amp;offset=100", first.text)
+            second = await client.get(url + "?q=Team&offset=100")
+            self.assertIn("?q=Team&amp;offset=0", second.text)
+            self.assertIn('value="455"', second.text)
+            data = self._watcher_form(second, url) | {"watcher[user_ids][]": ["454", "455"]}
+            self.assertEqual(302, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertIn("Next watchers", (await client.get("/issues/1")).text)
+            detail = await client.get("/issues/1?watcher_page=3")
+            self.assertIn("Team 455", detail.text)
+            self.assertIn('href="/issues/1/watchers?watcher_page=3"', detail.text)
+            self.assertIn("You are watching", detail.text)
+            editor = await client.get(url + "?watcher_page=3")
+            self.assertIn("Current watchers (258)", editor.text)
+            self.assertIn("Previous watchers", editor.text)
+            self.assertNotIn("Next watchers", editor.text)
+            action = url + "/455"
+            remove = self._watcher_form(editor, action)
+            self.assertEqual("3", remove["watcher_page"])
+            altered = dict(remove, watcher_page="1")
+            self.assertEqual(409, (await client.post(action, headers=origin, data=altered)).status_code)
+            self.assertEqual(302, (await client.post(action, headers=origin, data=remove)).status_code)
+            self.assertNotIn(("Issue", 1, 455), self._watchers())
+            self.assertEqual(400, (await client.get("/issues/1?watcher_page=0")).status_code)
+            self.assertEqual(400, (await client.get(url + "?watcher_page=1&watcher_page=2")).status_code)
+
+    async def test_browser_watcher_revalidation_and_transaction_guards(self):
+        password, _ = self._browser_watcher_login()
+        url = "/issues/1/watchers"
+        origin = {"Origin": "https://redmine.example"}
+        key = "watcher[user_ids][]"
+        async with self._browser(browser_issue_mode="read", browser_watcher_mode="edit") as client:
+            await self._sign_in(client, password)
+            old = self._watchers()
+            fields = self._watcher_form(await client.get(url), url)
+            data = fields | {key: ["23", "25"]}
+            for headers in ({}, {"Origin": "https://other.example"}, origin | {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.post(url, headers=headers, data=data)).status_code)
+            for change, code in [({"authenticity_token": ""}, 403), ({"user_id": "21"}, 400),
+                                 ({key: ["23"] * 101}, 400), ({key: ["23", "24"]}, 403)]:
+                self.assertEqual(code, (await client.post(url, headers=origin, data=data | change)).status_code)
+            self.assertEqual(403, (await client.post("/issues/5/watchers", headers=origin, data=data)).status_code)
+            self.assertEqual(400, (await client.post(url + "?q=1", headers=origin, data=data)).status_code)
+            self.db.executescript("CREATE TRIGGER deny AFTER INSERT ON watchers WHEN NEW.user_id=25 BEGIN DELETE FROM users; END")
+            self.assertEqual(503, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertEqual(old, self._watchers())
+            self.db.executescript("""
+                DROP TRIGGER deny;
+                UPDATE roles SET users_visibility='members_of_visible_projects' WHERE id IN (8,9);
+                DELETE FROM members WHERE user_id=23;
+            """)
+            self.assertNotIn("Other User", (await client.get(url + "?q=Other")).text)
+            self.assertEqual(403, (await client.post(url, headers=origin, data=data)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual("/login", (await client.post(url, headers=origin, data=data)).headers["location"])
+            self.assertEqual(old, self._watchers())
+
     def _watcher_credentials(self):
         credentials = self._issue_credentials()
         self.db.executescript("""

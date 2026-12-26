@@ -17,7 +17,7 @@ from python_core_issue_updates import visible_source
 from python_core_issues import editor_snapshot
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_time_policy import default_activity
-from python_core_watchers import eligible_watcher, insert_watcher
+from python_core_watchers import eligible_watcher, insert_watcher, remove_watcher
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
@@ -96,8 +96,7 @@ def _change(db, caller, sources, params, session):
             raise ProjectUnavailable
     for _, _, issue in sources:
         if action == "unwatch":
-            db.execute("DELETE FROM watchers WHERE watchable_type='Issue' AND watchable_id=? AND user_id=?",
-                       (issue["id"], uid))
+            remove_watcher(db, issue["id"], uid)
         else:
             insert_watcher(db, issue["id"], uid)
     return WriteResponse(302 if session else 303, location=b"/issues")

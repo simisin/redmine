@@ -706,6 +706,32 @@ If another edit changed the visible relations, reload after HTTP 409.
 For a partially valid batch, HTTP 422 shows how many links were saved
 and which entries failed. Review the current list before retrying.
 
+### Browser issue watchers
+
+Enable [browser issue reads](#browser-issue-reads), set
+`REDMINE_PYTHON_CORE_BROWSER_WATCHER_MODE` and restart the Python service.
+The default is `off`. This setting is independent of REST and the issue
+selection menu.
+
+- `read` shows whether you watch the issue directly. **View watchers**
+  also shows the list of users and groups. Use **Next watchers** and
+  **Previous watchers** to browse the list in pages of 100.
+- `edit` adds **Manage watchers** on active projects. Open
+  `/issues/{id}/watchers` to watch or unwatch for yourself. This works
+  without access to the list.
+- With **Add watchers**, search by name and select up to 100 eligible
+  users and groups per submission. Project members appear initially
+  when you can view members. The picker hides existing subscriptions
+  only when you can see them. Adding an existing watcher has no effect.
+- With **View watchers** and **Delete watchers**, remove individual
+  users or groups. A warning identifies users who can no longer view
+  the issue. Removing a subscription leaves project membership intact.
+
+Reload after HTTP 409 if the visible list changed. Submissions recheck
+the current session, issue visibility and permissions. A batch with an
+ineligible selection is rejected in full. The existing REST watcher API
+continues to skip ineligible entries.
+
 ### Browser issue actions
 
 Enable [browser issue reads](#browser-issue-reads) on a dedicated HTTPS origin.
