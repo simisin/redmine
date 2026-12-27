@@ -266,12 +266,13 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
 
 
 def _render(db, access, pid, settings, clauses, args, language, scope, owners, *, params, ranges, options,
-            queries_enabled, query_writes, roadmap_enabled, session):
+            queries_enabled, query_writes, roadmap_enabled, actions_enabled, session):
     current, today, days, off = _month(db, access, settings, language, options)
     base = f"/projects/{pid}/issues" if pid else "/issues"
+    actions = actions_enabled and (not session or bool(session.issue_actions))
     events, count = _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled,
-                            None if session and not session.issue_actions else base, scope, owners)
-    menus = count and (not session or bool(session.issue_actions))
+                            base if actions else None, scope, owners)
+    menus = count and actions
     title = "Calendar"
     query = None
     if "query_id" in params:
@@ -304,7 +305,7 @@ def _render(db, access, pid, settings, clauses, args, language, scope, owners, *
 
 
 def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
-                  query_writes=False, roadmap_enabled=False, session=None):
+                  query_writes=False, roadmap_enabled=False, actions_enabled=True, session=None):
     extra = ("year", "month", "calendar", *RANGE_INPUTS)
     params = _parameters(query, extra=extra + ("author_id",) if session else extra, search=session and session.search)
     if params.pop("calendar", "1") != "1" or params.pop("set_filter", "1") != "1":
@@ -319,7 +320,8 @@ def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, c
     ranges = extract_ranges(params)
     key, filters, ids = list_query(route, params)
     render = partial(_render, params=params, ranges=ranges, options=options, queries_enabled=queries_enabled,
-                     query_writes=query_writes, roadmap_enabled=roadmap_enabled, session=session)
+                     query_writes=query_writes, roadmap_enabled=roadmap_enabled,
+                     actions_enabled=actions_enabled, session=session)
     return read_issues(path, {"id": None, "key": key}, with_ranges(filters, ranges), False, origin, thumbnails,
                        language, credential=credential, issue_ids=ids, render_calendar=render, session=session,
                        search=search_filters.filters(params))

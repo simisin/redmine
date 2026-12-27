@@ -98,7 +98,7 @@ def _custom_columns(db, access, pairs):
     fields = _rows(db, """
         SELECT id,name,visible,is_for_all,multiple,field_format FROM custom_fields
         WHERE type='IssueCustomField' AND (field_format IN ('string','list','int','float','date','bool')
-          OR (field_format='attachment' AND multiple=0))
+          OR (field_format='attachment' AND multiple=FALSE))
         ORDER BY position,id
     """, ())
     if not fields or not pairs:
@@ -144,7 +144,7 @@ def _extras(db, access, rows, selected, resolve, custom):
     if "spent_hours" in selected:
         scope, args = access.time_scope()
         times = dict(db.execute(f"""
-            SELECT t.issue_id,total(t.hours) FROM time_entries t
+            SELECT t.issue_id,coalesce(sum(t.hours),0.0) FROM time_entries t
             WHERE t.issue_id IN ({_marks(extras)}) AND {scope} GROUP BY t.issue_id
         """, (*extras, *args)))
         for row in rows:
