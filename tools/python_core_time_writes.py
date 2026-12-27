@@ -217,10 +217,11 @@ def prepare_issue_time(db, access, issue, values, status, attrs, now, errors, fi
     visible, args = access.visible()
     # Rails also checks visibility as the previous assignee when handing off a task.
     assignee = access.uid if issue["assigned_to_id"] == access.uid else values["assigned_to_id"]
+    # Arithmetic gives a NULL assignee an integer type in a PostgreSQL subquery.
     allowed = db.execute(f"""
-        SELECT 1 FROM (SELECT ? AS project_id,? AS tracker_id,? AS is_private,? AS author_id,? AS assigned_to_id) i
+        SELECT 1 FROM (SELECT ? AS project_id,? AS tracker_id,? AS is_private,? AS author_id,? + 0 AS assigned_to_id) i
         WHERE {visible}
-    """, (pid, values["tracker_id"], values["is_private"], issue["author_id"], assignee, *args)).fetchone()
+    """, (pid, values["tracker_id"], bool(values["is_private"]), issue["author_id"], assignee, *args)).fetchone()
     pending = dict(project_id=pid, allowed=bool(allowed), is_closed=issue["was_closed"] and status["is_closed"])
     initial = dict(project_id=pid, issue_id=iid, user_id=access.uid, author_id=access.uid,
                    activity_id=default_activity(db, issue["project_id"], access.uid), comments=None, hours=None)

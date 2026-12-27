@@ -6,7 +6,7 @@ from pathlib import PurePath
 
 from python_core_attachments import extension_allowed
 from python_core_content_writes import _upload
-from python_core_custom_attachments import check_field_owners
+from python_core_custom_attachments import attachment_reference, check_field_owners
 from python_core_custom_fields import _settings
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_writes import FieldError
@@ -95,7 +95,7 @@ class FieldFiles:
             marks = ",".join("?" for _ in self.uploads)
             if self.db.execute(f"""
                 SELECT 1 FROM custom_values v JOIN custom_fields f ON f.id=v.custom_field_id
-                JOIN attachments a ON a.id=v.value
+                JOIN attachments a ON {attachment_reference(self.db)}=v.value
                 WHERE f.field_format='attachment' AND a.id IN ({marks}) LIMIT 1
             """, tuple(self.uploads)).fetchone():
                 raise ValueError("Staged file is already referenced")

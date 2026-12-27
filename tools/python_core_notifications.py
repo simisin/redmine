@@ -45,7 +45,7 @@ def recipients(db, project, author, module, uid=None, *, watched_news=None, wiki
     extra = {}
     suppress = _suppress_self(db, author)
     membership = "JOIN"
-    eligible = "(m.mail_notification=1 OR u.mail_notification='all')"
+    eligible = "(m.mail_notification=TRUE OR u.mail_notification='all')"
     if module == "news":
         membership = "LEFT JOIN" if watched_news is not None or project["is_public"] == 1 else "JOIN"
         eligible = """
@@ -97,13 +97,13 @@ def recipients(db, project, author, module, uid=None, *, watched_news=None, wiki
     rows = db.execute(f"""
         SELECT u.id,u.admin,MIN(e.id) AS address_id,e.address FROM users u
         {membership} members m ON m.user_id=u.id AND m.project_id=:pid
-        JOIN email_addresses e ON e.user_id=u.id AND (e.is_default=1 OR e.notify=1)
+        JOIN email_addresses e ON e.user_id=u.id AND (e.is_default=TRUE OR e.notify=TRUE)
         WHERE u.type='User' AND u.status=1 AND {eligible}
           AND (:uid IS NULL OR u.id=:uid)
           AND (:suppress=0 OR NOT EXISTS (
               SELECT 1 FROM email_addresses a WHERE a.user_id=:author AND a.address=e.address))
-        GROUP BY u.id,e.address ORDER BY u.id,MIN(e.id) LIMIT :limit
-    """, dict(pid=project["id"], uid=uid, suppress=suppress, author=author, news=watched_news,
+        GROUP BY u.id,u.admin,e.address ORDER BY u.id,MIN(e.id) LIMIT :limit
+    """, dict(pid=project["id"], uid=uid, suppress=int(suppress), author=author, news=watched_news,
               limit=MAX_ROWS + 1, **extra)).fetchall()
     if len(rows) > MAX_ROWS:
         raise ValueError("Too many notification recipients")

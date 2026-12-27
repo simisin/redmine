@@ -143,9 +143,14 @@ class Reader:
 # These statements are internal templates. Database grants remain mandatory.
 # Enforce the same per-operation permissions as the SQLite authorizer before
 # dispatch, including for batched link and journal updates.
-GENERATED_IDS = {"projects", "issues", "journals", "members", "member_roles"}
+GENERATED_IDS = {"projects", "issues", "journals", "members", "member_roles",
+                 "attachments", "time_entries", "python_attachment_removals"}
 SERVER_OPERATIONS = {
     "CREATE_PROJECT", "UPDATE_PROJECT", "PROJECT_STATUS", "CREATE_ISSUE", "UPDATE_ISSUE",
+    "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "UPDATE_ISSUE_WITH_TIME",
+    "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",
+    "UPLOAD", "UPDATE_ATTACHMENT", "DELETE_ATTACHMENT", "CLEAN_ATTACHMENT", "DOWNLOAD",
+    "CREATE_FILES", "DELIVER_FILES",
     "DELIVER_ISSUES", "DELIVER_ISSUE_UPDATES", "DELIVER_WEBHOOK",
 }
 
@@ -154,9 +159,12 @@ class Writer(Reader):
     def __init__(self, connection, engine, token_use, operation):
         super().__init__(connection, engine, token_use)
         self.permissions = operation.value
+        self.storage_verified = False
 
     def _require(self, action, table, column=None):
-        if table in ("attachments", "python_attachment_removals") or (action, table, column) not in self.permissions:
+        if table in ("attachments", "python_attachment_removals") and not self.storage_verified:
+            raise ValueError("Attachment storage has not been verified")
+        if (action, table, column) not in self.permissions:
             raise ValueError("Unsupported server mutation")
 
     def execute(self, sql, args=()):
@@ -171,7 +179,9 @@ class Writer(Reader):
                 sql += " RETURNING id"
                 returning = True
         elif match := re.fullmatch(r"UPDATE ([a-z_]+) SET (.+?)\s+WHERE\s+.+", sql, re.S):
-            for assignment in match[2].split(","):
+            # The download counter is the only assignment expression containing a comma.
+            assignments = match[2].replace("coalesce(downloads,0)", "downloads")
+            for assignment in assignments.split(","):
                 column, equal, _ = assignment.partition("=")
                 if not equal:
                     raise ValueError("Invalid assignment")

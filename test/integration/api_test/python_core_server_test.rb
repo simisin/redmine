@@ -263,7 +263,213 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct time entries match Rails and allow inline issue time' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    @time = true
+    Setting.notified_events = []
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    issue = Issue.generate!(:project => project, :tracker_id => 1)
+    path = "/issues/#{issue.id}/time_entries.json"
+    attrs = {:time_entry => {:hours => '1:30', :activity_id => 9, :spent_on => '2025-01-05', :comments => 'Direct'}}
+    post path, :params => attrs, :headers => @headers, :as => :json
+    assert_response :created
+    failed = native([path], @headers, :method => 'POST', :payload => attrs, :fail_render => true).first
+    assert_equal 503, failed['status']
+    assert_equal 1, issue.time_entries.count
+    assert_save 201, 'POST', path, attrs
+    entries = issue.time_entries.order(:id).to_a
+    assert_equal 2, entries.length
+    fields = %w[project_id issue_id user_id author_id hours activity_id comments spent_on tyear tmonth tweek]
+    assert_equal entries.first.attributes.slice(*fields), entries.last.attributes.slice(*fields)
+    entry = entries.last
+    item = "/time_entries/#{entry.id}.xml"
+    assert_save 422, 'PATCH', item, :time_entry => {:hours => '-1'}
+    assert_equal 1.5, entry.reload.hours
+    assert_save 204, 'PUT', item, :time_entry => {:hours => '2:15'}
+    assert_equal 2.25, entry.reload.hours
+    compare_reads([item], @headers)
+    assert_save 204, 'DELETE', item
+    assert_not TimeEntry.exists?(entry.id)
+    assert_save 204, 'PUT', "/issues/#{issue.id}.json",
+                :issue => {:notes => 'With time'}, :time_entry => {:hours => '30m', :activity_id => 9}
+    assert_equal [1.5, 0.5], issue.time_entries.order(:id).pluck(:hours)
+    role = Role.generate!(:permissions => [:view_issues])
+    User.add_to_project(user, project, role)
+    user.update_column(:admin, false)
+    post path, :params => attrs, :headers => @headers, :as => :json
+    assert_response :forbidden
+    assert_save 403, 'POST', path, attrs
+    assert_equal 2, issue.time_entries.count
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct time entry attachments follow the saved custom value' do
+    enable_files
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    issue = Issue.generate!(:project => project, :tracker_id => 1)
+    field = TimeEntryCustomField.generate!(:field_format => 'attachment')
+    file = stage_file(user, 'first.txt', 'First time entry')
+    attrs = {:hours => '25m', :activity_id => 9, :custom_fields => [{:id => field.id, :value => {:token => file.token}}]}
+    assert_save 201, 'POST', "/issues/#{issue.id}/time_entries.json", :time_entry => attrs
+    entry = issue.time_entries.first
+    assert_equal file.id.to_s, entry.custom_field_value(field)
+    assert_equal entry, file.reload.container.customized
+    replacement = stage_file(user, 'second.txt', 'Second time entry')
+    target = "/time_entries/#{entry.id}.json"
+    assert_save 204, 'PUT', target, :time_entry => {:custom_field_values => {field.id => {:token => replacement.token}}}
+    assert_not Attachment.exists?(file.id)
+    assert_not File.exist?(stored_path(file))
+    assert_equal entry, replacement.reload.container.customized
+    assert_save 204, 'DELETE', target
+    assert_not Attachment.exists?(replacement.id)
+    assert_not File.exist?(stored_path(replacement))
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    field&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct files bind project and version uploads, count downloads and retry cleanup' do
+    enable_files
+    user = User.generate!(:language => 'en', :admin => true)
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    role = Role.generate!(:permissions => [:view_files])
+    project = Project.generate!(:enabled_module_names => %w[files])
+    User.add_to_project(reader, project, role)
+    version = Version.generate!(:project => project)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    data = "Shared bytes #{project.id}"
+    first = stage_file(user, 'guide.txt', data)
+    second = stage_file(user, 'release.txt', data)
+    assert_equal stored_path(first), stored_path(second)
+    path = "/projects/#{project.identifier}/files.json"
+    attrs = {:file => {:token => first.token, :filename => 'shared.txt'}}
+    with_settings(:notified_events => ['file_added'], :protocol => 'https', :host_name => 'redmine.example') do
+      assert_save 204, 'POST', path, attrs
+      assert_equal project, first.reload.container
+      assert_equal 1, queued('python_file_notifications', 'project_id', project.id, reader.id)
+      assert_equal [true], native([], @headers, :method => 'FILE_MAIL')
+      assert_equal 0, queued('python_file_notifications', 'project_id', project.id, reader.id)
+      assert_save 404, 'POST', path, attrs
+    end
+    with_settings(:notified_events => []) do
+      assert_save 204, 'POST', path, :version_id => version.id, :attachments => [{:token => second.token}]
+    end
+    assert_equal version, second.reload.container
+    item = "/attachments/#{first.id}.json"
+    assert_save 204, 'PUT', item, :attachment => {:description => 'Updated'}
+    assert_equal 'Updated', first.reload.description
+    download = "/attachments/download/#{first.id}/shared.txt"
+    result = native([download], @headers.merge('Range' => 'bytes=1-4')).first
+    assert_equal 206, result['status']
+    assert_equal Digest::SHA256.hexdigest(data[1..4]), result['digest']
+    assert_equal 1, first.reload.downloads
+    restricted = {'X-Redmine-API-Key' => Token.create!(:user => reader, :action => 'api').value}
+    assert_equal 403, native([item], restricted, :method => 'DELETE').first['status']
+    assert_save 204, 'DELETE', item
+    assert_equal data, File.binread(stored_path(second))
+    result = native(["/attachments/#{second.id}.xml"], @headers, :method => 'DEFER_DELETE').first
+    assert_equal 204, result['status']
+    assert_not Attachment.exists?(second.id)
+    assert File.exist?(stored_path(second))
+    assert_equal [true, false], native([], @headers, :method => 'CLEAN')
+    assert_not File.exist?(stored_path(second))
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    reader&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct files reject a different storage root and roll back an interrupted upload' do
+    enable_files
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    target = '/uploads.json?filename=rollback.txt'
+    root = @files
+    Dir.mktmpdir do |dir|
+      @files = dir
+      assert_save 503, 'POST', target, 'Wrong directory'
+      assert_empty Dir.children(dir)
+    end
+    @files = root
+    before = Dir.glob(File.join(root, '*/*/*'))
+    result = native([target], @headers, :method => 'POST', :payload => 'Interrupted', :fail_render => true).first
+    assert_equal 503, result['status']
+    assert_equal before, Dir.glob(File.join(root, '*/*/*'))
+    assert_empty Attachment.where(:author => user)
+  ensure
+    https!(false)
+    user&.destroy!
+  end
+
+  test 'direct files on issues preserve ownership and rollback failed edits' do
+    enable_files
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:issues_visibility => 'default', :permissions => [:view_issues, :add_issues, :edit_issues, :log_time])
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    User.add_to_project(user, project, role)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    first = stage_file(user, 'create.txt', 'Initial attachment')
+    attrs = {:project_id => project.id, :subject => 'With files', :tracker_id => 1, :uploads => [{:token => first.token}]}
+    assert_save 201, 'POST', '/issues.json', :issue => attrs
+    issue = project.issues.first
+    assert_equal issue, first.reload.container
+    second = stage_file(user, 'edit.txt', 'Added on update')
+    target = "/issues/#{issue.id}.json"
+    update = {:issue => {:uploads => [{:token => second.token}], :notes => 'Edited'}}
+    assert_save 422, 'PATCH', target, update.merge(:time_entry => {:hours => '-1', :activity_id => 9})
+    assert_nil second.reload.container_id
+    assert_empty issue.time_entries
+    assert_save 204, 'PATCH', target, update.merge(:time_entry => {:hours => '1', :activity_id => 9})
+    assert_equal issue, second.reload.container
+    assert_equal [1.0], issue.time_entries.reload.pluck(:hours)
+    [first, second].each do |file|
+      assert_save 204, 'DELETE', "/attachments/#{file.id}.json"
+      assert_not File.exist?(stored_path(file))
+    end
+    assert_empty issue.attachments.reload
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   private
+
+  def enable_files
+    skip 'Requires a bound test directory and writer' unless ENV['REDMINE_SERVER_TEST_WRITER'] && ENV['REDMINE_SERVER_TEST_FILES']
+
+    https!
+    @time = true
+    Setting.notified_events = []
+    @files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+  end
+
+  def stored_path(file)
+    File.join(@files, file.disk_directory, file.disk_filename)
+  end
+
+  def stage_file(user, name, data)
+    assert_save 201, 'POST', "/uploads.json?filename=#{name}", data
+    file = Attachment.find_by!(:author => user, :filename => name)
+    assert_nil file.container_id
+    assert_equal data, File.binread(stored_path(file))
+    file
+  end
 
   def with_busy_writer
     connection = ActiveRecord::Base.connection
@@ -321,7 +527,16 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       'REDMINE_PYTHON_CORE_PUBLIC_HOST' => 'www.example.com'
     }
     %w[PROJECT ISSUE CATALOG].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
-    if method != 'GET'
+    if @time
+      %w[TIME_ENTRY TIME_ENTRY_WRITE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+    end
+    if @files
+      settings['REDMINE_PYTHON_CORE_FILES'] = @files
+      %w[ATTACHMENT ATTACHMENT_WRITE DOWNLOAD FILE FILE_WRITE].each do |mode|
+        settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
+      end
+    end
+    if method != 'GET' || @time
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
@@ -348,11 +563,26 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               import python_catalog
               python_catalog.MAX_BODY = 1
           app = create_app()
-          if method in ("WORKERS", "CREATION_MAIL"):
+          if method == "DEFER_DELETE":
+              import python_core_storage
+              def unavailable(*args):
+                  raise OSError("Simulated cleanup interruption")
+              python_core_storage.clean_one = unavailable
+              method = "DELETE"
+          if method == "CLEAN":
+              from python_core_storage import clean_one
+              print(json.dumps([clean_one(app.database, app.files) for _ in range(2)]))
+              return
+          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL"):
               from unittest.mock import patch
               from python_core_issue_mail import queue, updates
               from python_core_webhooks import deliver_next
               with patch("smtplib.SMTP") as relay, patch("python_core_webhook_http.post", return_value="sent") as post:
+                  if method == "FILE_MAIL":
+                      import python_core_file_mail
+                      print(json.dumps([python_core_file_mail.deliver_next(app.database, 1234)]))
+                      assert relay.return_value.send_message.call_count == 1
+                      return
                   if method == "CREATION_MAIL":
                       print(json.dumps([queue.deliver_next(app.database, 1234)]))
                       assert relay.return_value.send_message.call_count == 1
@@ -366,7 +596,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
           async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                        base_url=("https" if headers else "http") + "://www.example.com") as client:
               for path in paths:
-                  response = await client.request(method, path, headers=headers, json=payload)
+                  if path.startswith("/uploads."):
+                      incoming = {**headers, "Content-Type": "application/octet-stream"}
+                      response = await client.post(path, headers=incoming, content=payload.encode())
+                  else:
+                      response = await client.request(method, path, headers=headers, json=payload)
                   if path == "/trackers.json" and not headers and response.status_code == 200:
                       head = await client.head(path)
                       assert head.status_code == 200 and not head.content

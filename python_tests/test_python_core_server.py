@@ -7,6 +7,7 @@ import unittest
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -32,9 +33,14 @@ class ServerTest(unittest.TestCase):
                 with self.subTest(key=key), patch.dict(os.environ, {"REDMINE_PYTHON_CORE_" + key: value}):
                     with self.assertRaises(ValueError):
                         create_app()
-            for key in ("browser_mode", "download_mode"):
-                with self.assertRaisesRegex(ValueError, "REST reads"):
-                    PythonCore(db, "redmine.example", **{key: "read"})
+            with self.assertRaisesRegex(ValueError, "REST reads"):
+                PythonCore(db, "redmine.example", browser_mode="read")
+            for key in ("download_mode", "file_write_mode", "attachment_write_mode", "time_entry_write_mode"):
+                with self.assertRaisesRegex(ValueError, "dedicated writer"):
+                    PythonCore(db, "redmine.example", **{key: "oauth"})
+                if key != "time_entry_write_mode":
+                    with self.assertRaisesRegex(ValueError, "bound attachment directory"):
+                        PythonCore(replace(db, writer="writer"), "redmine.example", **{key: "oauth"})
 
     def test_writer_requires_explicit_separate_identity(self):
         with patch.dict(os.environ, ENV, clear=True):
@@ -67,6 +73,54 @@ class ServerTest(unittest.TestCase):
         issue = server.Writer(db, "mysql", True, WriteOperation.UPDATE_ISSUE)
         with self.assertRaises(ValueError):
             issue.execute("UPDATE attachments SET container_id=? WHERE id=?", (1, 2))
+
+    def test_only_a_matching_binding_unlocks_permitted_file_columns(self):
+        from python_core_storage import MARKER, _binding, _check_binding, _write_marker
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = server.ServerDatabase("postgresql", root.parent / "socket", "redmine", "reader", "writer")
+            columns = "id engine endpoint db_name nonce root device inode".split()
+            binding = _binding(config, root, "a" * 64)
+            original = server.Row((1, *binding), {name: i for i, name in enumerate(columns)})
+            writer = server.Writer(MagicMock(), config.engine, False, WriteOperation.DOWNLOAD)
+            query = "UPDATE attachments SET downloads=coalesce(downloads,0)+1 WHERE id=?"
+            with patch.object(writer, "_run") as run:
+                run.return_value.fetchone.return_value = original
+                with self.assertRaises(FileNotFoundError):
+                    _check_binding(writer, config, root)
+                _write_marker(root, binding)
+                for changed in (replace(config, database="other"), replace(config, socket=root.parent / "other")):
+                    with self.assertRaises(ValueError):
+                        _check_binding(writer, changed, root)
+                copy = _binding(config, root, "b" * 64)
+                run.return_value.fetchone.return_value = server.Row((1, *copy), original.columns)
+                _write_marker(root, copy)
+                with self.assertRaises(ValueError):
+                    _check_binding(writer, config, root)
+                with self.assertRaises(ValueError):
+                    writer.execute(query, (1,))
+                run.return_value.fetchone.return_value = original
+                _check_binding(writer, config, root)
+                writer.execute(query, (1,))
+                run.assert_called_with(query, (1,))
+                with self.assertRaises(ValueError):
+                    writer.execute(query.replace(" WHERE", ",filename='changed' WHERE"), (1,))
+                self.assertEqual(64, (root / MARKER).stat().st_size)
+            fresh = server.Writer(MagicMock(), config.engine, False, WriteOperation.DOWNLOAD)
+            with self.assertRaises(ValueError):
+                fresh.execute(query, (1,))
+
+    def test_socket_directory_and_attachment_root_must_be_disjoint(self):
+        from python_core_storage import _binding
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for engine, socket in (("postgresql", root), ("mysql", root / "db.sock"),
+                                   ("postgresql", root.parent), ("mysql", root / "db" / "db.sock")):
+                config = server.ServerDatabase(engine, socket, "redmine", "reader")
+                with self.subTest(engine=engine, socket=socket), self.assertRaisesRegex(ValueError, "overlaps"):
+                    _binding(config, root, "a" * 64)
 
     def test_bound_named_parameters_and_returning(self):
         db = MagicMock()

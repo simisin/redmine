@@ -44,7 +44,7 @@ def local_zone(db, uid: int):
 
 def activities(db, pid):
     rows = db.execute("""
-        SELECT id,parent_id FROM enumerations WHERE type='TimeEntryActivity' AND active=1
+        SELECT id,parent_id FROM enumerations WHERE type='TimeEntryActivity' AND active=TRUE
         AND (project_id IS NULL OR project_id=?) AND id NOT IN (
             SELECT parent_id FROM enumerations WHERE type='TimeEntryActivity'
             AND project_id=? AND parent_id IS NOT NULL
@@ -67,7 +67,7 @@ def default_activity(db, pid, uid):
     if len(defaults) > MAX_ROWS:
         raise ValueError("Too many role defaults")
     defaults += db.execute("""
-        SELECT id FROM enumerations WHERE type='TimeEntryActivity' AND is_default=1 ORDER BY id LIMIT 1
+        SELECT id FROM enumerations WHERE type='TimeEntryActivity' AND is_default=TRUE ORDER BY id LIMIT 1
     """).fetchall()
     for (value,) in defaults:
         for activity, parent in choices.items():
@@ -150,8 +150,8 @@ def validate_time(db, values, old, issue, settings, now, errors):
         if (changed or moved) and limit > 0 and day and uid:
             total = db.execute("""
                 SELECT coalesce(sum(hours),0) FROM time_entries
-                WHERE user_id=? AND spent_on=? AND id IS NOT ?
-            """, (uid, day, old.get("id"))).fetchone()[0]
+                WHERE user_id=? AND spent_on=? AND (? IS NULL OR id<>?)
+            """, (uid, day, old.get("id"), old.get("id"))).fetchone()[0]
             if total + minutes / 60 > limit:
                 errors.append(FieldError("base", "error_exceeds_maximum_hours_per_day", substitutions=(
                     ("max_hours", _format(limit, settings)), ("logged_hours", _format(total, settings)))))

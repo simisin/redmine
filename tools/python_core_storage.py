@@ -8,12 +8,14 @@ import hashlib
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import stat
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from python_catalog import MAX_VALUES, attachment_cleanup_snapshot
+from python_core_server import Reader, ServerDatabase, Writer, _open
 from python_project_route import _sqlite_file
 
 MAX_UPLOAD = 64 * 1024 * 1024
@@ -29,9 +31,18 @@ def _owned(info):
     return info.st_dev, info.st_ino
 
 
-def _binding(path, root):
+def _binding(path, root, nonce=None):
     if (root is None or not root.is_absolute() or root == root.parent or root.resolve(strict=True) != root
-            or path.is_relative_to(root) or not root.is_dir() or root.stat().st_mode & 0o077):
+            or not root.is_dir() or root.stat().st_mode & 0o077):
+        raise ValueError("Use a dedicated private attachment directory outside the database")
+    if isinstance(path, ServerDatabase):
+        socket_dir = path.socket if path.engine == "postgresql" else path.socket.parent
+        if root.is_relative_to(socket_dir) or socket_dir.is_relative_to(root):
+            raise ValueError("Attachment directory overlaps database socket")
+        if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{64}", nonce):
+            raise ValueError("Invalid database binding")
+        return (path.engine, str(path.socket), path.database, nonce, str(root), *_owned(root.stat()))
+    if path.is_relative_to(root):
         raise ValueError("Use a dedicated private attachment directory outside the database")
     return (str(path), *_owned(path.stat()), str(root), *_owned(root.stat()))
 
@@ -71,20 +82,51 @@ def initialize(path, root):
         _create_schema(db)
         inserted = db.execute("INSERT OR IGNORE INTO python_attachment_storage VALUES(1,?,?,?,?,?,?)", binding)
         if inserted.rowcount:
-            with _directory(root, binding[-2:], "") as parent:
-                try:
-                    fd = os.open(MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
-                except FileExistsError:
-                    # An interrupted initializer may already have written the same binding.
-                    pass
-                else:
-                    with os.fdopen(fd, "wb") as marker:
-                        marker.write(_signature(binding))
-                        marker.flush()
-                        os.fsync(fd)
-                    os.fsync(parent)
+            _write_marker(root, binding)
         _check_binding(db, path, root)
         db.commit()
+
+
+def _write_marker(root, binding):
+    with _directory(root, binding[-2:], "") as parent:
+        try:
+            fd = os.open(MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        except FileExistsError:
+            # An interrupted initializer may already have written the same binding.
+            pass
+        else:
+            with os.fdopen(fd, "wb") as marker:
+                marker.write(_signature(binding))
+                marker.flush()
+                os.fsync(fd)
+            os.fsync(parent)
+
+
+def bind_server(config: ServerDatabase, root: Path):
+    """Bind an offline server once. Never overwrite a pre-existing marker."""
+    connection, _ = _open(config)
+    with closing(connection):
+        db = Reader(connection, config.engine, False)
+        row = db.execute("SELECT * FROM python_attachment_storage WHERE id=1").fetchone()
+        binding = _binding(config, root, row["nonce"] if row else secrets.token_hex(32))
+        if not row:
+            with _directory(root, binding[-2:], "") as parent:
+                try:
+                    os.stat(MARKER, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError("Directory is already bound")
+            with connection.cursor() as cursor:
+                cursor.execute("INSERT INTO python_attachment_storage"
+                               "(id,engine,endpoint,db_name,nonce,root,device,inode) VALUES(1,%s,%s,%s,%s,%s,%s,%s)",
+                               binding)
+            # An interrupted provisioning run can finish the same binding on retry.
+            connection.commit()
+        elif tuple(row)[1:] != binding:
+            raise ValueError("Database is already bound")
+        _write_marker(root, binding)
+        _check_binding(db, config, root)
 
 
 def _signature(binding):
@@ -92,8 +134,8 @@ def _signature(binding):
 
 
 def _check_binding(db, path, root):
-    expected = _binding(path, root)
     row = db.execute("SELECT * FROM python_attachment_storage WHERE id=1").fetchone()
+    expected = _binding(path, root, row["nonce"] if row and isinstance(path, ServerDatabase) else None)
     if not row or tuple(row)[1:] != expected:
         raise ValueError("Attachment storage does not match this database")
     with _directory(root, expected[-2:], "") as parent:
@@ -102,6 +144,8 @@ def _check_binding(db, path, root):
             _identity(os.fstat(fd))
             if marker.read(65) != _signature(expected):
                 raise ValueError("Attachment directory belongs to a different database")
+    if isinstance(db, Writer):
+        db.storage_verified = True
     return expected[-2:]
 
 
