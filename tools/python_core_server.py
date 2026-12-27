@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Direct PostgreSQL and MySQL transactions for the standalone REST readers."""
+"""Direct PostgreSQL and MySQL transactions for the standalone REST service."""
 
 from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from functools import cache
+from itertools import islice
 from pathlib import Path
 
 TOKEN_UPDATE = "UPDATE tokens SET updated_on=? WHERE id=? AND user_id=? AND action='api' AND value=?"
@@ -17,6 +19,7 @@ MAX_READ_ROWS = 4096
 MAX_VALUE = 64 * 1024
 MAX_RESULT = 8 * 1024 * 1024
 SQL_SECONDS = 5
+NAMED_BIND = re.compile(r"(?<!:):([a-zA-Z_]\w*)")
 
 
 @dataclass(frozen=True)
@@ -25,22 +28,27 @@ class ServerDatabase:
     socket: Path
     database: str
     user: str
+    writer: str | None = None
 
     def __post_init__(self):
+        names = [self.database, self.user]
+        if self.writer is not None:
+            names.append(self.writer)
         if (self.engine not in ("postgresql", "mysql") or not self.socket.is_absolute()
-                or not all(re.fullmatch(r"[a-zA-Z0-9_-]{1,63}", v) for v in (self.database, self.user))):
+                or self.writer == self.user or not all(re.fullmatch(r"[a-zA-Z0-9_-]{1,63}", v) for v in names)):
             raise ValueError("Invalid local database settings")
 
 
 def configured_database() -> Path | ServerDatabase:
     prefix = "REDMINE_PYTHON_CORE_"
     keys = ("DB_ENGINE", "DB_SOCKET", "DB_NAME", "DB_USER")
-    if not any(prefix + k in os.environ for k in keys):
+    writer = os.environ.get(prefix + "DB_WRITER")
+    if writer is None and not any(prefix + k in os.environ for k in keys):
         return Path(os.environ[prefix + "SQLITE_DB"])
     if prefix + "SQLITE_DB" in os.environ or any(not os.getenv(prefix + k) for k in keys):
         raise ValueError("Choose exactly one complete database configuration")
     engine, socket, database, user = (os.environ[prefix + k] for k in keys)
-    return ServerDatabase(engine, Path(socket), database, user)
+    return ServerDatabase(engine, Path(socket), database, user, writer)
 
 
 def _value(v):
@@ -72,6 +80,7 @@ class Row(tuple):
 
 class Result:
     def __init__(self, cursor):
+        self.lastrowid = getattr(cursor, "lastrowid", None)
         self.rowcount = cursor.rowcount
         self.rows = []
         if cursor.description:
@@ -94,6 +103,9 @@ class Result:
     def fetchone(self):
         return next(self.iterator, None)
 
+    def fetchmany(self, size):
+        return list(islice(self.iterator, size))
+
     def fetchall(self):
         return list(self.iterator)
 
@@ -109,6 +121,12 @@ class Reader:
         sql = sql.strip()
         if not sql.startswith("SELECT ") and not (self.token_use and sql == TOKEN_UPDATE):
             raise ValueError("Unsupported server statement")
+        return self._run(sql, args)
+
+    def _run(self, sql, args):
+        if isinstance(args, dict):
+            args = tuple(args[name] for name in NAMED_BIND.findall(sql))
+            sql = NAMED_BIND.sub("?", sql)
         if ";" in sql or sql.count("?") != len(args) or time.monotonic() > self.deadline:
             raise ValueError("Invalid or expired query")
         # All SQL templates are internal. User values go only through driver bindings.
@@ -120,6 +138,70 @@ class Reader:
         with self.connection.cursor() as cursor:
             cursor.execute(statement, tuple(args))
             return Result(cursor)
+
+
+# These statements are internal templates. Database grants remain mandatory.
+# Enforce the same per-operation permissions as the SQLite authorizer before
+# dispatch, including for batched link and journal updates.
+GENERATED_IDS = {"projects", "issues", "journals", "members", "member_roles"}
+SERVER_OPERATIONS = {
+    "CREATE_PROJECT", "UPDATE_PROJECT", "PROJECT_STATUS", "CREATE_ISSUE", "UPDATE_ISSUE",
+    "DELIVER_ISSUES", "DELIVER_ISSUE_UPDATES", "DELIVER_WEBHOOK",
+}
+
+
+class Writer(Reader):
+    def __init__(self, connection, engine, token_use, operation):
+        super().__init__(connection, engine, token_use)
+        self.permissions = operation.value
+
+    def _require(self, action, table, column=None):
+        if table in ("attachments", "python_attachment_removals") or (action, table, column) not in self.permissions:
+            raise ValueError("Unsupported server mutation")
+
+    def execute(self, sql, args=()):
+        sql = sql.strip()
+        if sql.startswith("SELECT ") or sql == TOKEN_UPDATE:
+            return super().execute(sql, args)
+        returning = False
+        if match := re.match(r"INSERT INTO ([a-z_]+)\s*\(", sql):
+            table = match[1]
+            self._require(sqlite3.SQLITE_INSERT, table)
+            if self.engine == "postgresql" and table in GENERATED_IDS:
+                sql += " RETURNING id"
+                returning = True
+        elif match := re.fullmatch(r"UPDATE ([a-z_]+) SET (.+?)\s+WHERE\s+.+", sql, re.S):
+            for assignment in match[2].split(","):
+                column, equal, _ = assignment.partition("=")
+                if not equal:
+                    raise ValueError("Invalid assignment")
+                self._require(sqlite3.SQLITE_UPDATE, match[1], column.strip())
+        elif match := re.match(r"DELETE FROM ([a-z_]+)\s+WHERE\s", sql):
+            self._require(sqlite3.SQLITE_DELETE, match[1])
+        else:
+            raise ValueError("Unsupported server statement")
+        result = self._run(sql, args)
+        if returning:
+            result.lastrowid = result.fetchone()[0]
+        return result
+
+    def executemany(self, sql, rows):
+        for row in rows:
+            self.execute(sql, row)
+
+
+def _lock(db, engine):
+    # Acquire a session lock before starting the snapshot. The connection
+    # closes on every exit, including failed transactions and busy writers.
+    with db.cursor() as cursor:
+        if engine == "postgresql":
+            cursor.execute("SELECT pg_try_advisory_lock(734613, 1)")
+        else:
+            cursor.execute("SELECT GET_LOCK(CONCAT('redmine:', MD5(DATABASE())), 0)")
+        locked = cursor.fetchone()[0]
+    db.rollback()
+    if locked != 1:
+        raise ValueError("Database writer busy")
 
 
 def _open(config):
@@ -134,12 +216,12 @@ def _open(config):
                                        "-c row_security=off -c statement_timeout=2000 -c lock_timeout=500"), psycopg.Error
     import pymysql
     return pymysql.connect(unix_socket=str(config.socket), database=config.database, user=config.user,
-                           charset="utf8mb4", local_infile=False, connect_timeout=3,
+                           charset="utf8mb4", client_flag=pymysql.constants.CLIENT.FOUND_ROWS, local_infile=False, connect_timeout=3,
                            read_timeout=3, write_timeout=3), pymysql.MySQLError
 
 
-def _begin(db, engine, token_use):
-    mode = "READ WRITE" if token_use else "READ ONLY"
+def _begin(db, engine, writing):
+    mode = "READ WRITE" if writing else "READ ONLY"
     with db.cursor() as cursor:
         if engine == "mysql":
             cursor.execute("SET SESSION time_zone='+00:00', max_execution_time=2000, innodb_lock_wait_timeout=1")
@@ -177,24 +259,32 @@ def _check_schema(reader):
 
 
 @contextmanager
-def server_snapshot(config, token_use):
+def server_snapshot(config, token_use, operation=None):
+    if operation is not None:
+        if not config.writer or operation.name not in SERVER_OPERATIONS:
+            raise ValueError("Server operation unavailable")
+        config = replace(config, user=config.writer, writer=None)
+    writing = token_use or operation is not None
     try:
         db, driver_error = _open(config)
     except Exception:
         raise ValueError("Server connection unavailable") from None
     try:
         with closing(db):
-            _begin(db, config.engine, token_use)
-            reader = Reader(db, config.engine, token_use)
+            if operation is not None:
+                _lock(db, config.engine)
+            _begin(db, config.engine, writing)
+            reader = (Reader(db, config.engine, token_use) if operation is None
+                      else Writer(db, config.engine, token_use, operation))
             _check_schema(reader)
             try:
                 yield reader
-                if token_use:
+                if writing:
                     db.commit()
             except BaseException:
                 db.rollback()
                 raise
-            if not token_use:
+            if not writing:
                 db.rollback()
     except driver_error:
         raise ValueError("Server transaction unavailable") from None

@@ -190,7 +190,7 @@ def attachment_notice(db, row, settings, project, login, kind, owner, name, url)
 
 
 class NotificationQueue:
-    """Claim one pending message in SQLite and release the transaction before using SMTP."""
+    """Claim one pending message and release the transaction before using SMTP."""
 
     def __init__(self, operation, build):
         self.operation = operation
@@ -221,7 +221,7 @@ class NotificationQueue:
     def _finish(self, path, nid, state):
         with self._transaction(path) as db:
             result = db.execute(f"""
-                UPDATE {self.table} SET state=?,sent_on=CASE WHEN ?='sent' THEN datetime('now') END
+                UPDATE {self.table} SET state=?,sent_on=CASE WHEN ?='sent' THEN CURRENT_TIMESTAMP END
                 WHERE id=? AND state='sending'
             """, (state, state, nid))
             if result.rowcount != 1:

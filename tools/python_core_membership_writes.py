@@ -154,7 +154,7 @@ class GrantChanges:
             mid = _member(self.db, project, principal)
             if mid is None:
                 mid = self.db.execute(
-                    "INSERT INTO members(project_id,user_id,created_on) VALUES(?,?,datetime('now'))",
+                    "INSERT INTO members(project_id,user_id,created_on) VALUES(?,?,CURRENT_TIMESTAMP)",
                     (project, principal),
                 ).lastrowid
             grant = self.db.execute(

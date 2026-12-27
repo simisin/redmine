@@ -129,7 +129,7 @@ def destination(db, project, access, issue, attrs, *, editor=False):
 def after_project_change(db, iid, previous, pid, settings, stamp):
     db.execute("DELETE FROM issue_sprint_assignments WHERE issue_id=?", (iid,))
     db.execute("""
-        UPDATE git_host_change_request_issue_links SET active=0,last_move_version=version,updated_at=?
+        UPDATE git_host_change_request_issue_links SET active=FALSE,last_move_version=version,updated_at=?
         WHERE issue_id=? AND project_id IN (?,?)
     """, (stamp, iid, previous, pid))
     db.execute("UPDATE time_entries SET project_id=? WHERE issue_id=?", (pid, iid))

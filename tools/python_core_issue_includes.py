@@ -157,10 +157,13 @@ def _changesets(db: sqlite3.Connection, access: Access, item: dict, resolve: Res
 def _watchers(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
     if not access.permits(item["project"]["id"], "view_issue_watchers"):
         return
+    # The Rails watcher_users association uses a users-first join without
+    # ordering on these servers. Preserve SQLite's established display order.
+    order = "" if hasattr(db, "engine") else " ORDER BY w.id"
     rows = _rows(db, """
-        SELECT u.id FROM watchers w JOIN users u ON u.id=w.user_id
-        WHERE w.watchable_type='Issue' AND w.watchable_id=? ORDER BY w.id
-    """, (item["id"],))
+        SELECT u.id FROM users u JOIN watchers w ON w.user_id=u.id
+        WHERE w.watchable_id=? AND w.watchable_type='Issue'
+    """ + order, (item["id"],))
     users = resolve({_id(row["id"]) for row in rows})
     item["watchers"] = [users[row["id"]] for row in rows]
 

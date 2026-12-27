@@ -41,7 +41,7 @@ def _valid_project(db, child, parent, policy):
     if policy == "tree":
         return db.execute("""
             SELECT 1 FROM projects p JOIN projects c ON c.id=? JOIN projects a ON a.id=?
-            WHERE p.parent_id IS NULL AND p.lft<=min(c.lft,a.lft) AND p.rgt>=max(c.rgt,a.rgt)
+            WHERE p.parent_id IS NULL AND p.lft<=c.lft AND p.lft<=a.lft AND p.rgt>=c.rgt AND p.rgt>=a.rgt
         """, (child, parent)).fetchone() is not None
     if policy in ("descendants", "hierarchy"):
         return db.execute("""
@@ -91,7 +91,7 @@ def _relocate(db, iid, old, new):
             UPDATE issues SET root_id=?,lft=lft-?,rgt=rgt-? WHERE root_id=? AND lft>=? AND rgt<=?
         """, (iid, left - 1, left - 1, root, left, right))
         db.execute("""
-            UPDATE issues SET lft=lft-(lft>?)*?,rgt=rgt-(rgt>?)*? WHERE root_id=?
+            UPDATE issues SET lft=lft-CASE WHEN lft>? THEN ? ELSE 0 END,rgt=rgt-CASE WHEN rgt>? THEN ? ELSE 0 END WHERE root_id=?
         """, (right, width, right, width, root))
     dest = iid
     if new:
@@ -100,7 +100,7 @@ def _relocate(db, iid, old, new):
             ON s.parent_id=p.id AND s.root_id=p.root_id AND s.id<? WHERE p.id=? GROUP BY p.id
         """, (iid, new)).fetchone()
         db.execute("""
-            UPDATE issues SET lft=lft+(lft>=?)*?,rgt=rgt+(rgt>=?)*? WHERE root_id=?
+            UPDATE issues SET lft=lft+CASE WHEN lft>=? THEN ? ELSE 0 END,rgt=rgt+CASE WHEN rgt>=? THEN ? ELSE 0 END WHERE root_id=?
         """, (slot, width, slot, width, dest))
         db.execute("UPDATE issues SET root_id=?,lft=lft+?,rgt=rgt+? WHERE root_id=?", (dest, slot - 1, slot - 1, iid))
     _verify(db, dest)
@@ -235,7 +235,7 @@ class IssueTree:
                 values["priority_id"] = highest["priority_id"]
             else:
                 default = self.db.execute("""
-                    SELECT id FROM enumerations WHERE type='IssuePriority' AND is_default=1 ORDER BY id LIMIT 1
+                    SELECT id FROM enumerations WHERE type='IssuePriority' AND is_default=TRUE ORDER BY id LIMIT 1
                 """).fetchone()
                 if default:
                     values["priority_id"] = default[0]
@@ -291,15 +291,15 @@ class IssueTree:
             _relocate(self.db, iid, self.old, self.new)
             if self.issue and self.new:
                 # Attaching a subtree can turn a previously valid relation into an ancestor link.
-                self.db.execute("""
-                    DELETE FROM issue_relations WHERE id IN (
-                        SELECT r.id FROM issues m JOIN issues c ON c.root_id=m.root_id
-                        AND c.lft>=m.lft AND c.rgt<=m.rgt JOIN issue_relations r
-                        ON r.issue_from_id=c.id OR r.issue_to_id=c.id
-                        JOIN issues a ON a.id=CASE WHEN r.issue_from_id=c.id THEN r.issue_to_id ELSE r.issue_from_id END
-                        WHERE m.id=? AND a.root_id=c.root_id AND a.lft<c.lft AND a.rgt>c.rgt
-                    )
-                """, (iid,))
+                # MySQL cannot delete from the table used in its own subquery.
+                relations = _rows(self.db, """
+                    SELECT r.id FROM issues m JOIN issues c ON c.root_id=m.root_id
+                    AND c.lft>=m.lft AND c.rgt<=m.rgt JOIN issue_relations r
+                    ON r.issue_from_id=c.id OR r.issue_to_id=c.id
+                    JOIN issues a ON a.id=CASE WHEN r.issue_from_id=c.id THEN r.issue_to_id ELSE r.issue_from_id END
+                    WHERE m.id=? AND a.root_id=c.root_id AND a.lft<c.lft AND a.rgt>c.rgt
+                """, (iid,), MAX_VALUES)
+                self.db.executemany("DELETE FROM issue_relations WHERE id=?", relations)
             self.roll_up(self.old)
         self.roll_up(self.new)
 
@@ -309,7 +309,7 @@ class IssueTree:
             left, right = self.issue["lft"], self.issue["rgt"]
             width = right - left + 1
             self.db.execute("""
-                UPDATE issues SET lft=lft-(lft>?)*?,rgt=rgt-(rgt>?)*? WHERE root_id=? AND rgt>?
+                UPDATE issues SET lft=lft-CASE WHEN lft>? THEN ? ELSE 0 END,rgt=rgt-CASE WHEN rgt>? THEN ? ELSE 0 END WHERE root_id=? AND rgt>?
             """, (right, width, right, width, self.issue["root_id"], right))
             _verify(self.db, self.issue["root_id"])
             self.new = None

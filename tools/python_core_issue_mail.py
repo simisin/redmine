@@ -81,7 +81,7 @@ def _recipients(db, issue, actor, recipient=None, *, event=None):
     mentioned = event["mentioned"] if event else _mentions(db, issue["description"], actor)
     suppress = _suppress_self(db, actor.user["id"])
     priorities = _rows(db, """
-        SELECT id,position,is_default FROM enumerations WHERE type='IssuePriority' AND active=1 ORDER BY position,id
+        SELECT id,position,is_default FROM enumerations WHERE type='IssuePriority' AND active=TRUE ORDER BY position,id
     """, ())
     baseline = next((p for p in priorities if p["is_default"]), None)
     if not baseline and priorities:
@@ -91,6 +91,7 @@ def _recipients(db, issue, actor, recipient=None, *, event=None):
     mentions = {f"mention{i}": value for i, value in enumerate(mentioned)}
     placeholders = ",".join(":" + key for key in mentions) or "NULL"
     rows = db.execute(f"""
+        SELECT * FROM (
         SELECT u.id,u.admin,u.mail_notification AS mode,e.address,min(e.id) AS address_id,
           m.id AS member,m.mail_notification AS selected,p.others,
           (u.id IN (:assigned,:previous) OR EXISTS (SELECT 1 FROM groups_users g
@@ -98,14 +99,15 @@ def _recipients(db, issue, actor, recipient=None, *, event=None):
           EXISTS (SELECT 1 FROM watchers w JOIN users s ON s.id=w.user_id AND s.status=1
                   WHERE w.watchable_type='Issue' AND w.watchable_id=:iid AND
                   (s.id=u.id OR s.id IN (SELECT group_id FROM groups_users WHERE user_id=u.id))) AS watching
-        FROM users u JOIN email_addresses e ON e.user_id=u.id AND (e.is_default=1 OR e.notify=1)
+        FROM users u JOIN email_addresses e ON e.user_id=u.id AND (e.is_default=TRUE OR e.notify=TRUE)
         LEFT JOIN members m ON m.user_id=u.id AND m.project_id=:pid
         LEFT JOIN user_preferences p ON p.user_id=u.id
         WHERE u.status=1 AND u.type='User' AND (:recipient IS NULL OR u.id=:recipient)
-        AND (m.id IS NOT NULL OR u.id=:author OR u.id IN ({placeholders}) OR assignee OR watching)
-        AND (:suppress=0 OR NOT EXISTS (
+        AND (NOT :suppress OR NOT EXISTS (
             SELECT 1 FROM email_addresses a WHERE a.user_id=:actor AND a.address=e.address))
-        GROUP BY u.id,e.address ORDER BY u.id,min(e.id)
+        GROUP BY u.id,u.admin,u.mail_notification,e.address,m.id,m.mail_notification,p.others
+        ) candidates WHERE member IS NOT NULL OR id=:author OR id IN ({placeholders}) OR assignee OR watching
+        ORDER BY id,address_id
         LIMIT :limit
     """, dict(assigned=issue["assigned_to_id"], iid=issue["id"], pid=issue["project_id"],
               actor=actor.user["id"], previous=event["previous"] if event else None,

@@ -43,7 +43,7 @@ def record_journal(db, issue, uid, stamp, notes, private, details):
     jid = db.execute("""
         INSERT INTO journals(journalized_type,journalized_id,user_id,notes,created_on,updated_on,private_notes)
         VALUES('Issue',?,?,?,?,?,?)
-    """, (issue, uid, notes, stamp, stamp, private)).lastrowid
+    """, (issue, uid, notes, stamp, stamp, bool(private))).lastrowid
     db.executemany("""
         INSERT INTO journal_details(journal_id,property,prop_key,old_value,value) VALUES(?,?,?,?,?)
     """, [(jid, *row) for row in details])

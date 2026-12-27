@@ -43,9 +43,9 @@ def file_values(db, requested):
     rows = _rows(db, f"""
         SELECT v.customized_id,v.custom_field_id,a.id,a.filename FROM custom_values v
         JOIN custom_fields f ON f.id=v.custom_field_id AND f.type='IssueCustomField'
-          AND f.field_format='attachment' AND f.multiple=0
+          AND f.field_format='attachment' AND f.multiple=FALSE
         JOIN attachments a ON a.container_type='CustomValue' AND a.container_id=v.id
-          AND a.id=v.value AND CAST(a.id AS TEXT)=v.value
+          AND CAST(a.id AS CHAR(20))=v.value
         WHERE v.customized_type='Issue' AND v.customized_id IN ({_marks(issues)})
           AND v.custom_field_id IN ({_marks(fields)})
     """, (*issues, *fields), MAX_VALUES)
