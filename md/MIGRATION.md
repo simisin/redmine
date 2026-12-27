@@ -295,6 +295,27 @@ off. Removing a group keeps independent grants. Edit inherited roles at
 their source. Test on an exclusive copy with no competing writers and
 check the resulting memberships on child projects before retrying a request.
 
+### Direct group and member forms
+
+The server adapters also serve these pages on exclusive, plugin-free copies.
+Review existing read switches before upgrading. They now cover HTML pages and
+member CSV exports as well as REST reads.
+
+- `GROUP_MODE` enables the [administrator directory and group profiles](#group-administration-in-the-browser).
+  Profiles at `/groups/{id}` follow anonymous access and principal visibility
+  settings. Administration requires an administrator and the OAuth `admin`
+  scope when using OAuth. Editing groups and user links requires `GROUP_WRITE_MODE`.
+- `MEMBERSHIP_MODE` enables [member settings and CSV](#member-administration-and-csv).
+  Project managers can use `/projects/{key}/settings/members` or
+  `/projects/{key}/settings?tab=members`. Other settings tabs stay on Rails.
+  CSV requires `view_members`. To change roles, enable `MEMBERSHIP_WRITE_MODE`.
+- The group Projects tab needs both read switches. Assigning roles from
+  this tab also requires both write switches.
+
+Use a trusted HTTPS client with a single credential accepted by each required
+switch. Submit forms with the matching Origin and current revision. Review
+the selected users before confirming removal. Reload after HTTP 409.
+
 ## Direct user administration
 
 Use the [server writer setup](#direct-project-and-issue-writes) on an
@@ -339,7 +360,7 @@ uncertain delivery automatically. Treat the queue as private account data.
 On these server copies, `USER_INDEX_MODE` now also enables the administrator
 directory at `/users` and CSV export at `/users.csv`. Restrict access to
 trusted HTTPS clients that supply the same authorized credential on each
-request. Browser sessions, the group directory and user imports stay on Rails.
+request. Browser sessions and user imports stay on Rails.
 
 - For [account forms](#administrator-user-forms), add `USER_WRITE_MODE` and
   the `CREATE_USER_FORM` and `UPDATE_USER_FORM` grants. These operations
@@ -2431,7 +2452,7 @@ Enable `REDMINE_PYTHON_CORE_GROUP_MODE` for the standalone group pages. Use a tr
 
 Enable `REDMINE_PYTHON_CORE_GROUP_WRITE_MODE` for the same credential to create, change and delete ordinary groups. The **General** tab exposes supported group custom fields to administrators, including private values, and allows a two-factor requirement when the site policy permits it. Use **Users** to find active accounts by name, login or email. Review the selected logins before removing access. Group deletion and user removal require the localized confirmation word shown on the form. Removing a member preserves direct grants and grants from other groups.
 
-Enable `REDMINE_PYTHON_CORE_MEMBERSHIP_MODE` to see the **Projects** tab and `REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE` to assign roles on active projects. Choose **Add projects or roles** to extend existing assignments across several projects. Edit inherited roles at their source. Built-in groups support project assignments only. Forms require same-origin requests and the current revision. A 409 response means the group changed while the form was open. Reload it before retrying. These pages use the standalone credential and transaction checks on plugin-free SQLite. Rails continues to serve the default browser session and plugin routes.
+Enable `REDMINE_PYTHON_CORE_MEMBERSHIP_MODE` to see the **Projects** tab and `REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE` to assign roles on active projects. Choose **Add projects or roles** to extend existing assignments across several projects. Edit inherited roles at their source. Built-in groups support project assignments only. Forms require same-origin requests and the current revision. A 409 response means the group changed while the form was open. Reload it before retrying. These pages use the standalone credential and transaction checks on plugin-free SQLite, PostgreSQL and MySQL. Rails continues to serve the default browser session and plugin routes.
 
 ### Group writes
 
