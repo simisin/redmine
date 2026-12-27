@@ -122,6 +122,46 @@ class ServerTest(unittest.TestCase):
                 with self.subTest(engine=engine, socket=socket), self.assertRaisesRegex(ValueError, "overlaps"):
                     _binding(config, root, "a" * 64)
 
+    def test_repeated_numbered_arguments_preserve_order_and_trailing_limit(self):
+        sql = "SELECT ?1,?2,?1,? LIMIT ?"
+        self.assertEqual(server._numbered(sql, ("?2", 2, 3, 4)), ("SELECT ?,?,?,? LIMIT ?", ("?2", 2, "?2", 3, 4)))
+        for invalid in ("SELECT ?0", "SELECT ?2", "SELECT ?1,?"):
+            with self.assertRaises(ValueError):
+                server._numbered(invalid, (1,))
+        with self.assertRaises(ValueError):
+            server._numbered("SELECT ?1", (1, 2))
+
+    def test_schedule_checks_encoded_size_before_changing_project_status(self):
+        from python_core_project_jobs import Deletion
+
+        db = server.Writer(MagicMock(), "postgresql", True, WriteOperation.SCHEDULE_PROJECT)
+        caller, tree = MagicMock(admin=True), MagicMock()
+        tree.rows = {7: dict(id=7, lft=1, parent_id=None, identifier="root", created_on=None, status=1, name="Root")}
+        tree.subtree.return_value = [tree.rows[7]]
+        with patch("python_core_project_jobs.ProjectContent"), patch.object(db, "execute") as execute:
+            execute.return_value.rowcount = 1
+            plan = Deletion(db, tree, [7], caller, None)
+            plan.trees = {7: "雪" * 21845 + "x"}
+            with self.assertRaisesRegex(ValueError, "server queue limit"):
+                plan.schedule(db, caller, "2026-01-01", None)
+            execute.assert_not_called()
+            plan.trees = {7: "雪" * 21845}
+            plan.schedule(db, caller, "2026-01-01", None)
+            self.assertEqual(2, execute.call_count)
+
+    def test_project_removal_savepoint_is_worker_only(self):
+        worker = server.Writer(MagicMock(), "mysql", False, WriteOperation.DELETE_PROJECT)
+        service = server.Writer(MagicMock(), "mysql", True, WriteOperation.SCHEDULE_PROJECT)
+        for verb in ("SAVEPOINT", "ROLLBACK TO", "RELEASE SAVEPOINT"):
+            sql = verb + " project_removal"
+            worker.execute(sql)
+            with self.assertRaises(ValueError):
+                worker.execute(verb + " other")
+            with self.assertRaises(ValueError):
+                service.execute(sql)
+        with self.assertRaises(ValueError):
+            service.execute("DELETE FROM projects WHERE id=?", (1,))
+
     def test_bound_named_parameters_and_returning(self):
         db = MagicMock()
         cursor = db.cursor.return_value.__enter__.return_value
@@ -139,7 +179,7 @@ class ServerTest(unittest.TestCase):
     def test_disabled_and_busy_writes_leave_no_transaction(self, connect):
         config = server.ServerDatabase("postgresql", Path("/private/socket"), "redmine", "reader")
         for target, operation in ((config, WriteOperation.CREATE_PROJECT),
-                                  (replace(config, writer="writer"), WriteOperation.DELETE_PROJECT)):
+                                  (replace(config, writer="writer"), WriteOperation.COPY_PROJECT)):
             with self.assertRaises(ValueError), server.server_snapshot(target, False, operation):
                 self.fail("A disabled operation must never enter the transaction")
         connect.assert_not_called()
@@ -237,6 +277,17 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     response = await client.delete(path)
                     self.assertEqual(response.status_code, 405)
                     self.assertEqual(response.headers["allow"], expected)
+
+    async def test_project_delete_requires_both_modes_for_the_same_credential(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        for write, delete, status in (("off", "oauth", 405), ("oauth", "off", 405),
+                                      ("oauth+api-key", "oauth", 403), ("oauth", "oauth+api-key", 403)):
+            app = PythonCore(config, "redmine.example", project_write_mode=write, project_delete_mode=delete)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://redmine.example") as client:
+                with patch.object(server, "_open") as connect:
+                    response = await client.delete("/projects/1.json", headers={"X-Redmine-API-Key": "key"})
+                    self.assertEqual(response.status_code, status)
+                    connect.assert_not_called()
 
     async def test_unavailable_server_and_rejected_routes(self):
         with patch.dict(os.environ, ENV, clear=True):

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Inventory dependent rows before removing a project tree in a single SQLite transaction."""
+"""Inventory dependent rows before removing a project tree in a single transaction."""
 
 import hashlib
 import re
+from collections import Counter
 
 from python_core_custom_attachments import custom_file_filter
+from python_core_server import Reader
 
 DIRECT = (
     "issues", "versions", "time_entries", "enumerations", "queries", "documents", "news", "issue_categories",
@@ -20,6 +22,14 @@ INDIRECT = (
 LEGACY = {"custom_fields_projects", "projects_trackers", "enabled_modules", "members", "member_roles", "wikis"}
 PROTECTED = {"git_host_change_request_issue_link_commands", "git_host_change_request_issue_links", "git_host_connections"}
 MAX_RECORDS = 32768
+# These Rails join tables have no synthetic primary key on either server.
+JOIN_KEYS = {
+    "changeset_parents": ("changeset_id", "parent_id"),
+    "changesets_issues": ("changeset_id", "issue_id"),
+    "custom_fields_projects": ("custom_field_id", "project_id"),
+    "projects_trackers": ("project_id", "tracker_id"),
+    "queries_roles": ("query_id", "role_id"),
+}
 
 
 class RemovalRejected(ValueError):
@@ -113,13 +123,26 @@ def _schema_guard(db, blockers, repos):
         "python_project_deletions", "python_file_notifications", "python_content_notifications",
         "python_webhook_deliveries", "python_wiki_notifications", "python_forum_notifications",
     }
-    tables = db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' LIMIT 513").fetchall()
+    if isinstance(db, Reader) and db.engine == "postgresql":
+        # information_schema hides new tables that lack a grant to this role.
+        tables = db.execute("""
+            SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+            WHERE c.relnamespace='public'::regnamespace AND c.relkind='r'
+              AND NOT a.attisdropped AND lower(a.attname) IN ('project_id','repository_id') LIMIT 513
+        """).fetchall()
+    elif isinstance(db, Reader):
+        tables = db.execute("""
+            SELECT table_name,column_name FROM information_schema.columns
+            WHERE table_schema=DATABASE() AND LOWER(column_name) IN ('project_id','repository_id') LIMIT 513
+        """).fetchall()
+    else:
+        tables = db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' LIMIT 513").fetchall()
     if len(tables) > 512:
         raise ValueError("Too many tables")
     for name, ddl in tables:
         if name not in known and re.search(r"\bproject_id\b", ddl or "", re.I):
             raise ValueError("Unsupported project table")
-        if name.startswith("git_host_") and re.search(r"\brepository_id\b", ddl or "", re.I):
+        if name.lower().startswith("git_host_") and re.search(r"\brepository_id\b", ddl or "", re.I):
             # Restrict dynamic table identifiers to the installed Git integration schema.
             if not re.fullmatch(r"git_host_[a-z_]+", name):
                 raise ValueError("Unsupported repository table")
@@ -130,6 +153,29 @@ def _batches(rows):
     for start in range(0, len(rows), 256):
         batch = rows[start:start + 256]
         yield ",".join("?" for _ in batch), batch
+
+
+def _key_columns(db, table):
+    if isinstance(db, Reader):
+        return JOIN_KEYS.get(table, ("id",))
+    return ("rowid",)
+
+
+def _remove_rows(db, table, rows):
+    columns = _key_columns(db, table)
+    if len(columns) == 1:
+        for marks, batch in _batches(rows):
+            if db.execute(f"DELETE FROM {table} WHERE {columns[0]} IN ({marks})", batch).rowcount != len(batch):
+                raise RemovalRejected("Incomplete project deletion")
+        return
+    # A changeset parent pair may occur more than once. Keep identical keys
+    # in the same batch and check the number of rows, including duplicates.
+    counts = Counter(rows)
+    for _, batch in _batches(list(counts)):
+        pairs = ",".join("(?,?)" for _ in batch)
+        sql = f"DELETE FROM {table} WHERE ({','.join(columns)}) IN ({pairs})"
+        if db.execute(sql, tuple(v for pair in batch for v in pair)).rowcount != sum(counts[p] for p in batch):
+            raise RemovalRejected("Incomplete join deletion")
 
 
 class ProjectContent:
@@ -162,7 +208,10 @@ class ProjectContent:
         inventory.extend((table, where, True) for table, where in references.items())
         for table, where, external in inventory:
             columns = "id,default_version_id" if external and table == "projects" else "*"
-            query = f"SELECT rowid,{columns} FROM {table} WHERE {where} ORDER BY rowid"
+            keys = _key_columns(db, table)
+            if keys == ("rowid",):
+                columns = "rowid," + columns
+            query = f"SELECT {columns} FROM {table} WHERE {where} ORDER BY {','.join(keys)}"
             found = []
             for row in db.execute(query, ids):
                 remaining -= 1
@@ -173,13 +222,19 @@ class ProjectContent:
                 ):
                     raise ValueError("Legacy job cannot remove project content")
                 digest.update(repr((table, external, tuple(row))).encode())
-                found.append(row[0])
+                if keys == ("rowid",):
+                    found.append(row[0])
+                elif len(keys) == 1:
+                    found.append(row["id"])
+                else:
+                    found.append(tuple(row[k] for k in keys))
             (self.references if external else self.removals)[table] = found
         # Rails resolves subscriptions after commit, when projects_webhooks links
         # have gone. Retire outstanding standalone deliveries with the project.
         # Delivery state may advance independently of the approved content.
         self.pending_hooks = []
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='python_webhook_deliveries'").fetchone():
+        if isinstance(db, Reader) or db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='python_webhook_deliveries'").fetchone():
             self.pending_hooks = [row[0] for row in db.execute(f"""
                 SELECT id FROM python_webhook_deliveries
                 WHERE state='pending' AND project_id IN ({marks}) ORDER BY id LIMIT ?
@@ -205,10 +260,9 @@ class ProjectContent:
             change = ("default_version_id=NULL" if table == "projects"
                       else "fixed_version_id=NULL,lock_version=lock_version+1")
             for marks, batch in _batches(rows):
-                changed = db.execute(f"UPDATE {table} SET {change} WHERE rowid IN ({marks})", batch)
+                key, = _key_columns(db, table)
+                changed = db.execute(f"UPDATE {table} SET {change} WHERE {key} IN ({marks})", batch)
                 if changed.rowcount != len(batch):
                     raise RemovalRejected("Incomplete version detachment")
         for table, rows in self.removals.items():
-            for marks, batch in _batches(rows):
-                if db.execute(f"DELETE FROM {table} WHERE rowid IN ({marks})", batch).rowcount != len(batch):
-                    raise RemovalRejected("Incomplete project deletion")
+            _remove_rows(db, table, rows)
