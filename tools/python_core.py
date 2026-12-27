@@ -187,7 +187,8 @@ class PythonCore:
             if browser_mode != "off":
                 raise ValueError("Server mode supports REST reads and selected REST writes only")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
-            writes = (project_write_mode, issue_write_mode, issue_update_mode, time_entry_write_mode, *transfers)
+            writes = (project_write_mode, project_delete_mode, issue_write_mode, issue_update_mode,
+                      issue_delete_mode, time_entry_write_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
             if files is None and any(mode != "off" for mode in transfers):
@@ -938,9 +939,10 @@ class PythonCore:
         if browser_content:
             allowed = tuple(verb for verb in allowed if verb in ("GET", "HEAD", "POST"))
         if server:
-            if project or action or (linked and reader is read_issues):
+            if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (binary or time_entry or time_issue or (linked and reader is self.attachment_reader)
+            elif not (project or binary or time_entry or time_issue or (linked and reader is read_issues)
+                      or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")
         if method not in allowed:
@@ -1111,6 +1113,8 @@ class PythonCore:
                 elif watcher:
                     mode = self.watcher_mode
                 elif resource_write:
+                    if server and project and method == "DELETE" and not _accepts(self.project_delete_mode, header):
+                        return await respond(403)
                     mode = write_mode
                 elif project:
                     mode = self.project_mode

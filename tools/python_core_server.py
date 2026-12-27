@@ -110,6 +110,26 @@ class Result:
         return list(self.iterator)
 
 
+def _numbered(sql, args):
+    """Expand SQLite's repeated positional binds without interpolating values."""
+    positions = []
+    last = 0
+
+    def placeholder(match):
+        nonlocal last
+        index = int(match[1]) if match[1] else last + 1
+        if not 1 <= index <= len(args):
+            raise ValueError("Invalid numbered argument")
+        last = max(last, index)
+        positions.append(index - 1)
+        return "?"
+
+    sql = re.sub(r"\?([0-9]*)", placeholder, sql)
+    if last != len(args):
+        raise ValueError("Unused numbered argument")
+    return sql, tuple(args[i] for i in positions)
+
+
 class Reader:
     def __init__(self, connection, engine, token_use):
         self.connection = connection
@@ -127,6 +147,8 @@ class Reader:
         if isinstance(args, dict):
             args = tuple(args[name] for name in NAMED_BIND.findall(sql))
             sql = NAMED_BIND.sub("?", sql)
+        elif re.search(r"\?[0-9]", sql):
+            sql, args = _numbered(sql, args)
         if ";" in sql or sql.count("?") != len(args) or time.monotonic() > self.deadline:
             raise ValueError("Invalid or expired query")
         # All SQL templates are internal. User values go only through driver bindings.
@@ -150,7 +172,8 @@ SERVER_OPERATIONS = {
     "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "UPDATE_ISSUE_WITH_TIME",
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",
     "UPLOAD", "UPDATE_ATTACHMENT", "DELETE_ATTACHMENT", "CLEAN_ATTACHMENT", "DOWNLOAD",
-    "CREATE_FILES", "DELIVER_FILES",
+    "CREATE_FILES", "DELIVER_FILES", "COPY_ISSUE", "DELETE_ISSUE",
+    "SCHEDULE_PROJECT", "DELETE_PROJECT", "DELIVER_PROJECT",
     "DELIVER_ISSUES", "DELIVER_ISSUE_UPDATES", "DELIVER_WEBHOOK",
 }
 
@@ -158,6 +181,7 @@ SERVER_OPERATIONS = {
 class Writer(Reader):
     def __init__(self, connection, engine, token_use, operation):
         super().__init__(connection, engine, token_use)
+        self.removal = operation.name == "DELETE_PROJECT"
         self.permissions = operation.value
         self.storage_verified = False
 
@@ -171,6 +195,9 @@ class Writer(Reader):
         sql = sql.strip()
         if sql.startswith("SELECT ") or sql == TOKEN_UPDATE:
             return super().execute(sql, args)
+        if self.removal and sql in ("SAVEPOINT project_removal", "ROLLBACK TO project_removal",
+                                    "RELEASE SAVEPOINT project_removal"):
+            return self._run(sql, args)
         returning = False
         if match := re.match(r"INSERT INTO ([a-z_]+)\s*\(", sql):
             table = match[1]

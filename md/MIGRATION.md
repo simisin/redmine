@@ -216,8 +216,9 @@ database session lock before opening a repeatable-read snapshot. This
 serializes tree and board capacity checks across Python processes. Rails
 does not acquire this lock. A busy writer returns 503. Check persisted
 state before retrying an interrupted request. Supply the last observed
-`lock_version` when editing issues to detect stale updates. Project and issue deletes and issue
-copy remain unavailable. File operations and inline time logging need separate switches.
+`lock_version` when editing issues to detect stale updates. See the
+[issue copy and deletion controls](#direct-issue-copies-and-deletions)
+before extending privileges. File operations and inline time logging need separate switches.
 
 1. Back up the original database and files. Set the socket, database,
    engine and reader as described above. With the server offline to
@@ -268,6 +269,65 @@ Rails comparison command above. Tests use committed fixtures and replace
 SMTP and webhook transport with local mocks. Keep the original backup
 separate. The offline Rails importer expects an unmodified Rails schema
 without these extra queue tables.
+
+## Direct issue copies and deletions
+
+Use only an isolated server copy with the exclusive writer and HTTPS
+controls above. Run `python3 tools/python_core_server_queues.py init` again
+as the offline provisioning account to add the project job and notification
+tables. Reapply the intended grants after creating the tables. The service
+and worker must see the complete application schema, including any new
+tables. Use database-wide SELECT on the dedicated MySQL test database for
+dependency checks. Neither runtime role needs DDL.
+
+- With `ISSUE_WRITE_MODE` and the `COPY_ISSUE` grants, use the existing
+  [copy options](#copying-issues) on the JSON or XML creation endpoints.
+  Copying ordinary attachments also requires attachment write mode and
+  [bound storage](#direct-time-entries-and-file-transfers). Copies share
+  verified file bytes and get distinct attachment records.
+- Set `REDMINE_PYTHON_CORE_ISSUE_DELETE_MODE` to `oauth` or
+  `oauth+api-key` and grant `DELETE_ISSUE` for [issue deletion](#issue-deletion).
+  This switch defaults to `off`. A successful DELETE immediately removes
+  the selected issues and descendants. Check time reassignment or retention
+  before submission. Use the webhook worker for eligible deletion events.
+- For direct project REST deletion, both `PROJECT_WRITE_MODE` and
+  `PROJECT_DELETE_MODE` must accept the same credential. Leave the latter
+  off unless scheduling is intended. Grant `SCHEDULE_PROJECT` to the
+  service. Keep `DELETE_PROJECT` and `DELIVER_PROJECT` on separate worker
+  accounts. Grant the appropriate attachment permissions and
+  `CLEAN_ATTACHMENT` for verified file removals. Enable attachment writes
+  for the scheduling credential if the tree contains files.
+
+An empty DELETE to `/projects/{key}.json` or `/projects/{key}.xml` returns
+204 after scheduling. Status 10 marks the affected tree. Keep the REST API
+enabled and use the worker commands below with the same socket and database.
+Omit `--files` only for trees without attachments.
+
+```sh
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_removal python3 tools/python_core_server_queues.py delete-project \
+  --files "$REDMINE_PYTHON_CORE_FILES"
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_mail python3 tools/python_core_server_queues.py project-mail --smtp-port 2525
+```
+
+The worker rechecks the actor, tree, dependent rows and disk inventory.
+Changed or unsupported data leaves the job pending. A rejected removal
+rolls back to a savepoint and records a failure notice. Confirm the cause
+before retrying the latest failed job with the scheduling role. For example,
+run the following for job 42 and then process the queue again.
+
+```sh
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_writer python3 tools/python_core_server_queues.py retry-project \
+  --job-id 42 --files "$REDMINE_PYTHON_CORE_FILES"
+```
+
+Check the [dependency restrictions and outcomes](#optional-deletion-queue).
+The serialized project tree must fit in 65,535 UTF-8 bytes for scheduling.
+Server query limits also apply, including 4,096 rows and 8 MiB per result.
+Keep larger trees, browser operations and plugin callbacks on Rails.
+For the disposable integration suite only, set `REDMINE_SERVER_TEST_WORKER`
+to a third account with the removal, cleanup, retry and project mail grants.
+The fixture owner needs permission to create and drop a test constraint
+table. Start with empty queues and a distinct bound root per database.
 
 ## Direct time entries and file transfers
 
@@ -2276,7 +2336,7 @@ Successful updates and actions return 204. Keep production traffic, watched modu
 
 On a disposable copy only, run `python3 tools/python_core_project_jobs.py init "$DATABASE"` with an absolute canonical SQLite path. Run it again when upgrading the original queue. It creates or upgrades `python_project_deletions` and adds `python_project_notifications`. Old pending jobs remain limited to empty project trees. Keep this copy separate from Rails workers and protect the database like the original Redmine data. The queues include project names, recipient addresses and the request peer IP when available.
 
-For optional HTML deletion, enable `REDMINE_PYTHON_CORE_PROJECT_DELETE_MODE` and project writes for the same credentials. The HTML switch defaults to `off` and leaves API deletion unchanged. Use a trusted HTTPS gateway that rate limits attempts and excludes request bodies and credentials from logs. Use disposable local accounts with a current password. Expired passwords and required changes block the form. External authentication and session-based sudo remain on Rails.
+For optional SQLite HTML deletion, enable `REDMINE_PYTHON_CORE_PROJECT_DELETE_MODE` and project writes for the same credentials. The HTML switch defaults to `off` and leaves SQLite API deletion unchanged. [Direct server REST deletion](#direct-issue-copies-and-deletions) requires both switches. Use a trusted HTTPS gateway that rate limits attempts and excludes request bodies and credentials from logs. Use disposable local accounts with a current password. Expired passwords and required changes block the form. External authentication and session-based sudo remain on Rails.
 
 Open **Delete** from the administrator list or **Delete project** on a visible leaf with `delete_project`. Review `/projects/:key/destroy`, type the project identifier and enter the current password. Administrators can also select multiple projects on the current list page and review `/projects/bulk_destroy`. Enter `Yes` and the password to confirm. Each submission checks the origin, actor, project hierarchy and content again. A 409 requires a fresh review. A redirect only confirms scheduling.
 

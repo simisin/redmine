@@ -448,6 +448,189 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct copy preserves links and shared files through issue subtree deletion' do
+    enable_files
+    @remove = true
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    original = Issue.generate!(:project => project, :tracker_id => 1, :author => user)
+    Issue.generate!(:parent_issue_id => original.id, :project => project, :tracker_id => 1, :author => user)
+    file = stage_file(user, 'copy.txt', 'Keep the original')
+    assert_save 204, 'PATCH', "/issues/#{original.id}.json", :issue => {:uploads => [{:token => file.token}]}
+    path = "/projects/#{project.id}/issues.json?copy_from=#{original.id}&copy_subtasks=1&link_copy=1"
+    attrs = {:issue => {:subject => 'Duplicate'}}
+    with_settings(:copy_attachments_on_issue_copy => 'ask', :link_copied_issue => 'ask') do
+      post path, :headers => @headers, :params => attrs, :as => :json
+      assert_response :created
+      reference = Issue.find(response.parsed_body['issue']['id'])
+      assert_equal 1, reference.children.count
+      assert_save 201, 'POST', "#{path}&copy_attachments=1", attrs
+      copy = project.issues.where(:subject => 'Duplicate').order(:id).last
+      assert_not_equal reference.id, copy.id
+      fields = %w[subject author_id tracker_id project_id status_id priority_id]
+      assert_equal reference.attributes.slice(*fields), copy.attributes.slice(*fields)
+      assert_equal reference.children.pluck(:subject), copy.children.pluck(:subject)
+      assert IssueRelation.exists?(:issue_from_id => original.id, :issue_to_id => copy.id, :relation_type => 'copied_to')
+      assert_equal file.disk_filename, copy.attachments.first.disk_filename
+      child = copy.children.first
+      assert_save 201, 'POST', "/issues/#{child.id}/time_entries.json", :time_entry => {:activity_id => 9, :hours => '1:30'}
+      logged = child.time_entries.first
+      remove = "/issues/#{copy.id}.xml?todo=reassign&reassign_to_id="
+      assert_save 406, 'DELETE', "#{remove}#{child.id}"
+      assert_equal child.id, logged.reload.issue_id
+      assert_save 204, 'DELETE', "#{remove}#{original.id}"
+      assert_equal original.id, logged.reload.issue_id
+      assert_not Issue.exists?(child.id)
+      assert_not IssueRelation.exists?(:issue_to_id => copy.id)
+      assert_equal 'Keep the original', File.binread(stored_path(file))
+      assert_save 404, 'DELETE', "/issues/#{copy.id}.json"
+      assert_save 204, 'DELETE', "/issues/#{original.id}.json"
+      assert_not TimeEntry.exists?(logged.id)
+      assert_not File.exist?(stored_path(file))
+    end
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct issue deletion rejects unauthorized selection and retains nullified hours' do
+    skip 'Requires a writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @remove = true
+    @time = true
+    Setting.notified_events = []
+    user = User.generate!(:language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :log_time])
+    User.add_to_project(user, project, role)
+    first, second = Array.new(2) {Issue.generate!(:project => project, :tracker_id => 1)}
+    assert_save 201, 'POST', "/issues/#{first.id}/time_entries.json", :time_entry => {:activity_id => 9, :hours => 2}
+    entry = first.time_entries.first
+    url = "/issues.json?ids[]=#{first.id}&ids[]=#{second.id}&todo=nullify"
+    assert_save 403, 'DELETE', url
+    assert_equal 2, project.issues.count
+    role.add_permission! :delete_issues
+    with_settings(:timelog_required_fields => []) do
+      assert_save 204, 'DELETE', url
+    end
+    assert_nil entry.reload.issue_id
+    assert_equal project.id, entry.project_id
+    assert_empty project.issues.reload
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct project deletion revalidates the tree and retries after a constraint failure' do
+    skip 'Requires a separate project worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    enable_files
+    @remove = true
+    db = ActiveRecord::Base.connection
+    assert_equal 0, db.select_value('SELECT COUNT(*) FROM python_project_deletions WHERE completed_on IS NULL')
+    admin = User.generate!(:admin => true, :language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    parent = Project.generate!
+    child = Project.generate_with_parent!(parent)
+    outside = Project.generate!
+    version = Version.generate!(:project => child, :sharing => 'system')
+    outside.update_column(:default_version_id, version.id)
+    retained = Issue.generate!(:project => outside)
+    retained.update_column(:fixed_version_id, version.id)
+    issue = Issue.generate!(:project => child)
+    time = TimeEntry.generate!(:issue => issue)
+    query = IssueQuery.generate!(:project => child, :visibility => Query::VISIBILITY_ROLES, :roles => [Role.find(1)])
+    repo = Repository::Git.create!(:project => child, :identifier => 'local', :url => '/tmp/local.git')
+    change = Changeset.generate!(:repository => repo, :issues => [issue])
+    file = stage_file(admin, 'remove.txt', 'Project file')
+    assert_save 204, 'PATCH', "/issues/#{issue.id}.json", :issue => {:uploads => [{:token => file.token}]}
+    path = "/projects/#{parent.identifier}.json"
+    guard = "test_deletion_guard_#{issue.id}"
+    db.execute("CREATE TABLE #{guard} (project_id INTEGER NOT NULL)")
+    created = true
+    assert_save 503, 'DELETE', path
+    assert_equal 1, parent.reload.status
+    db.drop_table(guard)
+    created = false
+    assert_save 204, 'DELETE', path
+    assert_equal [10, 10], [parent.reload.status, child.reload.status]
+    job = db.select_value("SELECT id FROM python_project_deletions WHERE project_id=#{parent.id} AND completed_on IS NULL")
+    assert job
+    admin.update_column(:admin, false)
+    assert_equal ['denied'], native([], @headers, :method => 'PROJECT_JOB')
+    admin.update_column(:admin, true)
+    previous = issue.reload.subject
+    issue.update_column(:subject, 'Changed after scheduling')
+    assert_equal ['changed'], native([], @headers, :method => 'PROJECT_JOB')
+    assert_nil db.select_value("SELECT outcome FROM python_project_deletions WHERE id=#{job}")
+    issue.update_column(:subject, previous)
+    db.execute("CREATE TABLE #{guard} (linked INTEGER NOT NULL, FOREIGN KEY (linked) REFERENCES issues(id))")
+    created = true
+    db.execute("INSERT INTO #{guard} (linked) VALUES (#{issue.id})")
+    assert_equal ['failed'], native([], @headers, :method => 'PROJECT_JOB')
+    assert_equal 'mail_destroy_project_failed', db.select_value("SELECT outcome FROM python_project_deletions WHERE id=#{job}")
+    assert_equal version.id, outside.reload.default_version_id
+    assert_equal version.id, retained.reload.fixed_version_id
+    assert_equal [issue.id], change.reload.issue_ids
+    assert_equal [1], query.reload.role_ids
+    assert_equal 'Project file', File.binread(stored_path(file))
+    db.drop_table(guard)
+    created = false
+    assert_equal ['queued'], native([], @headers, :method => 'PROJECT_RETRY', :payload => job)
+    assert_equal ['completed'], native([], @headers, :method => 'PROJECT_JOB')
+    assert_equal ['empty'], native([], @headers, :method => 'PROJECT_JOB')
+    assert_not Project.exists?(:id => [child.id, parent.id])
+    assert_not Issue.exists?(issue.id)
+    assert_not TimeEntry.exists?(time.id)
+    assert_not Attachment.exists?(file.id)
+    assert_not File.exist?(stored_path(file))
+    assert_not Changeset.exists?(change.id)
+    assert_not IssueQuery.exists?(query.id)
+    assert_nil retained.reload.fixed_version_id
+    assert_nil outside.reload.default_version_id
+    assert_equal [true, true, false, 2], native([], @headers, :method => 'PROJECT_MAIL')
+  ensure
+    db.drop_table(guard) if created
+    https!(false)
+    Project.find_by(:id => parent.id)&.destroy! if parent
+    outside&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct issue deletion delivers issue and time snapshots to eligible subscribers' do
+    skip 'Requires a writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @remove = true
+    Setting.notified_events = []
+    admin = User.generate!(:admin => true, :language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    issue = Issue.generate!(:project => project, :tracker_id => 1)
+    TimeEntry.generate!(:issue => issue, :user => admin)
+    hook = Webhook.new(:user => admin, :events => %w[issue.deleted time_entry.deleted], :active => true,
+                       :url => 'https://receiver.example/delete')
+    hook.save!(:validate => false)
+    hook.projects << project
+    with_settings(:webhooks_enabled => '1') do
+      assert_save 204, 'DELETE', "/issues/#{issue.id}.json"
+      assert_equal 2, queued('python_webhook_deliveries', 'webhook_id', hook.id, admin.id)
+      assert_equal ['sent', 'sent', 'empty', 2], native([], @headers, :method => 'DELETE_EVENTS')
+      assert_equal 0, queued('python_webhook_deliveries', 'webhook_id', hook.id, admin.id)
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    project&.reload&.destroy!
+    admin&.destroy!
+  end
+
   private
 
   def enable_files
@@ -536,11 +719,17 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
+    if @remove
+      %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+    end
     if method != 'GET' || @time
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
+    end
+    if method.start_with?('PROJECT_')
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WORKER')
     end
     output, error, status = Open3.capture3(
       settings, ENV.fetch('REDMINE_SERVER_TEST_PYTHON'), '-I', '-B', '-c', script, Rails.root.join('tools').to_s,
@@ -563,6 +752,32 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               import python_catalog
               python_catalog.MAX_BODY = 1
           app = create_app()
+          if method in ("PROJECT_JOB", "PROJECT_RETRY"):
+              from python_core_project_jobs import DeletionFailed, retry_failed, run_next
+              from python_core_projects import ProjectUnavailable
+              try:
+                  if method == "PROJECT_RETRY":
+                      retry_failed(app.database, payload, app.files)
+                      result = "queued"
+                  else:
+                      result = "completed" if run_next(app.database, app.files) else "empty"
+              except ProjectUnavailable:
+                  result = "denied"
+              except DeletionFailed:
+                  result = "failed"
+              except ValueError as error:
+                  if str(error) != "Scheduled project content changed":
+                      raise
+                  result = "changed"
+              print(json.dumps([result]))
+              return
+          if method == "PROJECT_MAIL":
+              from unittest.mock import patch
+              from python_core_project_mail import deliver_next
+              with patch("smtplib.SMTP") as relay:
+                  outcomes = [deliver_next(app.database, 1234) for _ in range(3)]
+                  print(json.dumps([*outcomes, relay.return_value.send_message.call_count]))
+              return
           if method == "DEFER_DELETE":
               import python_core_storage
               def unavailable(*args):
@@ -573,11 +788,15 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               from python_core_storage import clean_one
               print(json.dumps([clean_one(app.database, app.files) for _ in range(2)]))
               return
-          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL"):
+          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL", "DELETE_EVENTS"):
               from unittest.mock import patch
               from python_core_issue_mail import queue, updates
               from python_core_webhooks import deliver_next
               with patch("smtplib.SMTP") as relay, patch("python_core_webhook_http.post", return_value="sent") as post:
+                  if method == "DELETE_EVENTS":
+                      outcomes = [deliver_next(app.database, None) for _ in range(3)]
+                      print(json.dumps([*outcomes, post.call_count]))
+                      return
                   if method == "FILE_MAIL":
                       import python_core_file_mail
                       print(json.dumps([python_core_file_mail.deliver_next(app.database, 1234)]))

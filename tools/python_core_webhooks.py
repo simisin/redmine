@@ -341,10 +341,10 @@ def _deleted_visible(db, project, hook, item):
         return False
     access = project_access(db, caller=Caller(hook, None), project_id=pid)
     visible, args = access.visible()
-    original = (pid, item["tracker"]["id"], item["is_private"],
+    original = (pid, item["tracker"]["id"], bool(item["is_private"]),
                 item.get("author", {}).get("id"), item.get("assigned_to", {}).get("id"))
     if not db.execute(f"""
-        SELECT 1 FROM (SELECT ? AS project_id,? AS tracker_id,? AS is_private,? AS author_id,? AS assigned_to_id) i
+        SELECT 1 FROM (SELECT ? AS project_id,? AS tracker_id,? AS is_private,? + 0 AS author_id,? + 0 AS assigned_to_id) i
         WHERE {visible}
     """, (*original, *args)).fetchone():
         return False
@@ -355,11 +355,11 @@ def _deleted_visible(db, project, hook, item):
     if fields:
         count = db.execute(f"""
             SELECT count(*) FROM custom_fields f WHERE f.type='IssueCustomField' AND f.id IN ({_marks(fields)})
-            AND (f.is_for_all=1 OR f.id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
+            AND (f.is_for_all=TRUE OR f.id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
             AND f.id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
-            AND (? OR f.visible=1 OR f.id IN (SELECT custom_field_id FROM custom_fields_roles
+            AND (? OR f.visible=TRUE OR f.id IN (SELECT custom_field_id FROM custom_fields_roles
                                              WHERE role_id IN ({_marks(roles)})))
-        """, (*fields, pid, original[1], access.admin, *roles)).fetchone()[0]
+        """, (*fields, pid, original[1], bool(access.admin), *roles)).fetchone()[0]
         if count != len(fields):
             return False
     return True

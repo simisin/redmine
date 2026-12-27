@@ -64,14 +64,14 @@ def custom_values(db, source, *, caller=None):
         roles = project_access(db, caller=caller, project_id=pid).roles[pid]
         marks = ",".join("?" for _ in roles) or "NULL"
         hidden = {row[0] for row in _rows(db, f"""
-            SELECT f.id FROM custom_fields f WHERE f.type='IssueCustomField' AND f.visible=0
+            SELECT f.id FROM custom_fields f WHERE f.type='IssueCustomField' AND f.visible=FALSE
             AND NOT EXISTS (SELECT 1 FROM custom_fields_roles r WHERE r.custom_field_id=f.id
                             AND r.role_id IN ({marks}))
         """, tuple(r["id"] for r in roles), MAX_VALUES)}
     for fid, kind, multiple, value in _rows(db, """
         SELECT f.id,f.field_format,f.multiple,v.value FROM custom_fields f
         LEFT JOIN custom_values v ON v.custom_field_id=f.id AND v.customized_type='Issue' AND v.customized_id=?
-        WHERE f.type='IssueCustomField' AND (f.is_for_all=1 OR f.id IN
+        WHERE f.type='IssueCustomField' AND (f.is_for_all=TRUE OR f.id IN
             (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
         AND f.id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
         ORDER BY f.position,f.id,v.id
@@ -95,7 +95,7 @@ def watchers(db, source, caller):
         SELECT w.user_id FROM watchers w JOIN users u ON u.id=w.user_id
         WHERE w.watchable_type='Issue' AND w.watchable_id=? AND u.status=1 AND (? OR w.user_id=?)
         ORDER BY w.id
-    """, (source["id"], visible, caller.user["id"]), MAX_USERS)]
+    """, (source["id"], bool(visible), caller.user["id"]), MAX_USERS)]
 
 
 def _enabled(setting, option):

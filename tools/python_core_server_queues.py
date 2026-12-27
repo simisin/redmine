@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Provision or drain standalone issue and file queues on a dedicated server database."""
+"""Provision or drain standalone project, issue and file queues on a dedicated server database."""
 
 import argparse
 from contextlib import closing
 from pathlib import Path
 
 from python_catalog import ApiDisabled
+from python_core_projects import ProjectUnavailable
 from python_core_server import ServerDatabase, _open, configured_database
 
 
@@ -63,16 +64,39 @@ def initialize_queue_tables(config):
                 created_on {timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on {timestamp} NULL
             ){storage}
         """)
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS python_project_deletions (
+                id {identity} PRIMARY KEY, project_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+                as_admin BOOLEAN NOT NULL, tree_json TEXT NOT NULL, created_on {timestamp} NOT NULL,
+                completed_on {timestamp} NULL, outcome VARCHAR(80), content_digest CHAR(64) NOT NULL,
+                remote_ip VARCHAR(45), batch_id CHAR(32)
+            ){storage}
+        """)
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS python_project_notifications (
+                id {identity} PRIMARY KEY, job_id BIGINT NOT NULL, address_id BIGINT NOT NULL,
+                address TEXT NOT NULL, message_id VARCHAR(255) NOT NULL UNIQUE,
+                state VARCHAR(16) NOT NULL DEFAULT 'pending', sent_on {timestamp} NULL,
+                UNIQUE(job_id,address_id)
+            ){storage}
+        """)
         db.commit()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "bind", "clean-next", "files", "issue", "update", "webhook"))
+    parser.add_argument("command", choices=("init", "bind", "clean-next", "files", "issue", "update", "webhook",
+                                            "delete-project", "retry-project", "project-mail"))
+    parser.add_argument("--job-id", type=int)
     parser.add_argument("--files", type=Path)
     parser.add_argument("--smtp-port", type=int)
     parser.add_argument("--policy")
     args = parser.parse_args()
+    if args.command == "retry-project":
+        if not args.job_id or not 1 <= args.job_id < 2**63:
+            parser.error("Supply a positive --job-id to retry")
+    elif args.job_id is not None:
+        parser.error("--job-id requires retry-project")
     config = configured_database()
     if not isinstance(config, ServerDatabase):
         parser.error("A local PostgreSQL or MySQL database is required")
@@ -93,7 +117,17 @@ def main():
     if not config.writer:
         parser.error("Supply a dedicated queue worker account")
     try:
-        if args.command == "clean-next":
+        if args.command in ("delete-project", "retry-project"):
+            from python_core_project_jobs import DeletionFailed, retry_failed, run_next
+            if args.command == "retry-project":
+                retry_failed(config, args.job_id, args.files)
+                print("Queued")
+            else:
+                try:
+                    print("Completed" if run_next(config, args.files) else "Empty")
+                except DeletionFailed as error:
+                    parser.exit(1, f"Job {error} failed. Removal rolled back and failure recorded.\n")
+        elif args.command == "clean-next":
             from python_core_storage import clean_one
             print("Completed" if clean_one(config, args.files) else "Empty")
         elif args.command == "webhook":
@@ -108,13 +142,15 @@ def main():
         else:
             if not args.smtp_port or not 1 <= args.smtp_port <= 65535:
                 parser.error("Supply the local relay port")
-            if args.command == "files":
+            if args.command == "project-mail":
+                from python_core_project_mail import deliver_next
+            elif args.command == "files":
                 from python_core_file_mail import deliver_next
             else:
                 from python_core_issue_mail import queue, updates
                 deliver_next = (updates if args.command == "update" else queue).deliver_next
             print("Sent" if deliver_next(config, args.smtp_port) else "Empty")
-    except (ApiDisabled, OSError, KeyError, ValueError):
+    except (ApiDisabled, ProjectUnavailable, OSError, KeyError, ValueError):
         parser.exit(1, "Check the queue state and delivery service before retrying.\n")
 
 

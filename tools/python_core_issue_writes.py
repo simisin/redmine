@@ -20,6 +20,7 @@ from python_core_journals import auto_watchers
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission, query_parameters,
 )
+from python_core_server import Writer
 from python_core_storage import FileChanges
 from python_core_time_policy import local_day
 from python_core_watchers import MAX_USERS, eligible_watcher, insert_watcher
@@ -197,6 +198,8 @@ class Creation:
         field_files.bind(iid)
         tree.apply(iid)
         if attachments:
+            if isinstance(db, Writer):
+                self.storage.inventory(db, attachments)
             copying.bind_attachments(db, iid, attachments)
         _bind(db, uid, "Issue", iid, uploads)
         watchers = attrs.get("watcher_user_ids", [])

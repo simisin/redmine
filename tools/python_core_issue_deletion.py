@@ -155,7 +155,7 @@ def _remove_dependents(db, storage, ids, marks, retained):
     if remaining < 0:
         raise ValueError("Too many dependent records")
     for table, where in selectors.items():
-        count = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM {table} WHERE {where} LIMIT ?)",
+        count = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM {table} WHERE {where} LIMIT ?) AS dependents",
                            (*ids, remaining + 1)).fetchone()[0]
         if count > remaining:
             raise ValueError("Too many dependent records")
@@ -211,7 +211,8 @@ def prepare_deletion(db, caller, selection_ids):
     ids = tuple(sorted(covered))
     marks = ",".join(f"?{n}" for n in range(1, len(ids) + 1))
     count, hours = db.execute(f"""
-        SELECT count(*),total(hours) FROM (SELECT hours FROM time_entries WHERE issue_id IN ({marks}) LIMIT ?)
+        SELECT count(*),coalesce(sum(hours),0.0)
+        FROM (SELECT hours FROM time_entries WHERE issue_id IN ({marks}) LIMIT ?) AS logged
     """, (*ids, MAX_RECORDS + 1)).fetchone()
     if count > MAX_RECORDS:
         raise ValueError("Too many time entries")

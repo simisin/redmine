@@ -18,16 +18,17 @@ from python_core_time_policy import ZONES
 
 def enqueue(db, job):
     addresses = db.execute("""
-        SELECT MIN(id),address FROM email_addresses WHERE user_id=? AND (is_default=1 OR notify=1)
+        SELECT MIN(id),address FROM email_addresses WHERE user_id=? AND (is_default=TRUE OR notify=TRUE)
         GROUP BY address ORDER BY MIN(id) LIMIT ?
     """, (job["user_id"], MAX_ROWS + 1)).fetchall()
     if len(addresses) > MAX_ROWS:
         raise ValueError("Too many notification addresses")
-    inserted = db.executemany("""
-        INSERT INTO python_project_notifications(job_id,address_id,address,message_id) VALUES(?,?,?,?)
-    """, [(job["id"], aid, address, make_msgid(domain="redmine.local")) for aid, address in addresses])
-    if addresses and inserted.rowcount != len(addresses):
-        raise ValueError("Incomplete project notification queue")
+    for aid, address in addresses:
+        inserted = db.execute("""
+            INSERT INTO python_project_notifications(job_id,address_id,address,message_id) VALUES(?,?,?,?)
+        """, (job["id"], aid, address, make_msgid(domain="redmine.local")))
+        if inserted.rowcount != 1:
+            raise ValueError("Incomplete project notification queue")
 
 
 def mail_settings(db):
@@ -107,7 +108,7 @@ def _claim(path):
             LEFT JOIN users u ON u.id=j.user_id AND u.type='User' AND u.status=1
             LEFT JOIN user_preferences p ON p.user_id=u.id
             LEFT JOIN email_addresses e ON e.id=n.address_id AND e.user_id=u.id AND e.address=n.address
-                AND (e.is_default=1 OR e.notify=1)
+                AND (e.is_default=TRUE OR e.notify=TRUE)
             WHERE n.state='pending' AND j.completed_on IS NOT NULL ORDER BY n.id LIMIT 1
         """).fetchone()
         if not row:
@@ -121,7 +122,7 @@ def _claim(path):
 def _finish(path, nid, state):
     with _transaction(path) as db:
         result = db.execute("""
-            UPDATE python_project_notifications SET state=?,sent_on=CASE WHEN ?='sent' THEN datetime('now') END
+            UPDATE python_project_notifications SET state=?,sent_on=CASE WHEN ?='sent' THEN CURRENT_TIMESTAMP END
             WHERE id=? AND state='sending'
         """, (state, state, nid))
         if result.rowcount != 1:

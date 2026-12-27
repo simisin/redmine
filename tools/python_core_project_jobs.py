@@ -15,6 +15,7 @@ from python_core_project_content import ProjectContent, RemovalRejected
 from python_core_project_mail import deliver_next, enqueue
 from python_core_project_tree import ProjectTree, permitted
 from python_core_projects import ProjectUnavailable
+from python_core_server import MAX_VALUE, Writer
 from python_core_storage import FileChanges
 from python_project_route import _sqlite_file
 
@@ -81,6 +82,9 @@ class Deletion:
         # Keep single-project jobs compatible with installations awaiting the batch upgrade.
         column, value = (",batch_id", ",?") if batch else ("", "")
         for pid, fingerprint in self.trees.items():
+            # The worker must be able to read back the entire approved tree.
+            if isinstance(db, Writer) and len(fingerprint.encode()) > min(MAX_VALUE, 65535):
+                raise ValueError("Project tree exceeds the server queue limit")
             values = (pid, caller.uid, caller.admin, fingerprint, stamp, self.content.digest, remote_ip)
             inserted = db.execute(f"""
                 INSERT INTO python_project_deletions(
@@ -157,6 +161,7 @@ def retry_failed(path, job_id, files=None):
 
 
 def _remove(db, tree, plan, storage):
+    constraint_error = db.connection.IntegrityError if isinstance(db, Writer) else sqlite3.IntegrityError
     db.execute("SAVEPOINT project_removal")
     try:
         plan.content.remove(db)
@@ -169,15 +174,15 @@ def _remove(db, tree, plan, storage):
             raise RemovalRejected("Invalid remaining project hierarchy") from error
         if remaining.edges != tree.edges:
             raise RemovalRejected("Incomplete project hierarchy update")
-    except (sqlite3.IntegrityError, RemovalRejected):
-        # Keep the writer lock through failure notification. If SQLite already
+    except (constraint_error, RemovalRejected):
+        # Keep the writer lock through failure notification. If the database already
         # aborted the transaction, rollback fails and no outcome is recorded.
         db.execute("ROLLBACK TO project_removal")
         storage.jobs.clear()
         removed = False
     else:
         removed = True
-    db.execute("RELEASE project_removal")
+    db.execute("RELEASE SAVEPOINT project_removal")
     return removed
 
 

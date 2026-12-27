@@ -30,6 +30,9 @@ def custom_file_filter(db, values, args, *, model=None):
     # supplies its concrete Rails class for Principal and Enumeration records.
     expected = "?" if model else """(CASE v.customized_type WHEN 'Enumeration'
                                    THEN 'TimeEntryActivity' ELSE v.customized_type END || 'CustomField')"""
+    if not model and isinstance(db, Reader):
+        expected = """CONCAT(CASE v.customized_type WHEN 'Enumeration'
+                       THEN 'TimeEntryActivity' ELSE v.customized_type END, 'CustomField')"""
     missing_owner = "" if model else "OR v.customized_type IS NULL"
     if db.execute(f"""
         SELECT 1 FROM (SELECT * FROM custom_values WHERE {values}) v
