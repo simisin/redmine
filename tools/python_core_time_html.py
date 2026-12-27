@@ -64,7 +64,7 @@ def _count(size):
 
 
 def listing(db, access, pid, items, params, metadata, available, selected, saved, headings, *,
-            writable, queries, query_writes, session=None):
+            writable, queries, query_writes, actions_enabled=True, session=None):
     base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
     parts = [_start("Spent time", TIME_STYLE)]
     if session:
@@ -128,8 +128,9 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
     if not items:
         return page(parts + ["<p>No time entries on this page.</p>"])
     labels = [escape(title) for title in selected.values()]
-    parts.append('<form class="batch" method="get" action="/time_entries/context_menu">'
-                 '<div class="time-table" tabindex="0" role="region" aria-label="Time entries">'
+    if actions_enabled:
+        parts.append('<form class="batch" method="get" action="/time_entries/context_menu">')
+    parts.append('<div class="time-table" tabindex="0" role="region" aria-label="Time entries">'
                  '<table data-time-entries><thead><tr><th scope="col">Entry</th>')
     parts.extend(f'<th scope="col">{label}</th>' for label in labels)
     parts.append("</tr></thead><tbody>")
@@ -138,17 +139,20 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
             name, size, hours = headings[tid]
             parts.append(f'<tr class="group"><th scope="rowgroup" colspan="{len(labels)+1}">'
                          f'<span class="name">{escape(name)}</span> · {_count(size)} · {hours}</th></tr>')
-        parts.append(f'<tr class="time-entry" id="time-entry-{tid}"><td>'
-                     f'<input type="checkbox" data-actions="menu" name="ids[]" value="{tid}" aria-label="Select entry #{tid}">'
+        entry = f"#{tid}"
+        if actions_enabled:
+            entry = (f'<input type="checkbox" data-actions="menu" name="ids[]" value="{tid}" aria-label="Select entry #{tid}">'
                      f'<a class="open-menu" href="/time_entries/context_menu?ids%5B%5D={tid}" '
-                     f'aria-label="Actions for entry #{tid}">#{tid} ⋯</a></td>')
+                     f'aria-label="Actions for entry #{tid}">#{tid} ⋯</a>')
+        parts.append(f'<tr class="time-entry" id="time-entry-{tid}"><td>{entry}</td>')
         for label, value in zip(labels, values):
             parts.append(f'<td data-label="{label}">{escape(str(value))}</td>')
         parts.append("</tr>")
     nonce = secrets.token_urlsafe(24)
-    parts.append('</tbody></table></div><footer>'
-                 '<button type="submit" data-action="menu">Actions</button><output aria-live="polite"></output>'
-                 f'</footer></form><script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>')
+    parts.append('</tbody></table></div>')
+    if actions_enabled:
+        parts.append('<footer><button type="submit" data-action="menu">Actions</button><output aria-live="polite"></output>'
+                     f'</footer></form><script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>')
     if not saved:
         parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
     parts.append('</main></body></html>')

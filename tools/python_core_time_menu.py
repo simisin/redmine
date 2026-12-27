@@ -136,7 +136,7 @@ def _save(db, access, rows, attrs, language, storage, *, deleting=False, field_f
 
 
 def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries,
-              query_writes, files=None, submission=None, session=None):
+              query_writes, files=None, submission=None, session=None, actions_enabled=True):
     action = route["action"]
     if not action and not route["id"]:
         if route["suffix"] == "/new" or method == "POST":
@@ -148,7 +148,7 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
         if (route["suffix"] or "").startswith("/report"):
             return time_report(path, route, query, language, credential, session)
         return time_list(path, route, query, language, credential, host=host, writable=writable,
-                         queries=queries, query_writes=queries and query_writes, session=session)
+                         queries=queries, query_writes=queries and query_writes, actions_enabled=actions_enabled, session=session)
     submit = method in ("POST", "DELETE")
     if submit and submission is None:
         check_form_request(headers, host)

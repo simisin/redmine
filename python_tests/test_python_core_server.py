@@ -391,6 +391,50 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result.status_code, 404 if mode == "off" else 403)
                 connect.assert_not_called()
 
+    async def test_server_lists_are_read_only_even_with_rest_writes_enabled(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        for mode in ("off", "oauth"):
+            app = PythonCore(config, "redmine.example", issue_mode=mode, time_entry_mode=mode,
+                             issue_write_mode="oauth+api-key", issue_delete_mode="oauth+api-key",
+                             time_entry_write_mode="oauth+api-key")
+            with self.subTest(mode=mode), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for path in ("/issues", "/projects/demo/issues.csv", "/issues/changes.atom",
+                                 "/projects/demo/issues/report/tracker", "/time_entries", "/time_entries/report.csv"):
+                        self.assertEqual((await client.get(path)).status_code, 404 if mode == "off" else 401)
+                        self.assertEqual((await client.head(path, headers=key)).status_code, 404 if mode == "off" else 403)
+                    for path in ("/issues", "/projects/demo/issues", "/time_entries", "/projects/demo/time_entries"):
+                        for method in ("POST", "DELETE"):
+                            result = await client.request(method, path, headers=key, data={"id": "1"})
+                            self.assertIn(result.status_code, (404, 405))
+                    for path in ("/time_entries/1/edit", "/time_entries/new", "/time_entries/context_menu",
+                                 "/issues/1/time_entries", "/issues/bulk_edit", "/issues/new"):
+                        self.assertEqual((await client.get(path, headers=key)).status_code, 404)
+                connect.assert_not_called()
+
+    async def test_server_query_editor_requires_reader_writer_and_domain_modes(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader")
+        with self.assertRaisesRegex(ValueError, "dedicated writer"):
+            PythonCore(config, "redmine.example", query_write_mode="oauth")
+        key = {"X-Redmine-API-Key": "key"}
+        for mode in ("off", "oauth"):
+            for option in ("issue_mode", "query_mode", "query_write_mode"):
+                modes = dict(issue_mode="oauth+api-key", query_mode="oauth+api-key", query_write_mode="oauth+api-key")
+                modes[option] = mode
+                app = PythonCore(replace(config, writer="writer"), "redmine.example", **modes)
+                with self.subTest(option=option, mode=mode), patch.object(server, "_open") as connect:
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                        for method, path in (("GET", "/queries/new"), ("GET", "/queries/1/edit"),
+                                             ("POST", "/projects/demo/queries"), ("PATCH", "/queries/1"),
+                                             ("DELETE", "/queries/1")):
+                            result = await client.request(method, path, headers=key,
+                                                          data=None if method == "GET" else {"revision": "old"})
+                            self.assertEqual(result.status_code, 404 if mode == "off" else 403)
+                    connect.assert_not_called()
+
     async def test_server_schedules_keep_read_relation_and_preference_modes_separate(self):
         config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader")
         key = {"X-Redmine-API-Key": "key"}

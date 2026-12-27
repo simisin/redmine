@@ -200,13 +200,14 @@ def saved_links(db, access, pid, target, *, suffix="", css=""):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
-            params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled, thumbnails, session):
+            params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled,
+            thumbnails, actions_enabled, session):
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Issues"
     if pid:
         name = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0]
         title = _text(name, required=True) + " · Issues"
-    menus = not session or bool(session.issue_actions)
+    menus = actions_enabled and (not session or bool(session.issue_actions))
     parts = [_start(title, STYLE + MENU_STYLE if menus else STYLE)]
     if session:
         parts.append(session.workspace_nav())
@@ -221,7 +222,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     for changes, caption in ((False, "Issues Atom"), (True, "Changes Atom")):
         url = atom.feed_path(pid, params, changes)
         parts.append(f'<a href="{escape(url)}" type="application/atom+xml">{caption}</a>')
-    if pid and (not session or session.agile):
+    if pid and actions_enabled and (not session or session.agile):
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     schedules = session.schedules if session else "author_id" not in params
     if schedules and not report_filters and ("query_id" not in params or queries_enabled):
@@ -322,7 +323,7 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
 
 def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
-                    delete_enabled=False, downloads=False, session=None, navigation=None):
+                    delete_enabled=False, downloads=False, actions_enabled=True, session=None, navigation=None):
     fmt = route["format"]
     params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, search=session and session.search)
     for name in (*REPORT_FILTERS, "author_id"):
@@ -357,7 +358,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
                      query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled,
-                     thumbnails=thumbnails if downloads else None, session=session)
+                     thumbnails=thumbnails if downloads else None, actions_enabled=actions_enabled, session=session)
     document, uid, pid, limit = read_issues(
         path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails, language,
         credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults,

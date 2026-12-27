@@ -79,7 +79,7 @@ def _recent(db, access, resolve, source, where, args):
         SELECT j.id, j.user_id, j.created_on, j.notes, i.id AS issue, i.project_id,
                p.name AS project, tr.name AS tracker, i.subject
     """ + source + " JOIN journals j ON j.journalized_type='Issue' AND j.journalized_id=i.id " + where + f"""
-        AND (j.private_notes=0 OR j.user_id=? OR i.project_id IN ({marks}))
+        AND (j.private_notes=FALSE OR j.user_id=? OR i.project_id IN ({marks}))
         ORDER BY j.created_on DESC, j.id DESC LIMIT 25
     """, (*args, access.uid, *private)).fetchall()
     authors = resolve({_id(row["user_id"]) for row in rows})

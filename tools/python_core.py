@@ -190,7 +190,7 @@ class PythonCore:
             writes = (project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
-                      role_write_mode, workflow_write_mode,
+                      role_write_mode, workflow_write_mode, query_write_mode,
                       user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
@@ -521,16 +521,29 @@ class PythonCore:
         use_gantt_preferences = self.browser_gantt_preferences and not header_auth
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if use_gantt_preferences or "off" not in (self.issue_mode, self.preference_write_mode) else None)
+        use_query_session = not header_auth and self.browser_queries
+        header_queries = ("off" not in (self.query_mode, self.query_write_mode)
+                          and (self.issue_mode != "off" or self.time_entry_mode != "off"))
+        query_form = QUERY_FORM_PATH.fullmatch(path) if use_query_session or header_queries else None
+        use_time_session = not header_auth and self.browser_time_mode != "off"
+        time_page = TIME_FORM.fullmatch(path) if use_time_session or self.time_entry_mode != "off" else None
+        if server and time_page and (time_page["action"] or time_page["id"] or time_page["issue"]
+                                     or time_page["suffix"] == "/new"):
+            return await respond(404)
         if server and not (project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
-                           or role_page or workflow_page or roadmap or gantt_save or path in HEALTH or path in CATALOG or any(
+                           or role_page or workflow_page or roadmap or gantt_save or query_form or time_page
+                           or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
                 USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
-                DOCUMENT_PATH, NEWS_PATH, GANTT_PATH, CALENDAR_PATH,
+                DOCUMENT_PATH, NEWS_PATH, GANTT_PATH, CALENDAR_PATH, ISSUE_LIST_PATH, REPORT_PATH,
             )
         )):
             return await respond(404)
+        # The extensionless collections also accept form writes on SQLite.
+        if server and method not in ("GET", "HEAD") and (time_page or ISSUE_LIST_PATH.fullmatch(path)):
+            return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         resource = RESOURCE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
         relation = RELATION_PATH.fullmatch(path)
@@ -642,8 +655,6 @@ class PythonCore:
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
         imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
         wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
-        use_time_session = not header_auth and self.browser_time_mode != "off"
-        time_page = TIME_FORM.fullmatch(path) if use_time_session or self.time_entry_mode != "off" else None
         browser_time = use_time_session and time_page is not None
         time_upload = time_multipart(time_page, method, headers)
         streaming = streaming or time_upload
@@ -657,10 +668,6 @@ class PythonCore:
             editor = WIKI_EDITOR_PATH.fullmatch(path)
             if wiki_edits and editor and editor["format"] and "off" in (self.wiki_mode, self.wiki_write_mode):
                 return await respond(404)
-        use_query_session = not header_auth and self.browser_queries
-        header_queries = ("off" not in (self.query_mode, self.query_write_mode)
-                          and (self.issue_mode != "off" or self.time_entry_mode != "off"))
-        query_form = QUERY_FORM_PATH.fullmatch(path) if use_query_session or header_queries else None
         browser_query = use_query_session and query_form is not None
         issue_form = bulk = None
         creating = False
@@ -959,7 +966,7 @@ class PythonCore:
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
-                      or (linked and reader is read_issues)
+                      or query_form or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")
@@ -1510,9 +1517,9 @@ class PythonCore:
                                 storage = self.files if session.time_mode == "edit+files" else None
                                 time_writable = session.time_writable
                             else:
-                                time_writable = _accepts(self.time_entry_write_mode, header)
+                                time_writable = not server and _accepts(self.time_entry_write_mode, header)
                             handler = partial(time_form, self.database, time_page, language=language, files=storage,
-                                              writable=time_writable, session=session,
+                                              writable=time_writable, session=session, actions_enabled=not server,
                                               queries=browser_time or _accepts(self.query_mode, header),
                                               query_writes=session.query_writes if browser_time else
                                               _accepts(self.query_write_mode, header))
@@ -1714,14 +1721,15 @@ class PythonCore:
                                                  bulk_enabled=_accepts(self.issue_update_mode, header),
                                                  delete_enabled=_accepts(self.issue_delete_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),
-                                                 creation_enabled=_accepts(self.issue_write_mode, header))
+                                                 creation_enabled=not server and _accepts(self.issue_write_mode, header),
+                                                 actions_enabled=not server)
                             elif reader is read_calendar:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
                                                  roadmap_enabled=_accepts(self.roadmap_mode, header), actions_enabled=not server,
-                                                 query_writes=not server and _accepts(self.query_write_mode, header))
+                                                 query_writes=_accepts(self.query_write_mode, header))
                             elif reader is read_gantt:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
-                                                 query_writes=not server and _accepts(self.query_write_mode, header),
+                                                 query_writes=_accepts(self.query_write_mode, header),
                                                  actions_enabled=not server,
                                                  preferences_enabled=_accepts(self.preference_write_mode, header))
                             elif reader is read_issue_view:
