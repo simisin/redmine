@@ -212,6 +212,27 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             service.execute("DELETE FROM projects WHERE id=?", (1,))
 
+    def test_import_writers_isolate_row_savepoints_and_table_grants(self):
+        for operation in (WriteOperation.STAGE_IMPORT, WriteOperation.RUN_ISSUE_IMPORT,
+                          WriteOperation.RUN_TIME_IMPORT, WriteOperation.RUN_USER_IMPORT):
+            with self.subTest(operation=operation.name):
+                writer = server.Writer(MagicMock(), "postgresql", True, operation)
+                writer.execute("UPDATE imports SET finished=TRUE WHERE id=?", (1,))
+                for verb in ("SAVEPOINT", "ROLLBACK TO", "RELEASE SAVEPOINT"):
+                    with self.assertRaises(ValueError):
+                        writer.execute(verb + " project_removal")
+                    if operation == WriteOperation.RUN_ISSUE_IMPORT:
+                        writer.execute(verb + " issue_row")
+                    else:
+                        with self.assertRaises(ValueError):
+                            writer.execute(verb + " issue_row")
+                for table, required in (("issues", WriteOperation.RUN_ISSUE_IMPORT),
+                                        ("time_entries", WriteOperation.RUN_TIME_IMPORT),
+                                        ("users", WriteOperation.RUN_USER_IMPORT)):
+                    if operation != required:
+                        with self.assertRaises(ValueError):
+                            writer.execute(f"INSERT INTO {table}(id) VALUES(?)", (1,))
+
     def test_bound_named_parameters_and_returning(self):
         db = MagicMock()
         cursor = db.cursor.return_value.__enter__.return_value
@@ -470,6 +491,31 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         result = await client.post("/issues/1/watchers.json", headers=key, json={"user_id": 2})
                         self.assertEqual(result.status_code, 404 if write == "off" else 403)
                 connect.assert_not_called()
+
+    async def test_csv_imports_require_the_matching_reader_and_writer_before_connecting(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader")
+        with self.assertRaisesRegex(ValueError, "dedicated writer"):
+            PythonCore(config, "redmine.example", user_import_mode="oauth")
+        key = {"X-Redmine-API-Key": "key", "Origin": "https://redmine.example"}
+        domains = (("issues", 48, "issue_mode", "issue_write_mode"),
+                   ("time_entries", 40, "time_entry_mode", "time_entry_write_mode"),
+                   ("users", 56, "user_index_mode", "user_import_mode"))
+        modes = {field: "oauth+api-key" for _, _, read, write in domains for field in (read, write)}
+        for name, width, read, write in domains:
+            for option in (read, write):
+                with patch("python_core.load_cipher"):
+                    app = PythonCore(replace(config, writer="writer"), "redmine.example", **{**modes, option: "oauth"})
+                with self.subTest(option=option), patch.object(server, "_open") as connect:
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                        path = f"/{name}/imports/new"
+                        self.assertEqual((await client.get(path)).status_code, 401)
+                        self.assertEqual((await client.get(path, headers=key)).status_code, 403)
+                        run = "/imports/" + "a" * width + "/run"
+                        result = await client.post(run, headers=key, data={"next": "1"})
+                        self.assertEqual(result.status_code, 403)
+                        self.assertEqual((await client.delete(run, headers=key)).status_code, 405)
+                    connect.assert_not_called()
 
     async def test_server_lists_and_forms_require_read_modes(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")

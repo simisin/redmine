@@ -64,7 +64,7 @@ def _count(size):
 
 
 def listing(db, access, pid, items, params, metadata, available, selected, saved, headings, *,
-            writable, queries, query_writes, actions_enabled=True, imports=True, session=None):
+            writable, queries, query_writes, actions_enabled=True, session=None):
     base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
     parts = [_start("Spent time", TIME_STYLE)]
     if session:
@@ -90,7 +90,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
         parts.append(f'<a href="/queries/{saved["id"]}/edit">Edit query</a>')
     if writable and (_loggable(db, access, pid) if pid else log_projects(db, access)):
         parts.append(f'<a href="{base}/new">Log time</a>')
-        if imports and not session and global_permission(db, access.caller, "import_time_entries"):
+        if not session and global_permission(db, access.caller, "import_time_entries"):
             suffix = f"?project_id={pid}" if pid else ""
             parts.append(f'<a href="/time_entries/imports/new{suffix}">Import CSV</a>')
     parts.append("</nav>")

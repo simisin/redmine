@@ -186,6 +186,7 @@ SERVER_OPERATIONS = {
     "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "UPDATE_ISSUE_WITH_TIME",
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",
     "CREATE_TIME_ENTRY_UPLOAD", "UPDATE_TIME_ENTRY_UPLOAD",
+    "STAGE_IMPORT", "RUN_ISSUE_IMPORT", "RUN_TIME_IMPORT", "RUN_USER_IMPORT",
     "UPLOAD", "UPDATE_ATTACHMENT", "DELETE_ATTACHMENT", "CLEAN_ATTACHMENT", "DOWNLOAD",
     "CREATE_FILES", "DELIVER_FILES", "COPY_ISSUE", "DELETE_ISSUE",
     "SCHEDULE_PROJECT", "DELETE_PROJECT", "DELIVER_PROJECT",
@@ -196,7 +197,7 @@ SERVER_OPERATIONS = {
 class Writer(Reader):
     def __init__(self, connection, engine, token_use, operation):
         super().__init__(connection, engine, token_use)
-        self.removal = operation.name == "DELETE_PROJECT"
+        self.savepoint = {"DELETE_PROJECT": "project_removal", "RUN_ISSUE_IMPORT": "issue_row"}.get(operation.name)
         self.permissions = operation.value
         self.storage_verified = False
 
@@ -210,8 +211,8 @@ class Writer(Reader):
         sql = sql.strip()
         if sql.startswith("SELECT ") or sql == TOKEN_UPDATE:
             return super().execute(sql, args)
-        if self.removal and sql in ("SAVEPOINT project_removal", "ROLLBACK TO project_removal",
-                                    "RELEASE SAVEPOINT project_removal"):
+        if self.savepoint and sql in (f"SAVEPOINT {self.savepoint}", f"ROLLBACK TO {self.savepoint}",
+                                      f"RELEASE SAVEPOINT {self.savepoint}"):
             return self._run(sql, args)
         returning = False
         if match := re.match(r"INSERT INTO ([a-z_]+)\s*\(", sql):

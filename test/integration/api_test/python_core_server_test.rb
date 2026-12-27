@@ -315,6 +315,133 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct CSV imports preserve issue trees and links across batches and isolate failed rows' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @selection_modes = %w[ISSUE_WRITE CATEGORY_WRITE VERSION_WRITE RELATION_WRITE]
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    assert_save 200, 'GET', "/issues/imports/new?project_id=#{project.id}"
+    csv = "Subject;Key;Parent;Next;Category;Version\nChild;a;g;;Reports;Release\nSource;b;;f;;\n" \
+          ";c;;;Discard;Unused\nFourth;d;;;;\nFifth;e;;;;\nTarget;f;;;;\nRoot;g;;;;\n"
+    record = stage_csv('IssueImport', csv, project)
+    run = map_csv(record, 'tracker' => 'value:1', 'subject' => '0', 'unique_id' => '1', 'parent_issue_id' => '2',
+                  'relation_relates' => '3', 'category' => '4', 'fixed_version' => '5',
+                  'create_categories' => '1', 'create_versions' => '1')
+    first = csv_params(run)
+    @selection_modes.delete('RELATION_WRITE')
+    assert_save 403, 'POST', run, first
+    assert_empty record.items
+    @selection_modes << 'RELATION_WRITE'
+    failed = native([run], @headers, :method => 'POST', :payload => first, :fail_event => true).first
+    assert_equal 503, failed['status']
+    assert_empty project.issues
+    assert_empty record.items.reload
+    assert_save 302, 'POST', run, first
+    assert_equal [7, 1, 2, 3, 4], record.items.order(:id).pluck(:position)
+    assert_equal ['Reports'], project.issue_categories.pluck(:name)
+    assert_equal ['Release'], project.versions.pluck(:name)
+    assert_save 409, 'POST', run, first
+    assert_save 302, 'POST', run, csv_params(run)
+    assert_includes issue_page("/imports/#{record.filename}").text, '6 saved, 1 failed'
+    ids = record.items.reload.pluck(:unique_id, :obj_id).to_h
+    assert_equal %w[a b c d e f g], ids.keys.sort
+    assert_nil ids['c']
+    assert_equal ids['g'], Issue.find(ids['a']).parent_id
+    assert IssueRelation.exists?(:issue_from_id => ids['b'], :issue_to_id => ids['f'], :relation_type => 'relates')
+    assert record.reload.finished?
+    assert_not record.settings.key?('data')
+  ensure
+    https!(false)
+    record&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct CSV imports enforce time upload ownership and clear staged data' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @selection_modes = %w[TIME_ENTRY TIME_ENTRY_WRITE]
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    other = User.generate!(:admin => true)
+    headers = {'X-Redmine-API-Key' => Token.create!(:user => other, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    issue = Issue.generate!(:project => project, :tracker_id => 1)
+    csv = "Date;Hours;Issue;Note\n2025-01-05;1:30;#{issue.id};\"Plan; review\"\n2025-01-06;bad;;Skip\n"
+    previous = stage_csv('TimeEntryImport', csv, project)
+    cancelled = stage_csv('TimeEntryImport', csv, project)
+    assert previous.reload.finished?
+    assert_not previous.settings.key?('data')
+    path = "/imports/#{cancelled.filename}/settings"
+    assert_equal 404, native([path], headers).first['status']
+    original = cancelled.filename
+    cancelled.update_column(:filename, 'A' * 40)
+    assert_save 404, 'GET', "/imports/#{'a' * 40}/settings"
+    cancelled.update_column(:filename, original)
+    assert_save 302, 'POST', path, csv_params(path, 'cancel')
+    assert cancelled.reload.finished?
+    assert_not cancelled.settings.key?('data')
+    record = stage_csv('TimeEntryImport', csv, project)
+    run = map_csv(record, 'activity' => 'value:9', 'spent_on' => '0', 'hours' => '1',
+                  'issue_id' => '2', 'comments' => '3', 'user' => "value:#{user.id}")
+    data = csv_params(run)
+    assert_save 302, 'POST', run, data
+    assert_save 302, 'POST', run, data
+    assert_includes issue_page("/imports/#{record.filename}").text, '1 saved, 1 failed'
+    assert_equal [[1.5, 'Plan; review', issue.id]], project.time_entries.pluck(:hours, :comments, :issue_id)
+    assert_not record.reload.settings.key?('data')
+  ensure
+    https!(false)
+    [previous, cancelled, record].compact.each(&:destroy!)
+    project&.reload&.destroy!
+    other&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct CSV imports keep user rows private and reject duplicate accounts' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @selection_modes = %w[USER_INDEX USER_IMPORT]
+    user = User.generate!(:language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    record = nil
+    Tempfile.create('import-key') do |key|
+      key.binmode
+      key.write(SecureRandom.random_bytes(32))
+      key.flush
+      @import_key = File.realpath(key.path)
+      assert_save 403, 'GET', '/users/imports/new'
+      user.update_column(:admin, true)
+      assert_save 200, 'GET', '/users/imports/new'
+      csv = "Login;First;Last;Mail\ncsvworker;CSV;Worker;worker@example.org\n" \
+            "CSVWORKER;Second;User;second@example.org\nanother;Third;User;WORKER@example.org\n"
+      record = stage_csv('UserImport', csv)
+      assert_not_includes Base64.strict_decode64(record.settings.fetch('data')), 'csvworker'
+      run = map_csv(record, 'login' => '0', 'firstname' => '1', 'lastname' => '2', 'mail' => '3')
+      assert_not_includes issue_page(run).text, 'csvworker'
+      params = csv_params(run)
+      user.update_column(:admin, false)
+      assert_save 403, 'POST', run, params
+      user.update_column(:admin, true)
+      assert_save 302, 'POST', run, params
+      assert_includes issue_page("/imports/#{record.filename}").text, '1 saved, 2 failed'
+      assert_not record.reload.settings.key?('data')
+      created = User.find_by!(:login => 'csvworker')
+      assert_equal 'worker@example.org', created.mail
+      assert_not created.admin?
+    end
+  ensure
+    https!(false)
+    User.where(:id => record.items.pluck(:obj_id)).destroy_all if record
+    record&.destroy!
+    user&.destroy!
+  end
+
   test 'direct time forms create entries and review bulk changes before deletion' do
     skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
 
@@ -342,7 +469,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     page = issue_page(list)
     assert page.at_css('a.open-menu')
     assert page.at_css('a[href$="/time_entries/new"]')
-    assert_nil page.at_css('a[href*="/imports/"]')
+    assert page.at_css("a[href='/time_entries/imports/new?project_id=#{project.id}']")
     selection = ids.to_query('ids')
     menu = "/time_entries/context_menu?#{selection}"
     edit = "/time_entries/bulk_edit?#{selection}"
@@ -2775,6 +2902,32 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
   private
 
+  def stage_csv(kind, csv, project=nil)
+    upload = {'type' => kind, 'upload' => ['file', 'rows.csv', csv]}
+    upload['project_id'] = project.id.to_s if project
+    response = native(['/imports'], @headers, :method => 'POST', :payload => upload).first
+    assert_equal 302, response['status']
+    location = response.fetch('location')
+    assert_match(%r{\A/imports/[a-f0-9]{40,56}/settings\z}, location)
+    Import.find_by!(:filename => location.split('/')[2])
+  end
+
+  def csv_params(path, action='next')
+    revision = issue_page(path).at_css('input[name=revision]')['value']
+    assert_match(/\A[a-f0-9]{32}\z/, revision)
+    {'revision' => revision, action => '1'}
+  end
+
+  def map_csv(record, mapping)
+    path = "/imports/#{record.filename}"
+    options = {'encoding' => 'UTF-8', 'separator' => ';', 'wrapper' => '"', 'date_format' => '%Y-%m-%d'}
+    settings = options.transform_keys {|key| "import_settings[#{key}]"}
+    assert_save 302, 'POST', "#{path}/settings", csv_params("#{path}/settings").merge(settings)
+    fields = mapping.transform_keys {|key| "import_settings[mapping][#{key}]"}
+    assert_save 302, 'POST', "#{path}/mapping", csv_params("#{path}/mapping").merge(fields)
+    "#{path}/run"
+  end
+
   def selection_fields(page)
     locks = page.css('form[action="/issues/bulk_update"] input[name^="lock_versions"]').to_h do |input|
       [input['name'], input['value']]
@@ -2938,6 +3091,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
+    settings['REDMINE_PYTHON_CORE_USER_IMPORT_KEY_FILE'] = @import_key if @import_key
     if @selection_modes
       @selection_modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER') if @selection_modes.any?
@@ -2980,8 +3134,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               execute = Writer.execute
 
               def interrupt(self, sql, args=()):
-                  if sql.startswith("INSERT INTO project_sprint_events"):
-                      raise ValueError("Simulated event write failure")
+                  if sql.startswith(("INSERT INTO project_sprint_events", "UPDATE imports SET settings=")):
+                      raise ValueError("Simulated write failure")
                   return execute(self, sql, args)
 
               Writer.execute = interrupt
@@ -3068,14 +3222,15 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   selection = route in ("/issues/context_menu", "/issues/context_menu/watchers",
                                         "/issues/bulk_edit", "/issues/bulk_update", "/issues/bulk_delete")
                   time_form = re.fullmatch(r"(?:/(?:projects|issues)/[^/]+)?/time_entries(?:/[^.]+)?", route)
-                  form = form or selection or time_form
+                  csv_form = route.startswith("/imports") or route.endswith("/imports/new")
+                  form = form or selection or time_form or csv_form
                   if form and payload is not None and not re.fullmatch(r"/projects/[^/]+/issues(?:/new)?", route):
                       incoming = {"Origin": "https://www.example.com", **headers}
                       data, files = payload, None
-                      if time_form and "upload" in payload:
+                      if (time_form or csv_form) and "upload" in payload:
                           data = payload.copy()
                           field, name, content = data.pop("upload")
-                          files = {field: (name, content.encode(), "text/plain")}
+                          files = {field: (name, content.encode(), "text/csv" if csv_form else "text/plain")}
                       response = await client.request(method, path, headers=incoming, data=data, files=files)
                   elif route.endswith(".xml") and isinstance(payload, str):
                       incoming = {**headers, "Content-Type": "application/xml"}
@@ -3109,7 +3264,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                           r"|(?:/projects/[^/]+)?/issues/(?:new|[0-9]+/copy)",
                           route):
                       results[-1]["listing"] = response.text
-                  if (selection or time_form) and response.status_code in (200, 422):
+                  if (selection or time_form or csv_form) and response.status_code in (200, 422):
                       results[-1]["listing"] = response.text
                   if form and response.status_code == 200:
                       if "/roadmap" in route or route.startswith("/versions/"):
