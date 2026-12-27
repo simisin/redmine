@@ -868,7 +868,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
     path = '/my/account'
     api = "#{path}.json"
-    first = account_revision(path)
+    first = form_revision(path)
     assert_save 400, 'PUT', api, :user => {:admin => true}
     assert_save 400, 'PUT', api, :user => {:mail => 'disabled@example.net'}
     assert_save 403, 'PUT', api, :user => {:notified_project_ids => ['999999']}
@@ -891,7 +891,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     form = {'_method' => 'put', 'user[lastname]' => 'West', 'pref[textarea_font]' => 'monospace'}
     assert_save 409, 'POST', path, form.merge('revision' => first)
     assert_not_equal 'West', user.reload.lastname
-    form['revision'] = account_revision(path)
+    form['revision'] = form_revision(path)
     assert_save 302, 'POST', path, form
     assert_equal 'West', user.reload.lastname
     assert_equal 'monospace', user.pref.textarea_font
@@ -929,7 +929,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_not Token.exists?(:id => sessions.map(&:id))
     assert_equal [current, previous], native([], @headers, :method => 'USER_MAIL')
     primary = user.email_addresses.find_by!(:is_default => true)
-    form = {'revision' => account_revision(base), 'email_address[address]' => backup}
+    form = {'revision' => form_revision(base), 'email_address[address]' => backup}
     assert_save 404, 'DELETE', "#{base}/#{primary.id}", 'revision' => form['revision']
     assert_save 422, 'POST', base, form.merge('email_address[address]' => current.upcase)
     assert_save 302, 'POST', base, form
@@ -940,14 +940,14 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal [current], native([], @headers, :method => 'USER_MAIL')
     extra.update_column(:address, backup)
     detail = "#{base}/#{extra.id}"
-    assert_save 302, 'POST', detail, '_method' => 'patch', 'revision' => account_revision(base), 'notify' => '0'
+    assert_save 302, 'POST', detail, '_method' => 'patch', 'revision' => form_revision(base), 'notify' => '0'
     assert_not extra.reload.notify?
     assert_equal [current, backup], native([], @headers, :method => 'USER_MAIL')
-    assert_save 302, 'PATCH', detail, 'revision' => account_revision(base), 'notify' => '1'
+    assert_save 302, 'PATCH', detail, 'revision' => form_revision(base), 'notify' => '1'
     assert extra.reload.notify?
     assert_equal [current, backup], native([], @headers, :method => 'USER_MAIL')
     recovery = Token.create!(:user => user, :action => 'recovery')
-    assert_save 302, 'DELETE', detail, 'revision' => account_revision(base)
+    assert_save 302, 'DELETE', detail, 'revision' => form_revision(base)
     assert_not EmailAddress.exists?(extra.id)
     assert_not Token.exists?(recovery.id)
     replacement = User.generate!(:mail => backup)
@@ -1019,7 +1019,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     fields = {'user[login]' => 'formuser', 'user[firstname]' => 'Form', 'user[lastname]' => 'Example',
               'user[mail]' => 'formuser@example.net', 'user[language]' => 'en', 'user[generate_password]' => '1',
               'user[custom_field_values][4]' => '123', 'pref[hide_mail]' => '0', 'pref[time_zone]' => 'Tokyo'}
-    assert_save 302, 'POST', '/users', fields.merge('revision' => account_revision('/users/new'))
+    assert_save 302, 'POST', '/users', fields.merge('revision' => form_revision('/users/new'))
     user = User.find_by!(:login => 'formuser')
     assert_equal 'Tokyo', user.pref.time_zone
     assert_equal '123', user.custom_field_value(4)
@@ -1027,7 +1027,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_save 403, 'GET', "#{base}/edit?tab=memberships"
     @grants = true
     group = Group.generate!
-    update = {'revision' => account_revision("#{base}/edit"), 'user[lastname]' => 'Changed',
+    update = {'revision' => form_revision("#{base}/edit"), 'user[lastname]' => 'Changed',
               'user[group_ids][]' => [group.id], 'pref[comments_sorting]' => 'desc'}
     assert_save 302, 'PUT', base, update
     assert_equal 'Changed', user.reload.lastname
@@ -1036,16 +1036,16 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_save 409, 'PUT', base, update
     project = Project.generate!
     path = "#{base}/memberships"
-    grant = {'revision' => account_revision("#{path}/new"), 'membership[project_ids][]' => [project.id],
+    grant = {'revision' => form_revision("#{path}/new"), 'membership[project_ids][]' => [project.id],
              'membership[role_ids][]' => ['2']}
     assert_save 302, 'POST', path, grant
     member = Member.find_by!(:user => user, :project => project)
     assert_equal [2], member.role_ids
     assert_save 200, 'GET', "#{base}/edit?tab=memberships"
     path = "#{path}/#{member.id}"
-    assert_save 302, 'PUT', path, 'revision' => account_revision("#{path}/edit"), 'membership[role_ids][]' => ['3']
+    assert_save 302, 'PUT', path, 'revision' => form_revision("#{path}/edit"), 'membership[role_ids][]' => ['3']
     assert_equal [3], member.reload.role_ids
-    assert_save 302, 'DELETE', path, 'revision' => account_revision("#{path}/edit"), 'confirm' => '1'
+    assert_save 302, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
     assert_not Member.exists?(member.id)
   ensure
     https!(false)
@@ -1104,9 +1104,143 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     [first, second, admin].compact.each {|user| user.destroy! if User.exists?(user.id)}
   end
 
+  test 'direct team directories and member exports follow Rails visibility and ordering' do
+    https!
+    @grants = :read
+    user = User.generate!
+    team = Group.generate!(:name => 'Testing team')
+    project = Project.generate!
+    User.add_to_project(team, project, Role.find(1))
+    base = "/groups/#{team.id}"
+    assert_equal 200, native([base]).first['status']
+    with_settings :login_required => '1' do
+      assert_equal 401, native([base]).first['status']
+    end
+    settings = "/projects/#{project.identifier}/settings"
+    reader = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    paths = ['/groups', "#{base}/edit", "#{settings}/members"]
+    assert_equal [403, 403, 403], native(paths, reader).pluck('status')
+    User.add_to_project(user, project, [Role.find(2), Role.find(3)])
+    assert_equal [403, 403, 200], native(paths, reader).pluck('status')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    @headers = {'X-Redmine-API-Key' => token.value}
+    log_user('admin', 'admin')
+    paths = ['/groups', '/groups?name=team', "#{settings}/members", "#{settings}?tab=members"]
+    paths.zip(native(paths, @headers)).each do |path, result|
+      assert_equal 200, result['status'], path
+      assert_nil result['revision']
+      get path
+      assert_response :success
+      expected = response.parsed_body.css('tr[id^="group-"], tr[id^="member-"]').pluck('id')
+      assert_not_empty expected
+      assert_equal expected, result['rows'], path
+    end
+    assert_save 403, 'GET', "/projects/#{project.id}/memberships/new"
+    assert_save 405, 'POST', '/groups', 'group[name]' => 'Blocked'
+    path = "/projects/#{project.identifier}/memberships.csv?encoding=UTF-8"
+    result = native([path], @headers).first
+    assert_equal 200, result['status']
+    get path
+    assert_response :success
+    assert_equal Digest::SHA256.hexdigest(response.body), result['digest']
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    team&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct team forms protect builtins and preserve separate roles after reviewed removal' do
+    https!
+    @grants = true
+    admin = User.generate!(:admin => true, :language => 'en')
+    user = User.generate!
+    project = Project.generate!
+    child = Project.generate_with_parent!(project, :inherit_members => true)
+    User.add_to_project(user, project, Role.find(2))
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    assert_save 403, 'GET', "/groups/#{Group.anonymous.id}/delete"
+    assert_save 302, 'POST', '/groups', 'group[name]' => 'Form team', 'revision' => form_revision('/groups/new')
+    team = Group.find_by!(:lastname => 'Form team')
+    base = "/groups/#{team.id}"
+    rename = {'group[name]' => 'Edited team', 'revision' => form_revision("#{base}/edit")}
+    assert_save 302, 'PUT', base, rename
+    assert_equal 'Edited team', team.reload.lastname
+    assert_save 409, 'PUT', base, rename
+    link = {'user_ids[]' => [user.id], 'revision' => form_revision("#{base}/users/new?q=#{user.login}")}
+    assert_save 302, 'POST', "#{base}/users", link
+    assert_equal [user.id], team.reload.user_ids
+    grant = {'revision' => form_revision("#{base}/memberships/new"), 'membership[project_ids][]' => [project.id],
+             'membership[role_ids][]' => ['3']}
+    assert_save 302, 'POST', "#{base}/memberships", grant
+    assert_save 200, 'GET', "#{base}/edit?tab=memberships"
+    inherited = Member.find_by!(:project => child, :user => user)
+    assert_equal [2, 3], inherited.role_ids.sort
+    removal = {'_method' => 'delete', 'revision' => form_revision("#{base}/edit?tab=users"), 'user_ids[]' => [user.id]}
+    review = native(["#{base}/users"], @headers, :method => 'POST', :payload => removal).first
+    assert_equal 200, review['status']
+    removal['confirm'] = 'Yes'
+    assert_save 409, 'POST', "#{base}/users", removal
+    assert_equal [2, 3], inherited.reload.role_ids.sort
+    assert_save 302, 'POST', "#{base}/users", removal.merge('review' => review.fetch('review'))
+    assert_empty team.reload.user_ids
+    assert_equal [2], inherited.reload.role_ids
+    assert_save 302, 'DELETE', base, 'confirm' => 'Yes', 'revision' => form_revision("#{base}/delete")
+    assert_not Group.exists?(team.id)
+    assert_equal [2], inherited.reload.role_ids
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    team.destroy! if team && Group.exists?(team.id)
+    user&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct team membership forms preserve notifications and reject stale and inherited changes' do
+    https!
+    @grants = true
+    manager = User.generate!
+    role = Role.generate!(:permissions => [:manage_members], :all_roles_managed => false, :users_visibility => 'all')
+    role.managed_roles = [Role.find(2), Role.find(3)]
+    project = Project.generate!
+    child = Project.generate_with_parent!(project, :inherit_members => true)
+    User.add_to_project(manager, project, role)
+    user = User.generate!
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => manager, :action => 'api').value}
+    base = "/projects/#{project.id}/memberships"
+    assert_save 200, 'GET', "#{base}/autocomplete?q=#{user.login}"
+    create = {'revision' => form_revision("#{base}/new?q=#{user.login}"), 'membership[user_ids][]' => [user.id],
+              'membership[role_ids][]' => ['2']}
+    assert_save 403, 'POST', base, create.merge('membership[role_ids][]' => ['1'])
+    assert_not Member.exists?(:project => project, :user => user)
+    assert_save 302, 'POST', base, create
+    assert_save 409, 'POST', base, create
+    member = Member.find_by!(:project => project, :user => user)
+    member.update_column(:mail_notification, true)
+    inherited = Member.find_by!(:project => child, :user => user)
+    path = "/memberships/#{inherited.id}"
+    assert_save 422, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
+    path = "/memberships/#{member.id}"
+    assert_save 302, 'POST', path, '_method' => 'put', 'revision' => form_revision("#{path}/edit"),
+                'membership[role_ids][]' => ['3']
+    assert_equal [3], inherited.reload.role_ids
+    assert member.reload.mail_notification?
+    remove = {'revision' => form_revision("#{path}/edit")}
+    assert_save 422, 'DELETE', path, remove
+    assert_save 302, 'DELETE', path, remove.merge('confirm' => '1')
+    assert_not Member.exists?(:project => [project, child], :user => user)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    manager&.destroy!
+    role&.destroy!
+  end
+
   private
 
-  def account_revision(path)
+  def form_revision(path)
     result = native([path], @headers).first
     assert_equal 200, result['status'], path
     assert_equal 'private, no-store', result['cache']
@@ -1204,7 +1338,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
     end
     if @grants
-      %w[GROUP MEMBERSHIP GROUP_WRITE MEMBERSHIP_WRITE].each do |mode|
+      modes = %w[GROUP MEMBERSHIP]
+      modes += %w[GROUP_WRITE MEMBERSHIP_WRITE] unless @grants == :read
+      modes.each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
@@ -1219,7 +1355,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
-    if method != 'GET' || @time || @grants || @accounts || @personal
+    if method != 'GET' || @time || @grants == true || @accounts || @personal
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
@@ -1321,7 +1457,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                        base_url=("https" if headers else "http") + "://www.example.com") as client:
               for path in paths:
                   route = path.partition("?")[0]
-                  form = (route == "/my/account" or route.startswith("/users")
+                  form = (route.startswith(("/users", "/groups", "/memberships", "/projects/", "/my/account"))
                           and not route.endswith((".json", ".xml", ".csv")))
                   if form and payload is not None:
                       incoming = {"Origin": "https://www.example.com", **headers}
@@ -1344,8 +1480,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                       cache=response.headers.get("cache-control"),
                                       digest=hashlib.sha256(response.content).hexdigest()))
                   if form and response.status_code == 200:
-                      token = re.search('name="revision" value="([a-f0-9]{64})"', response.text)
-                      results[-1]["revision"] = token[1] if token else None
+                      for field in ("revision", "review"):
+                          token = re.search('name="' + field + '" value="([a-f0-9]{64})"', response.text)
+                          results[-1][field] = token[1] if token else None
+                      results[-1]["rows"] = re.findall('id="((?:group|member)-[0-9]+)"', response.text)
           print(json.dumps(results))
 
       asyncio.run(run())

@@ -265,7 +265,7 @@ def member_admin(path, route, method, credential, query, headers, body, *, host,
             sorted_ids = db.execute(f"""
                 SELECT m.id FROM members m JOIN users u ON u.id=m.user_id
                 LEFT JOIN member_roles mr ON mr.member_id=m.id LEFT JOIN roles r ON r.id=mr.role_id
-                WHERE m.project_id=? GROUP BY m.id ORDER BY min(r.position),u.type DESC,{_user_order(db)}
+                WHERE m.project_id=? GROUP BY m.id,u.id ORDER BY min(r.position),u.type DESC,{_user_order(db)}
             """, (pid,))
             items = {item["id"]: item for item in items}
             order = {rid: i for i, rid in enumerate(role_choices(db))}

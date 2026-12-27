@@ -498,8 +498,13 @@ class PythonCore:
         emails = address_route if self.email_edits else None
         account_form = self.account_edits and path == "/my/account"
         user_page = USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None
+        group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
+        header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        use_projects = bool(self.browser_projects) and not header_auth
+        use_members = use_projects and self.browser_membership_mode != "off"
+        member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         if server and not (project or action or binary or time_issue or download or group_users
-                           or account_form or emails or user_page
+                           or account_form or emails or user_page or group_page or member_page
                            or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
@@ -515,8 +520,6 @@ class PythonCore:
         role = ROLE_PATH.fullmatch(path)
         group = GROUP_PATH.fullmatch(path)
         user = USER_PATH.fullmatch(path)
-        group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
-        header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
         journal_form = JOURNAL_FORM.fullmatch(path) if self.browser_journals and not header_auth else None
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
         reaction_form = REACTION_FORM.fullmatch(path) if self.browser_reaction_mode == "edit" and not header_auth else None
@@ -524,11 +527,8 @@ class PythonCore:
         subscription = path == WATCH_PATH and not header_auth and bool(self.subscription_types)
         watcher_form = WATCHER_FORM.fullmatch(path) if self.browser_watcher_mode == "edit" and not header_auth else None
         relation_form = RELATION_FORM.fullmatch(path) if self.browser_relation_mode == "edit" and not header_auth else None
-        use_projects = bool(self.browser_projects) and not header_auth
         search_page = BROWSER_SEARCH.fullmatch(path) if use_projects and self.browser_search else None
         use_settings = use_projects and self.browser_project_settings_mode != "off"
-        use_members = use_projects and self.browser_membership_mode != "off"
-        member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         use_wiki = use_projects and self.browser_wiki_mode != "off"
         autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
@@ -566,6 +566,9 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) <= 2048 and unquote_to_bytes(raw_tab) == b"tab=members":
                 settings = None
+            elif server:
+                # The server adapter supports only the Members tab on this shared path.
+                return await respond(404)
             elif settings or field_page or roadmap or forum or use_members:
                 member_page = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
@@ -946,7 +949,7 @@ class PythonCore:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
-                      or account or account_form or emails or user_page
+                      or account or account_form or emails or user_page or group_page or member_page
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
@@ -1473,7 +1476,7 @@ class PythonCore:
                                               emails=self.email_edits and header == b"x-redmine-api-key",
                                               status=can_change_status, remove=can_remove_users,
                                               writable=_accepts(self.user_write_mode, header),
-                                              directory=not server and _accepts(self.group_mode, header),
+                                              directory=_accepts(self.group_mode, header),
                                               projects=_accepts(self.membership_mode, header),
                                               grants=_accepts(self.membership_write_mode, header),
                                               groups=_accepts(self.group_write_mode, header),

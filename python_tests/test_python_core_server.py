@@ -324,12 +324,41 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual((await client.post(path, headers=key, data={"x": "y"})).status_code, 403)
                 connect.assert_not_called()
 
+    async def test_server_group_and_member_forms_check_the_route_and_credential(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        settings = "/projects/demo/settings"
+        for mode in ("off", "oauth", "oauth+api-key"):
+            app = PythonCore(config, "redmine.example", group_mode=mode, membership_mode=mode,
+                             project_mode="oauth+api-key", field_admin_mode="oauth+api-key",
+                             roadmap_mode="oauth+api-key", forum_mode="oauth+api-key",
+                             group_write_mode="oauth", membership_write_mode="oauth")
+            with self.subTest(mode=mode), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for suffix in ("", "?tab=info", "?tab=members&tab=members", "?tab=activities",
+                                   "?tab=boards", "?tab=versions", "/issues"):
+                        result = await client.get(settings + suffix, headers=key)
+                        self.assertEqual(result.status_code, 404, suffix)
+                    for path in ("/groups", "/groups/new", settings + "?tab=members", settings + "/members",
+                                 "/projects/demo/memberships.csv", "/memberships/1/edit"):
+                        self.assertEqual((await client.get(path)).status_code, 404 if mode == "off" else 401, path)
+                    for path in ("/groups/new", "/groups/1/users/new", "/groups/2/memberships/new",
+                                 "/projects/demo/memberships/new", "/memberships/1/edit"):
+                        result = await client.get(path, headers=key)
+                        self.assertEqual(result.status_code, 404 if mode == "off" else 403, path)
+                    if mode != "off":
+                        for path in ("/groups", "/projects/demo/memberships"):
+                            result = await client.post(path, headers={"Authorization": "Bearer token"}, data={"x": "y"})
+                            self.assertEqual(result.status_code, 403, path)
+                connect.assert_not_called()
+
     async def test_user_directory_checks_each_mode_before_opening_a_server(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         key = {"X-Redmine-API-Key": "key"}
         for mode in ("off", "oauth", "oauth+api-key"):
             app = PythonCore(config, "redmine.example", user_index_mode=mode, user_write_mode="oauth",
-                             membership_mode="oauth", group_mode="oauth+api-key")
+                             membership_mode="oauth")
             with self.subTest(mode=mode), patch.object(server, "_open") as connect:
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
