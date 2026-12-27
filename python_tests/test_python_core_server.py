@@ -40,7 +40,7 @@ class ServerTest(unittest.TestCase):
                     PythonCore(db, "redmine.example", account_mode="oauth+api-key", **{key: "api-key"})
             transfers = ("download_mode", "file_write_mode", "attachment_write_mode")
             for key in (*transfers, "time_entry_write_mode", "membership_write_mode", "group_write_mode",
-                        "user_write_mode", "user_delete_mode"):
+                        "user_write_mode", "user_delete_mode", "role_write_mode", "workflow_write_mode"):
                 with self.assertRaisesRegex(ValueError, "dedicated writer"):
                     PythonCore(db, "redmine.example", **{key: "oauth"})
                 if key in transfers:
@@ -78,6 +78,51 @@ class ServerTest(unittest.TestCase):
         issue = server.Writer(db, "mysql", True, WriteOperation.UPDATE_ISSUE)
         with self.assertRaises(ValueError):
             issue.execute("UPDATE attachments SET container_id=? WHERE id=?", (1, 2))
+
+    def test_catalog_updates_check_every_column_and_reject_unknown_subqueries(self):
+        from python_core_tracker_writes import APPLY_RATIOS, CLOSE_ISSUES
+
+        db = MagicMock()
+        writer = server.Writer(db, "mysql", True, WriteOperation.APPLY_DONE_RATIOS)
+        writer.execute(APPLY_RATIOS)
+        with self.assertRaises(ValueError):
+            writer.execute(CLOSE_ISSUES, ("1", 1))
+        with self.assertRaises(ValueError):
+            writer.execute(APPLY_RATIOS.replace("lock_version=", "status_id="))
+        for column in ("lock_version", "done_ratio"):
+            writer.permissions = {grant for grant in WriteOperation.APPLY_DONE_RATIOS.value if grant[2] != column}
+            with self.assertRaises(ValueError):
+                writer.execute(APPLY_RATIOS)
+        self.assertEqual(db.cursor.call_count, 1)
+
+    def test_workflow_pages_include_noncontiguous_ids_and_partial_final_pages(self):
+        import sqlite3
+        from python_core_workflow_writes import ordered_rows
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE rows_for_revision(value TEXT, id INTEGER PRIMARY KEY)")
+        db.executemany("INSERT INTO rows_for_revision VALUES('row', ?)", [(9,), (3,), (7,), (1,)])
+        with patch.object(server, "MAX_READ_ROWS", 2):
+            def ids():
+                return [row[-1] for row in ordered_rows(db, "SELECT value,id FROM rows_for_revision", "id")]
+
+            self.assertEqual(ids(), [1, 3, 7, 9])
+            db.execute("DELETE FROM rows_for_revision WHERE id=7")
+            self.assertEqual(ids(), [1, 3, 9])
+
+    def test_workflow_snapshot_rejects_excess_rules_instead_of_truncating(self):
+        import python_core_workflow_writes as workflows
+
+        row = (1, 2, 0, 1, 0, 0, "WorkflowTransition", None, None, 1)
+        db = server.Reader(MagicMock(), "postgresql", False)
+        with patch.object(workflows, "MAX_RULES", 1), patch.object(workflows, "ordered_rows") as rows:
+            rows.return_value = [row]
+            self.assertEqual([workflows.Rule(*row)], list(workflows.workflow_rules(db)))
+            self.assertEqual("id", rows.call_args.args[-1])
+            rows.return_value = [row, (*row[:-1], 2)]
+            with self.assertRaisesRegex(ValueError, "rule limit"):
+                list(workflows.workflow_rules(db))
 
     def test_only_a_matching_binding_unlocks_permitted_file_columns(self):
         from python_core_storage import MARKER, _binding, _check_binding, _write_marker
@@ -322,6 +367,28 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                             result = await client.get("http://redmine.example" + path, headers=key)
                             self.assertEqual(result.status_code, 403)
                             self.assertEqual((await client.post(path, headers=key, data={"x": "y"})).status_code, 403)
+                connect.assert_not_called()
+
+    async def test_server_role_and_workflow_forms_require_matching_modes(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        for roles, workflows in (("off", "oauth"), ("oauth+api-key", "off"), ("oauth", "oauth+api-key")):
+            app = PythonCore(config, "redmine.example", role_mode=roles, workflow_mode=workflows,
+                             role_write_mode="oauth", workflow_write_mode="oauth")
+            with self.subTest(roles=roles, workflows=workflows), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for path, mode in (("/roles", roles), ("/roles/permissions.csv", roles),
+                                       ("/workflows", workflows), ("/trackers/fields", workflows),
+                                       ("/issue_statuses", workflows)):
+                        self.assertEqual((await client.get(path)).status_code, 404 if mode == "off" else 401)
+                    for path, mode in (("/roles/new", roles), ("/roles/2/edit", roles),
+                                       ("/workflows/copy", workflows), ("/trackers/new", workflows),
+                                       ("/issue_statuses/1/edit", workflows)):
+                        self.assertEqual((await client.get(path, headers=key)).status_code, 404 if mode == "off" else 403)
+                    for path, mode in (("/roles/permissions", roles), ("/workflows/duplicate", workflows)):
+                        result = await client.post(path, headers={"Authorization": "Bearer token"}, data={"x": "y"})
+                        self.assertEqual(result.status_code, 404 if mode == "off" else 403)
                 connect.assert_not_called()
 
     async def test_server_group_and_member_forms_check_the_route_and_credential(self):

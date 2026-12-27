@@ -166,13 +166,16 @@ class Reader:
 # Enforce the same per-operation permissions as the SQLite authorizer before
 # dispatch, including for batched link and journal updates.
 GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
-                 "attachments", "time_entries", "python_attachment_removals"}
+                 "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses"}
 SERVER_OPERATIONS = {
     "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
     "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
     "CREATE_USER", "UPDATE_USER", "CREATE_USER_FORM", "UPDATE_USER_FORM", "LOCK_USER", "DELETE_USER", "DELIVER_USERS",
     "CREATE_GROUP", "UPDATE_GROUP", "DELETE_GROUP", "ADD_GROUP_USERS", "REMOVE_GROUP_USERS",
     "CREATE_MEMBERSHIP", "UPDATE_MEMBERSHIP", "DELETE_MEMBERSHIP",
+    "CREATE_ROLE", "UPDATE_ROLE", "UPDATE_PERMISSIONS", "DELETE_ROLE", "EDIT_WORKFLOWS",
+    "CREATE_TRACKER", "UPDATE_TRACKER", "DELETE_TRACKER", "EDIT_TRACKER_FIELDS",
+    "CREATE_ISSUE_STATUS", "UPDATE_ISSUE_STATUS", "DELETE_ISSUE_STATUS", "APPLY_DONE_RATIOS",
     "CREATE_PROJECT", "UPDATE_PROJECT", "PROJECT_STATUS", "CREATE_ISSUE", "UPDATE_ISSUE",
     "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "UPDATE_ISSUE_WITH_TIME",
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",
@@ -211,7 +214,20 @@ class Writer(Reader):
                 sql += " RETURNING id"
                 returning = True
         elif match := re.fullmatch(r"UPDATE ([a-z_]+) SET (.+?)\s+WHERE\s+.+", sql, re.S):
-            # The download counter is the only assignment expression containing a comma.
+            # An inner WHERE can hide later assignments from the simple template match.
+            if "SELECT " in match[2]:
+                from python_core_tracker_writes import APPLY_RATIOS, CLOSE_ISSUES
+
+                if sql == APPLY_RATIOS:
+                    columns = ("done_ratio", "lock_version")
+                elif sql == CLOSE_ISSUES:
+                    columns = ("closed_on",)
+                else:
+                    raise ValueError("Unsupported server update")
+                for column in columns:
+                    self._require(sqlite3.SQLITE_UPDATE, "issues", column)
+                return self._run(sql, args)
+            # The download counter is the only remaining expression containing a comma.
             assignments = match[2].replace("coalesce(downloads,0)", "downloads")
             for assignment in assignments.split(","):
                 column, equal, _ = assignment.partition("=")

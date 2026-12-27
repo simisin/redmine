@@ -1238,6 +1238,196 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct policy pages restrict access and export the Rails permissions report' do
+    https!
+    @policies = :read
+    user = User.generate!
+    reader = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    pages = %w[/roles /roles/permissions /workflows /workflows/edit /workflows/permissions
+               /trackers /trackers/fields /issue_statuses]
+    assert_equal [403] * pages.size, native(pages, reader).pluck('status')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    @headers = {'X-Redmine-API-Key' => token.value}
+    assert_equal [200] * pages.size, native(pages, @headers).pluck('status')
+    assert_save 403, 'POST', '/roles', 'role[name]' => 'Blocked'
+    assert_save 403, 'PATCH', '/workflows/update', 'role_id' => '2'
+    log_user('admin', 'admin')
+    paths = %w[/roles/permissions.csv /roles/permissions.csv?ids[]=4&ids[]=3&ids[]=5&encoding=UTF-8]
+    paths.zip(native(paths, @headers)).each do |path, result|
+      assert_equal 200, result['status'], path
+      get path
+      assert_response :success
+      assert_equal Digest::SHA256.hexdigest(response.body), result['digest']
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct policy role forms preserve managed roles and protect builtins and assigned roles' do
+    https!
+    @policies = :edit
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    attrs = {'role[name]' => 'Planning', 'role[permissions][]' => %w[view_issues edit_issues],
+             'copy_workflow_from' => '2', 'revision' => form_revision('/roles/new?copy=2')}
+    assert_save 302, 'POST', '/roles', attrs
+    role = Role.find_by!(:name => 'Planning')
+    assert role.assignable?
+    assert_operator WorkflowRule.where(:role_id => role.id).count, :>, 0
+    assert_equal WorkflowRule.where(:role_id => 2).count, WorkflowRule.where(:role_id => role.id).count
+    path = "/roles/#{role.id}"
+    update = {'role[all_roles_managed]' => '0', 'role[managed_role_ids][]' => ['2'], 'role[assignable]' => '0',
+              'role[permissions_all_trackers][view_issues]' => '0',
+              'role[permissions_tracker_ids][view_issues][]' => %w[1 3], 'revision' => form_revision("#{path}/edit")}
+    assert_save 302, 'PUT', path, update
+    assert_not role.reload.assignable?
+    assert_not role.all_roles_managed?
+    assert_equal [2], role.managed_role_ids
+    assert_save 409, 'PUT', path, update
+    matrix = '/roles/permissions'
+    change = {"permissions[#{role.id}][]" => %w[view_issues manage_members], 'revision' => form_revision(matrix)}
+    assert_save 403, 'POST', matrix, change.merge('permissions[5][]' => ['manage_members'])
+    assert_includes role.reload.permissions, :edit_issues
+    assert_save 302, 'POST', matrix, change
+    assert_includes role.reload.permissions, :manage_members
+    assert_not_includes role.permissions, :edit_issues
+    assert_save 403, 'DELETE', '/roles/5', 'confirm' => '1', 'revision' => form_revision('/roles/5/edit')
+    project = Project.generate!
+    member = User.add_to_project(admin, project, role)
+    assert_save 422, 'DELETE', path, 'confirm' => '1', 'revision' => form_revision("#{path}/edit")
+    member.destroy!
+    assert_save 302, 'DELETE', path, 'confirm' => '1', 'revision' => form_revision("#{path}/edit")
+    assert_not Role.exists?(role.id)
+    assert_not WorkflowRule.exists?(:role_id => role.id)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    role.destroy! if role && Role.exists?(role.id)
+    admin&.destroy!
+  end
+
+  test 'direct policy workflows replace conditions and permissions and copy confirmed rules' do
+    https!
+    @policies = :edit
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues])
+    scope = {'tracker_id' => '1', 'role_id' => role.id.to_s, 'used_statuses_only' => '0'}
+    query = URI.encode_www_form(scope)
+    edit = "/workflows/edit?#{query}"
+    fields = "/workflows/permissions?#{query}"
+    clone = {'revision' => form_revision("/roles/new?copy=#{role.id}"), 'copy_workflow_from' => role.id,
+             'role[name]' => 'Obsolete copy'}
+    change = scope.merge('revision' => form_revision(edit), 'transitions[1][2][author]' => '1',
+                         'transitions[1][2][assignee]' => '1', 'transitions[0][2][always]' => '1')
+    assert_save 302, 'PATCH', '/workflows/update', change
+    assert_save 409, 'PATCH', '/workflows/update', change
+    assert_save 409, 'POST', '/roles', clone
+    assert_not Role.exists?(:name => 'Obsolete copy')
+    rules = WorkflowRule.where(:role_id => role.id, :tracker_id => 1)
+    assert_equal [[0, false, false], [1, true, true]], rules.order(:old_status_id).pluck(:old_status_id, :author, :assignee)
+    assert_save 302, 'PATCH', '/workflows/update', scope.merge('revision' => form_revision(edit),
+                                                               'transitions[1][2][author]' => '0')
+    assert_equal [[false, true]], rules.where(:old_status_id => 1).pluck(:author, :assignee)
+    %w[required readonly].each do |rule|
+      update = scope.merge('revision' => form_revision(fields), 'permissions[2][due_date]' => rule)
+      assert_save 302, 'PATCH', '/workflows/update_permissions', update
+      assert_equal [rule], rules.where(:field_name => 'due_date').pluck(:rule)
+    end
+    copy = {'source_tracker_id' => '1', 'source_role_id' => 'any', 'revision' => form_revision('/workflows/copy'),
+            'target_role_ids[]' => [role.id], 'target_tracker_ids[]' => ['2']}
+    assert_save 422, 'POST', '/workflows/duplicate', copy
+    target = WorkflowRule.where(:role_id => role.id, :tracker_id => 2)
+    assert_not target.exists?
+    assert_save 302, 'POST', '/workflows/duplicate', copy.merge('confirm' => '1')
+    columns = [:old_status_id, :new_status_id, :author, :assignee, :type, :field_name, :rule]
+    assert_equal rules.order(:old_status_id).pluck(*columns), target.order(:old_status_id).pluck(*columns)
+  ensure
+    https!(false)
+    role&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct policy tracker forms copy workflows and persist project links and fields' do
+    https!
+    @policies = :edit
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    project = Project.generate!
+    attrs = {'tracker[name]' => 'Dispatch', 'tracker[default_status_id]' => '2', 'tracker[project_ids][]' => [project.id],
+             'copy_workflow_from' => '1', 'revision' => form_revision('/trackers/new?copy=1')}
+    assert_save 302, 'POST', '/trackers', attrs
+    tracker = Tracker.find_by!(:name => 'Dispatch')
+    assert_equal [project.id], tracker.project_ids
+    assert_equal 2, tracker.default_status_id
+    assert WorkflowRule.exists?(:tracker_id => tracker.id)
+    path = "/trackers/#{tracker.id}"
+    assert_save 302, 'PATCH', path, 'revision' => form_revision("#{path}/edit"),
+                'tracker[private_by_default]' => '1', 'tracker[is_in_roadmap]' => '0'
+    assert tracker.reload.private_by_default?
+    assert_not tracker.is_in_roadmap?
+    fields = '/trackers/fields'
+    original = tracker.fields_bits
+    update = {'revision' => form_revision(fields), "trackers[#{tracker.id}][core_fields][]" => %w[due_date start_date]}
+    custom = "trackers[#{tracker.id}][custom_field_ids][]"
+    # The core fields are written before validating the custom field selection.
+    assert_save 400, 'POST', fields, update.merge(custom => ['0'])
+    assert_equal original, tracker.reload.fields_bits
+    assert_save 302, 'POST', fields, update.merge(custom => ['1'])
+    assert_equal %w[due_date start_date], Tracker.find(tracker.id).core_fields.sort
+    assert_equal [1], tracker.reload.custom_field_ids
+    assert_save 302, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
+    assert_not Tracker.exists?(tracker.id)
+    assert_not WorkflowRule.exists?(:tracker_id => tracker.id)
+    assert_not_includes project.reload.tracker_ids, tracker.id
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    tracker.destroy! if tracker && Tracker.exists?(tracker.id)
+    admin&.destroy!
+  end
+
+  test 'direct policy status changes close issues and require fresh confirmation for progress updates' do
+    https!
+    @policies = :edit
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    assert_not IssueStatus.where.not(:default_done_ratio => nil).exists?
+    issue = Issue.generate!
+    status = nil
+    with_settings :issue_done_ratio => 'issue_status' do
+      base = '/issue_statuses'
+      assert_save 302, 'POST', base, 'revision' => form_revision("#{base}/new"), 'issue_status[name]' => 'Audited'
+      status = IssueStatus.find_by!(:name => 'Audited')
+      path = "#{base}/#{status.id}"
+      issue.update_columns(:status_id => status.id, :closed_on => nil)
+      assert_save 302, 'PATCH', path, 'revision' => form_revision("#{path}/edit"),
+                  'issue_status[is_closed]' => '1', 'issue_status[default_done_ratio]' => '90'
+      assert status.reload.is_closed?
+      assert_equal issue.created_on, issue.reload.closed_on
+      assert_save 422, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
+      apply = "#{base}/update_issue_done_ratio"
+      params = {'revision' => form_revision(base), 'confirm' => '1'}
+      issue.update_column(:done_ratio, 10)
+      assert_save 409, 'POST', apply, params
+      assert_equal 10, issue.reload[:done_ratio]
+      version = issue.lock_version
+      assert_save 302, 'POST', apply, params.merge('revision' => form_revision(base))
+      assert_equal 90, issue.reload[:done_ratio]
+      assert_equal version + 1, issue.lock_version
+      issue.destroy!
+      assert_save 302, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
+      assert_not IssueStatus.exists?(status.id)
+    end
+  ensure
+    https!(false)
+    issue.destroy! if issue && !issue.destroyed?
+    status.destroy! if status && IssueStatus.exists?(status.id)
+    admin&.destroy!
+  end
+
   private
 
   def form_revision(path)
@@ -1337,6 +1527,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     if @remove
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
     end
+    if @policies
+      modes = %w[ROLE WORKFLOW]
+      modes += %w[ROLE_WRITE WORKFLOW_WRITE] if @policies == :edit
+      modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+    end
     if @grants
       modes = %w[GROUP MEMBERSHIP]
       modes += %w[GROUP_WRITE MEMBERSHIP_WRITE] unless @grants == :read
@@ -1355,7 +1550,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
-    if method != 'GET' || @time || @grants == true || @accounts || @personal
+    if method != 'GET' || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
@@ -1457,7 +1652,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                        base_url=("https" if headers else "http") + "://www.example.com") as client:
               for path in paths:
                   route = path.partition("?")[0]
-                  form = (route.startswith(("/users", "/groups", "/memberships", "/projects/", "/my/account"))
+                  form = (route.startswith(("/users", "/groups", "/memberships", "/projects/", "/my/account",
+                                            "/roles", "/workflows", "/trackers", "/issue_statuses"))
                           and not route.endswith((".json", ".xml", ".csv")))
                   if form and payload is not None:
                       incoming = {"Origin": "https://www.example.com", **headers}

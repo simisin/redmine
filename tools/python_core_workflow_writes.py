@@ -5,6 +5,7 @@ from collections import Counter, defaultdict, namedtuple
 from hashlib import sha256
 from itertools import product
 
+import python_core_server as server
 from python_catalog import MAX_ROWS, MAX_VALUES
 from python_core_issue_policy import CORE_FIELDS
 from python_core_membership_writes import bounded_rows
@@ -29,6 +30,35 @@ def _indexed(db, sql):
     return {r["id"]: dict(r) for r in bounded_rows(db, sql, (), MAX_ROWS)}
 
 
+def _rule_key(db):
+    return "id" if isinstance(db, server.Reader) else "rowid"
+
+
+def ordered_rows(db, sql, key):
+    """Page a single snapshot by its unique final column, including the last partial page."""
+    after = None
+    while True:
+        clause = "" if after is None else f" WHERE {key}>?"
+        args = () if after is None else (after,)
+        rows = db.execute(f"{sql}{clause} ORDER BY {key} LIMIT ?", (*args, server.MAX_READ_ROWS)).fetchall()
+        yield from rows
+        if len(rows) < server.MAX_READ_ROWS:
+            return
+        after = rows[-1][-1]
+
+
+def workflow_rules(db):
+    key = _rule_key(db)
+    rows = ordered_rows(db, f"""
+        SELECT tracker_id,role_id,old_status_id,new_status_id,author,assignee,type,field_name,rule,{key}
+        FROM workflows
+    """, key)
+    for index, row in enumerate(rows):
+        if index >= MAX_RULES:
+            raise ValueError("Workflow rule limit exceeded")
+        yield Rule(*row)
+
+
 class WorkflowData:
     def __init__(self, db):
         self.statuses = _indexed(db, """
@@ -49,10 +79,7 @@ class WorkflowData:
         self.visibility = [tuple(r) for r in bounded_rows(db, """
             SELECT role_id,custom_field_id FROM custom_fields_roles ORDER BY 1,2
         """, (), MAX_CELLS)]
-        self.rules = [Rule(*r) for r in bounded_rows(db, """
-            SELECT tracker_id,role_id,old_status_id,new_status_id,author,assignee,type,field_name,rule,rowid
-            FROM workflows ORDER BY rowid
-        """, (), MAX_RULES)]
+        self.rules = list(workflow_rules(db))
 
     def revision(self, actor, *selection):
         return sha256(repr((actor, selection, vars(self))).encode()).hexdigest()
@@ -169,10 +196,10 @@ class Matrix:
                 remove.extend(self.existing.get((t, r, sid, field), ()))
                 if rule:
                     add.append((t, r, sid, field, rule))
-        db.executemany("DELETE FROM workflows WHERE rowid=? AND type='WorkflowPermission'", remove)
+        db.executemany(f"DELETE FROM workflows WHERE {_rule_key(db)}=? AND type='WorkflowPermission'", remove)
         db.executemany("""
             INSERT INTO workflows(tracker_id,role_id,old_status_id,new_status_id,author,assignee,type,field_name,rule)
-            VALUES(?,?,?,0,0,0,'WorkflowPermission',?,?)
+            VALUES(?,?,?,0,FALSE,FALSE,'WorkflowPermission',?,?)
         """, add)
 
     def _transitions(self, db, changes):
@@ -192,7 +219,7 @@ class Matrix:
                     grants.append(changes[key] == "1" if key in changes else (t, r) in self.states.get(key, {}))
                 if any(grants):
                     add.append((t, r, old, new, *grants))
-        db.executemany("DELETE FROM workflows WHERE rowid=? AND type='WorkflowTransition'", remove)
+        db.executemany(f"DELETE FROM workflows WHERE {_rule_key(db)}=? AND type='WorkflowTransition'", remove)
         db.executemany("""
             INSERT INTO workflows(tracker_id,role_id,old_status_id,new_status_id,author,assignee,type)
             VALUES(?,?,?,?,?,?,'WorkflowTransition')
