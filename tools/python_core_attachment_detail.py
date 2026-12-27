@@ -95,12 +95,11 @@ def _visible_time_entry(db: sqlite3.Connection, owner: int, caller: Caller | Non
 
 def _custom_value(db: sqlite3.Connection, identifier: int, attachment_id: int, caller: Caller | None) -> None:
     field = db.execute("""
-        SELECT v.customized_type, v.customized_id, f.id, f.visible
+        SELECT v.customized_type, v.customized_id, f.id, f.visible, f.type
         FROM custom_values v JOIN custom_fields f ON f.id=v.custom_field_id
         WHERE v.id=? AND f.field_format='attachment' AND v.value=?
-          AND f.type=v.customized_type || 'CustomField'
     """, (identifier, str(attachment_id))).fetchone()
-    if field is None:
+    if field is None or field["type"] != field["customized_type"] + "CustomField":
         raise LoginRequired
     kind, owner = field["customized_type"], _id(field["customized_id"])
     if kind == "Issue":

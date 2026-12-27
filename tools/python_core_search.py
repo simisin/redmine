@@ -167,7 +167,7 @@ def _predicate(source: Source, words: list[str], params: dict, access: Access, a
         # Rails unions matches per relation. All terms must match the same related record.
         if not titles and source.model in ("Issue", "Project", "Document"):
             args.extend([source.model, source.model + "CustomField"])
-            visibility = "1" if access.admin else "f.visible=1"
+            visibility = "TRUE" if access.admin else "f.visible=TRUE"
             if access.caller and not access.admin:
                 # CustomField#visibility_by_project_condition uses actual membership rows.
                 visibility += f""" OR EXISTS (
@@ -180,13 +180,13 @@ def _predicate(source: Source, words: list[str], params: dict, access: Access, a
                 applicable = """
                     AND EXISTS (SELECT 1 FROM custom_fields_trackers ct
                                 WHERE ct.custom_field_id=f.id AND ct.tracker_id=i.tracker_id)
-                    AND (f.is_for_all=1 OR EXISTS (SELECT 1 FROM custom_fields_projects cp
+                    AND (f.is_for_all=TRUE OR EXISTS (SELECT 1 FROM custom_fields_projects cp
                          WHERE cp.custom_field_id=f.id AND cp.project_id=i.project_id))
                 """
             clauses.append(f"""EXISTS (
                 SELECT 1 FROM custom_values v JOIN custom_fields f ON f.id=v.custom_field_id
                 WHERE v.customized_type=? AND v.customized_id=i.id AND f.type=?
-                AND ({visibility}) AND f.searchable=1 {applicable}
+                AND ({visibility}) AND f.searchable=TRUE {applicable}
                 AND {_matches(("v.value",), words, all_words, args)})""")
         if not titles and source.model == "Issue":
             # ActsAsSearchable requires view_private_notes even for the author.
@@ -200,10 +200,10 @@ def _predicate(source: Source, words: list[str], params: dict, access: Access, a
         args.append(source.model)
         clauses.append(guard + "EXISTS (SELECT 1 FROM attachments a WHERE a.container_type=? AND a.container_id=i.id "
                        f'AND {_matches(("a.filename", "a.description"), words, all_words, args)})')
-    return "(" + " OR ".join(clauses or ["0"]) + ")"
+    return "(" + " OR ".join(clauses or ["FALSE"]) + ")"
 
 
-def hit_query(allowed, access, words, params, *, file_projects=None):
+def hit_query(allowed, access, words, params, *, file_projects=None, engine="sqlite"):
     """Build the authorized hit relation before pagination or type counts."""
     queries, args = [], []
     for priority, (kind, projects) in enumerate(allowed.items()):
@@ -214,14 +214,19 @@ def hit_query(allowed, access, words, params, *, file_projects=None):
             visible, bindings = access.visible()
             args.extend(bindings)
             if params.get("open_issues", "").strip():
-                visible += " AND s.is_closed=0"
+                visible += " AND s.is_closed=FALSE"
         else:
             visible = f"{source.project} IN ({_marks(projects)})"
             args.extend(projects)
         condition = _predicate(source, words, params, access, args, file_projects)
         # Rails ranks by epoch seconds. Ignore fractional seconds before comparing IDs.
+        score = {
+            "sqlite": f"strftime('%s',substr({source.date},1,19)) + 0",
+            "postgresql": f"floor(extract(epoch FROM {source.date}))",
+            "mysql": f"timestampdiff(SECOND,'1970-01-01',{source.date})",
+        }[engine]
         queries.append(f"""
-            SELECT '{kind}' AS kind, i.id, strftime('%s',substr({source.date},1,19)) + 0 AS rank,
+            SELECT '{kind}' AS kind, i.id, {score} AS hit_time,
                    {priority} AS priority FROM {source.tables} WHERE {visible} AND {condition}
         """)
     return " UNION ALL ".join(queries), args
@@ -230,16 +235,16 @@ def hit_query(allowed, access, words, params, *, file_projects=None):
 def _page(db: sqlite3.Connection, pid: int | None, words: list[str], params: dict,
           offset: int, limit: int, caller: Caller | None) -> tuple[int, list]:
     allowed, access = _access(db, pid, params, caller)
-    hits, args = hit_query(selected_types(allowed, params), access, words, params)
+    hits, args = hit_query(selected_types(allowed, params), access, words, params, engine=getattr(db, "engine", "sqlite"))
     if not hits:
         return 0, []
     # The key-tracking connection permits direct reads and rejects named SQL sources.
     rows = db.execute(f"""
-        SELECT count(*) OVER () AS total, kind, id FROM ({hits})
-        ORDER BY rank DESC,id DESC,priority LIMIT ? OFFSET ?
+        SELECT count(*) OVER () AS total, kind, id FROM ({hits}) hits
+        ORDER BY hit_time DESC,id DESC,priority LIMIT ? OFFSET ?
     """, (*args, limit, offset)).fetchall()
     if not rows:
-        total = db.execute(f"SELECT count(*) FROM ({hits})", args).fetchone()[0] if offset else 0
+        total = db.execute(f"SELECT count(*) FROM ({hits}) hits", args).fetchone()[0] if offset else 0
         return total, []
     return rows[0]["total"], [(row["kind"], _id(row["id"])) for row in rows]
 

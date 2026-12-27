@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from python_core_server import TOKEN_UPDATE
 from python_catalog import ApiDisabled, WriteOperation, _boolean, account_snapshot
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -81,9 +82,7 @@ def _record_usage(db: sqlite3.Connection, token: sqlite3.Row, now: datetime) -> 
     if token["updated_on"] is not None and _utc(token["updated_on"]) > now - timedelta(minutes=1):
         return
     updated = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
-    count = db.execute("""
-        UPDATE tokens SET updated_on=? WHERE id=? AND user_id=? AND action='api' AND value=?
-    """, (updated, _id(token["id"]), token["user_id"], token["value"])).rowcount
+    count = db.execute(TOKEN_UPDATE, (updated, _id(token["id"]), token["user_id"], token["value"])).rowcount
     if count != 1:
         raise InvalidCredential
 

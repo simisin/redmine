@@ -35,11 +35,11 @@ def principal_visible(db: sqlite3.Connection, identifier: int, caller: Caller | 
 def principal_scope(db, caller):
     """Restrict a query on users u to visible principals. The caller applies status filters."""
     if caller and caller.admin:
-        return "1", ()
+        return "TRUE", ()
     # Principal.visible consults personal memberships before the built-in role.
     uid = caller.user["id"] if caller else None
     direct = db.execute("""
-        SELECT count(*), max(r.users_visibility='all')
+        SELECT count(*), max(CASE WHEN r.users_visibility='all' THEN 1 ELSE 0 END)
         FROM members m
         JOIN projects p ON p.id=m.project_id AND p.status<>9
         LEFT JOIN member_roles mr ON mr.member_id=m.id
@@ -48,13 +48,13 @@ def principal_scope(db, caller):
     """, (uid,)).fetchone()
     if direct[0]:
         if direct[1] == 1:
-            return "1", ()
+            return "TRUE", ()
     else:
         roles = db.execute("SELECT users_visibility FROM roles WHERE builtin=? LIMIT 2", (1 if caller else 2,)).fetchall()
         if len(roles) != 1 or roles[0][0] not in ("all", "members_of_visible_projects"):
             raise ValueError("Invalid principal visibility")
         if roles[0][0] == "all":
-            return "1", ()
+            return "TRUE", ()
     visible, args = project_visibility("p", caller)
     return f"""u.id=? OR EXISTS (
         SELECT 1 FROM members m JOIN projects p ON p.id=m.project_id
@@ -121,7 +121,7 @@ def parse_includes(raw: str) -> set[str]:
 
 def default_address(db: sqlite3.Connection, uid: int) -> str | None:
     addresses = db.execute(
-        "SELECT address FROM email_addresses WHERE user_id=? AND is_default=1 LIMIT 2", (uid,),
+        "SELECT address FROM email_addresses WHERE user_id=? AND is_default=TRUE LIMIT 2", (uid,),
     ).fetchall()
     if len(addresses) > 1:
         raise ValueError("Ambiguous default email address")
@@ -187,7 +187,7 @@ def _index_items(db: sqlite3.Connection, rows: list[sqlite3.Row], avatar_server:
     marks = ",".join("?" for _ in ids)
     addresses = {}
     for uid, address in db.execute(
-        f"SELECT user_id,address FROM email_addresses WHERE user_id IN ({marks}) AND is_default=1", ids,
+        f"SELECT user_id,address FROM email_addresses WHERE user_id IN ({marks}) AND is_default=TRUE", ids,
     ):
         if uid in addresses:
             raise ValueError("Ambiguous default email address")

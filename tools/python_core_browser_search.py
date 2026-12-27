@@ -92,7 +92,7 @@ def _matches(db, access, selected, params, words, number, limit):
     if offset >= sum(counts.values()):
         return counts, []
     rows = db.execute(f"""SELECT kind,id FROM ({hits})
-        ORDER BY rank DESC,id DESC,priority LIMIT ? OFFSET ?""", (*args, limit, offset))
+        ORDER BY hit_time DESC,id DESC,priority LIMIT ? OFFSET ?""", (*args, limit, offset))
     return counts, [(kind, _id(iid)) for kind, iid in rows]
 
 

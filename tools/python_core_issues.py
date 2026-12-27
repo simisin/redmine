@@ -154,16 +154,16 @@ class Access:
                 continue
             condition = "(" + " OR ".join(scoped) + ")"
             if visibility == "public":
-                condition += " AND i.is_private=0"
+                condition += " AND i.is_private=FALSE"
             elif visibility in ("own", "default"):
                 own = """i.author_id=? OR i.assigned_to_id=? OR i.assigned_to_id IN (
                     SELECT group_id FROM groups_users WHERE user_id=?)"""
                 args.extend([self.uid] * 3)
-                condition += " AND (" + ("i.is_private=0 OR " if visibility == "default" else "") + own + ")"
+                condition += " AND (" + ("i.is_private=FALSE OR " if visibility == "default" else "") + own + ")"
             clauses.append(condition)
         if len(args) > MAX_VALUES:
             raise ValueError("Too many tracker restrictions")
-        return "(" + (" OR ".join(clauses) or "0") + ")", args
+        return "(" + (" OR ".join(clauses) or "FALSE") + ")", args
 
 
 def editor_snapshot(path, credential, session, operation=None):
@@ -187,7 +187,8 @@ def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: C
         visible += " AND p.id IN (SELECT project_id FROM issues WHERE fixed_version_id=?)"
         args = (*args, version_id)
     projects = db.execute(
-        f"""SELECT p.id, max(m.name='issue_tracking') AS issues, max(m.name='time_tracking') AS hours
+        f"""SELECT p.id, max(CASE WHEN m.name='issue_tracking' THEN 1 ELSE 0 END) AS issues,
+                  max(CASE WHEN m.name='time_tracking' THEN 1 ELSE 0 END) AS hours
            FROM projects p JOIN enabled_modules m ON m.project_id=p.id
            WHERE {visible} AND p.status IN (1,5) AND m.name IN ({_marks(modules)})
            GROUP BY p.id LIMIT ?""", (*args, *modules, MAX_ROWS + 1),
@@ -311,7 +312,7 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
         if field == "status_id" and value in ("o", "open", "c", "closed", "*"):
             if value != "*":
                 clauses.append("s.is_closed=?")
-                args.append(int(value.startswith("c")))
+                args.append(value.startswith("c"))
             continue
         if field in ("assigned_to_id", "fixed_version_id", "category_id") and value in ("*", "!*"):
             clauses.append(f"i.{field} IS " + ("NULL" if value == "!*" else "NOT NULL"))
@@ -338,7 +339,7 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
             clauses.append(f"(i.{column} IS NULL OR i.{column} NOT IN ({_marks(ids)}))")
         else:
             clauses.append(f"i.{column} IN ({_marks(ids)})")
-        args.extend(map(int, ids))
+        args.extend(bool(int(v)) if field == "is_private" else int(v) for v in ids)
 
 
 def project_scope(db, key, access, *, time_entries=False):
@@ -377,7 +378,7 @@ def descendant_estimates(db, rows, access):
     if parents:
         visible, args = access.visible()
         estimates = dict(db.execute(
-            "SELECT parent.id, total(i.estimated_hours)" + DESCENDANTS +
+            "SELECT parent.id, coalesce(sum(i.estimated_hours),0.0)" + DESCENDANTS +
             f" WHERE parent.id IN ({_marks(parents)}) AND {visible} GROUP BY parent.id",
             (*parents, *args),
         ))
@@ -391,7 +392,7 @@ def _totals(db, rows, access):
     if timed and (access.time_projects or access.caller):
         scope, args = access.time_scope()
         results = db.execute(
-            "SELECT parent.id, total(CASE WHEN i.id=parent.id THEN t.hours END), total(t.hours)" +
+            "SELECT parent.id, coalesce(sum(CASE WHEN i.id=parent.id THEN t.hours END),0.0), coalesce(sum(t.hours),0.0)" +
             DESCENDANTS + " JOIN time_entries t ON t.issue_id=i.id "
             f"WHERE parent.id IN ({_marks(timed)}) AND {scope} GROUP BY parent.id", (*timed, *args),
         )

@@ -232,8 +232,8 @@ def _field(db: sqlite3.Connection, name: str, project_id: int | None) -> sqlite3
         raise ValueError("Unsupported grouping column")
     field = db.execute("""
         SELECT f.id, f.field_format, f.is_filter, f.multiple
-        FROM custom_fields f WHERE f.type='IssueCustomField' AND f.id=? AND f.visible=1
-          AND (? IS NULL OR f.is_for_all=1 OR EXISTS (
+        FROM custom_fields f WHERE f.type='IssueCustomField' AND f.id=? AND f.visible=TRUE
+          AND (? IS NULL OR f.is_for_all=TRUE OR EXISTS (
             SELECT 1 FROM custom_fields_projects cp JOIN projects child ON child.id=cp.project_id
             JOIN projects parent ON parent.id=? WHERE cp.custom_field_id=f.id
               AND child.lft>=parent.lft AND child.rgt<=parent.rgt))
@@ -247,7 +247,7 @@ def _field(db: sqlite3.Connection, name: str, project_id: int | None) -> sqlite3
 FIELD_SCOPE = """
     WHERE f.id=? AND EXISTS (SELECT 1 FROM custom_fields_trackers ct
         WHERE ct.custom_field_id=f.id AND ct.tracker_id=i.tracker_id)
-      AND (f.is_for_all=1 OR EXISTS (SELECT 1 FROM custom_fields_projects cp
+      AND (f.is_for_all=TRUE OR EXISTS (SELECT 1 FROM custom_fields_projects cp
         WHERE cp.custom_field_id=f.id AND cp.project_id=i.project_id))
 """
 FIELD_VALUES = """

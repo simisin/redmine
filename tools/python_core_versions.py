@@ -28,11 +28,11 @@ def _hours(db: sqlite3.Connection, version_id: int, caller: Caller | None) -> di
     # Rails scopes estimates to visible issues but sums time entries across the version.
     visible, args = project_access(db, caller=caller, version_id=version_id).visible()
     estimate = db.execute(
-        f"SELECT total(i.estimated_hours) FROM issues i WHERE i.fixed_version_id=? AND {visible}",
+        f"SELECT coalesce(sum(i.estimated_hours),0.0) FROM issues i WHERE i.fixed_version_id=? AND {visible}",
         (version_id, *args),
     ).fetchone()[0]
     spent = db.execute(
-        "SELECT total(t.hours) FROM time_entries t JOIN issues i ON i.id = t.issue_id "
+        "SELECT coalesce(sum(t.hours),0.0) FROM time_entries t JOIN issues i ON i.id = t.issue_id "
         "WHERE i.fixed_version_id = ?", (version_id,),
     ).fetchone()[0]
     if not all(isinstance(v, float) and math.isfinite(v) for v in (estimate, spent)):
