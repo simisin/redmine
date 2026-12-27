@@ -859,7 +859,137 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct personal settings persist across requests and reject stale forms' do
+    https!
+    @personal = :profile
+    user = User.generate!(:language => 'en')
+    project = Project.generate!
+    User.add_to_project(user, project, Role.find(2))
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    path = '/my/account'
+    api = "#{path}.json"
+    first = account_revision(path)
+    assert_save 400, 'PUT', api, :user => {:admin => true}
+    assert_save 400, 'PUT', api, :user => {:mail => 'disabled@example.net'}
+    assert_save 403, 'PUT', api, :user => {:notified_project_ids => ['999999']}
+    assert_save 422, 'PUT', api, :user => {:firstname => ''}, :pref => {:time_zone => 'Tokyo'}
+    assert_not_equal 'Tokyo', user.reload.pref.time_zone
+    attrs = {:firstname => 'Avery', :language => 'fr', :mail_notification => 'selected',
+             :notified_project_ids => [project.id], :custom_fields => [{:id => 4, :value => '555-0188'}]}
+    pref = {:time_zone => 'Tokyo', :hide_mail => false, :comments_sorting => 'desc',
+            :auto_watch_on => ['issue_assigned_to_me'], :recently_used_projects => '8'}
+    assert_save 204, 'PUT', api, :user => attrs, :pref => pref
+    assert_equal 'Avery', user.reload.firstname
+    assert_equal 'fr', user.language
+    assert_equal '555-0188', user.custom_field_value(4)
+    assert_equal [project.id], user.notified_projects_ids
+    assert_equal 'Tokyo', user.pref.time_zone
+    assert_not user.pref.hide_mail?
+    assert_equal 'desc', user.pref.comments_sorting
+    assert_equal ['issue_assigned_to_me'], user.pref.auto_watch_on
+    assert_equal 8, user.pref.recently_used_projects
+    form = {'_method' => 'put', 'user[lastname]' => 'West', 'pref[textarea_font]' => 'monospace'}
+    assert_save 409, 'POST', path, form.merge('revision' => first)
+    assert_not_equal 'West', user.reload.lastname
+    form['revision'] = account_revision(path)
+    assert_save 302, 'POST', path, form
+    assert_equal 'West', user.reload.lastname
+    assert_equal 'monospace', user.pref.textarea_font
+    assert_equal 'desc', user.pref.comments_sorting
+    assert_save 204, 'PUT', "#{path}.xml", '<user><lastname>North</lastname></user>'
+    assert_equal 'North', user.reload.lastname
+    assert_not user.admin?
+    assert_not Token.exists?(:user => user, :action => 'session')
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct personal email edits recheck aliases, ownership and delivery' do
+    https!
+    @personal = :email
+    user = User.generate!
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    administrator = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    base = "/users/#{user.id}/email_addresses"
+    assert_equal 403, native(["/users/#{admin.id}/email_addresses"], @headers).first['status']
+    assert_equal 403, native([base], administrator).first['status']
+    @accounts = true
+    assert_equal 200, native([base], administrator).first['status']
+    @accounts = false
+    previous = user.mail
+    current = 'primary@example.net'
+    backup = 'secondary@example.net'
+    sessions = %w[session recovery autologin].map {|action| Token.create!(:user => user, :action => action)}
+    assert_save 204, 'PUT', '/my/account.json', :user => {:mail => current, :custom_fields => [{:id => 4, :value => '555'}]}
+    assert_equal current, user.reload.mail
+    assert_equal '555', user.custom_field_value(4)
+    assert_not Token.exists?(:id => sessions.map(&:id))
+    assert_equal [current, previous], native([], @headers, :method => 'USER_MAIL')
+    primary = user.email_addresses.find_by!(:is_default => true)
+    form = {'revision' => account_revision(base), 'email_address[address]' => backup}
+    assert_save 404, 'DELETE', "#{base}/#{primary.id}", 'revision' => form['revision']
+    assert_save 422, 'POST', base, form.merge('email_address[address]' => current.upcase)
+    assert_save 302, 'POST', base, form
+    assert_save 409, 'POST', base, form
+    extra = user.email_addresses.find_by!(:address => backup)
+    assert extra.notify?
+    extra.update_column(:address, 'Secondary@example.net')
+    assert_equal [current], native([], @headers, :method => 'USER_MAIL')
+    extra.update_column(:address, backup)
+    detail = "#{base}/#{extra.id}"
+    assert_save 302, 'POST', detail, '_method' => 'patch', 'revision' => account_revision(base), 'notify' => '0'
+    assert_not extra.reload.notify?
+    assert_equal [current, backup], native([], @headers, :method => 'USER_MAIL')
+    assert_save 302, 'PATCH', detail, 'revision' => account_revision(base), 'notify' => '1'
+    assert extra.reload.notify?
+    assert_equal [current, backup], native([], @headers, :method => 'USER_MAIL')
+    recovery = Token.create!(:user => user, :action => 'recovery')
+    assert_save 302, 'DELETE', detail, 'revision' => account_revision(base)
+    assert_not EmailAddress.exists?(extra.id)
+    assert_not Token.exists?(recovery.id)
+    replacement = User.generate!(:mail => backup)
+    assert_equal [current], native([], @headers, :method => 'USER_MAIL')
+    assert_equal 0, queued('python_user_notifications', 'user_id', user.id, user.id)
+  ensure
+    https!(false)
+    replacement&.destroy!
+    user&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct personal email changes roll back without the notification queue' do
+    https!
+    @personal = :email
+    db = ActiveRecord::Base.connection
+    user = User.generate!
+    original = user.mail
+    name = user.firstname
+    session = Token.create!(:user => user, :action => 'session')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    db.execute('ALTER TABLE python_user_notifications RENAME TO unavailable_user_notifications')
+    renamed = true
+    assert_save 503, 'PUT', '/my/account.json', :user => {:mail => 'new@example.net', :firstname => 'Modified'}
+    assert_equal original, user.reload.mail
+    assert_equal name, user.firstname
+    assert Token.exists?(session.id)
+  ensure
+    db.execute('ALTER TABLE unavailable_user_notifications RENAME TO python_user_notifications') if renamed
+    https!(false)
+    user&.destroy!
+  end
+
   private
+
+  def account_revision(path)
+    result = native([path], @headers).first
+    assert_equal 200, result['status'], path
+    assert_equal 'private, no-store', result['cache']
+    assert_match(/\A[a-f0-9]{64}\z/, result['revision'])
+    result['revision']
+  end
 
   def enable_files
     skip 'Requires a bound test directory and writer' unless ENV['REDMINE_SERVER_TEST_WRITER'] && ENV['REDMINE_SERVER_TEST_FILES']
@@ -960,7 +1090,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
-    if method != 'GET' || @time || @grants || @accounts
+    if @personal
+      settings['REDMINE_PYTHON_CORE_ACCOUNT_MODE'] = 'oauth+api-key'
+      settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
+      settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
+    end
+    if method != 'GET' || @time || @grants || @accounts || @personal
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
@@ -979,7 +1114,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
   def script
     <<~PYTHON
-      import asyncio, hashlib, json, sys
+      import asyncio, hashlib, json, re, sys
       import httpx
       sys.path.insert(0, sys.argv[1])
       from python_core import create_app
@@ -1061,7 +1196,14 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
           async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                        base_url=("https" if headers else "http") + "://www.example.com") as client:
               for path in paths:
-                  if path.startswith("/uploads."):
+                  form = path == "/my/account" or "/email_addresses" in path
+                  if form and payload is not None:
+                      incoming = {"Origin": "https://www.example.com", **headers}
+                      response = await client.request(method, path, headers=incoming, data=payload)
+                  elif path == "/my/account.xml" and isinstance(payload, str):
+                      incoming = {**headers, "Content-Type": "application/xml"}
+                      response = await client.request(method, path, headers=incoming, content=payload.encode())
+                  elif path.startswith("/uploads."):
                       incoming = {**headers, "Content-Type": "application/octet-stream"}
                       response = await client.post(path, headers=incoming, content=payload.encode())
                   else:
@@ -1075,6 +1217,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   results.append(dict(status=response.status_code, media=response.headers.get("content-type"),
                                       cache=response.headers.get("cache-control"),
                                       digest=hashlib.sha256(response.content).hexdigest()))
+                  if form and response.status_code == 200:
+                      token = re.search('name="revision" value="([a-f0-9]{64})"', response.text)
+                      results[-1]["revision"] = token[1] if token else None
           print(json.dumps(results))
 
       asyncio.run(run())

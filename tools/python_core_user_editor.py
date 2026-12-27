@@ -55,9 +55,9 @@ def principal_controls(db, uid, today, model, *, visible_roles=None, personal=Fa
         if value:
             values[fid].append(value)
     # My account uses editability, independent of visibility on public profiles.
-    scope = "AND editable=1" if personal else ""
+    scope = "AND editable=TRUE" if personal else ""
     fields = bounded_rows(db, f"""
-        SELECT id,name,field_format,multiple,is_required,default_value,regexp,format_store,possible_values,visible,
+        SELECT id,name,field_format,multiple,is_required,default_value,custom_fields.regexp,format_store,possible_values,visible,
                min_length,max_length
         FROM custom_fields WHERE type=? {scope} ORDER BY position,id
     """, (model + "CustomField",), MAX_ROWS)

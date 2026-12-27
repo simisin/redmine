@@ -118,11 +118,12 @@ def _address_notice(db, row):
         """, dict(row)).fetchone()
     else:
         owner = db.execute("""
-            SELECT e.is_default FROM email_addresses e JOIN users u ON u.id=e.user_id
+            SELECT e.is_default,e.address FROM email_addresses e JOIN users u ON u.id=e.user_id
             WHERE u.type='User' AND u.id=:user_id AND e.id=:address_id AND e.address=:address
             AND (e.is_default=TRUE OR e.notify=TRUE OR (:kind='alias_disabled' AND e.address=:event_address))
         """, dict(row)).fetchone()
-    if not owner:
+    # Server collations can equate different mailbox spellings.
+    if not owner or (kind != "former_alias" and owner["address"] != row["address"]):
         return None
     translate = translator(db, row["user_id"])
     event = "remove" if kind == "former_alias" else ADDRESS_EVENTS[kind]

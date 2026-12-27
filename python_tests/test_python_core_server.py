@@ -35,6 +35,9 @@ class ServerTest(unittest.TestCase):
                         create_app()
             with self.assertRaisesRegex(ValueError, "REST reads"):
                 PythonCore(db, "redmine.example", browser_mode="read")
+            for key in ("account_write_mode", "account_email_mode"):
+                with self.assertRaisesRegex(ValueError, "dedicated writer"):
+                    PythonCore(db, "redmine.example", account_mode="oauth+api-key", **{key: "api-key"})
             transfers = ("download_mode", "file_write_mode", "attachment_write_mode")
             for key in (*transfers, "time_entry_write_mode", "membership_write_mode", "group_write_mode",
                         "user_write_mode", "user_delete_mode"):
@@ -292,6 +295,34 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         result = await client.delete(path, headers={"X-Redmine-API-Key": "key"})
                         self.assertEqual(result.status_code, disabled if mode == "off" else 403)
                         connect.assert_not_called()
+
+    async def test_personal_writes_require_opt_in_and_one_https_api_key(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        oauth = {"Authorization": "Bearer token"}
+        aliases = "/users/3/email_addresses"
+        for mode, write, email in (("oauth", "api-key", "api-key"), ("oauth+api-key", "off", "api-key"),
+                                   ("oauth+api-key", "api-key", "off"), ("oauth+api-key", "api-key", "api-key")):
+            app = PythonCore(config, "redmine.example", account_mode=mode, account_write_mode=write,
+                             account_email_mode=email)
+            active = mode == "oauth+api-key" and write == "api-key"
+            transport = httpx.ASGITransport(app=app)
+            with self.subTest(mode=mode, write=write, email=email), patch.object(server, "_open") as connect:
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    self.assertEqual((await client.get("/my/account")).status_code, 401 if active else 404)
+                    self.assertEqual((await client.get(aliases)).status_code, 401 if active and email == "api-key" else 404)
+                    for path in ("/my/account.json", "/my/account.xml"):
+                        result = await client.put(path, headers=oauth, json={})
+                        self.assertEqual(result.status_code, 403 if active else 405)
+                    self.assertEqual((await client.get("/my/password", headers=key)).status_code, 404)
+                    if active and email == "api-key":
+                        for path in ("/my/account", aliases):
+                            for headers in (oauth, oauth | key, key | {"Cookie": "sid=test"}):
+                                self.assertEqual((await client.get(path, headers=headers)).status_code, 403)
+                            result = await client.get("http://redmine.example" + path, headers=key)
+                            self.assertEqual(result.status_code, 403)
+                            self.assertEqual((await client.post(path, headers=key, data={"x": "y"})).status_code, 403)
+                connect.assert_not_called()
 
     async def test_user_write_and_delete_modes_are_independent(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
