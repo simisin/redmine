@@ -186,8 +186,8 @@ class PythonCore:
         if browser_mode not in ("off", "local"):
             raise ValueError("Invalid browser authentication mode")
         if isinstance(database, ServerDatabase):
-            if browser_project_mode != "off" or browser_issue_mode != "off":
-                raise ValueError("Server browser sessions support accounts, dashboards and time tracking only")
+            if browser_project_mode != "off":
+                raise ValueError("Server browser sessions do not support project pages")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (browser_mode, project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
@@ -541,6 +541,18 @@ class PythonCore:
         bulk = None
         journal_diff = JOURNAL_DIFF.fullmatch(path) if session_issues else None
         quote_form = QUOTE_FORM.fullmatch(path) if session_issues and can_update else None
+        journal_form = JOURNAL_FORM.fullmatch(path) if self.browser_journals and not header_auth else None
+        reaction_form = REACTION_FORM.fullmatch(path) if self.browser_reaction_mode == "edit" and not header_auth else None
+        delegated = path in WATCHER_ACTIONS and not header_auth and bool(self.watcher_modes)
+        subscription = path == WATCH_PATH and not header_auth and bool(self.subscription_types)
+        watcher_form = WATCHER_FORM.fullmatch(path) if self.browser_watcher_mode == "edit" and not header_auth else None
+        relation_form = RELATION_FORM.fullmatch(path) if self.browser_relation_mode == "edit" and not header_auth else None
+        browser_upload = None
+        if not header_auth and self.browser_issue_files == "read+write":
+            browser_upload = ISSUE_UPLOAD_PATH.fullmatch(path)
+            if browser_upload and ("create" if browser_upload["project"] else "update") not in self.browser_writes:
+                return await respond(404)
+        issue_interaction = reaction_form or journal_diff or quote_form or journal_form or watcher_form or relation_form
         use_actions = session_issues and "menu" in self.browser_actions
         if use_actions:
             delete_form = "delete" in self.browser_actions and path == "/issues/bulk_delete"
@@ -577,6 +589,7 @@ class PythonCore:
         if server and not (browser or wizard or project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
+                           or issue_interaction or browser_upload or delegated or subscription
                            or watcher or menu or delete_form or bulk
                            or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
@@ -596,13 +609,7 @@ class PythonCore:
         role = ROLE_PATH.fullmatch(path)
         group = GROUP_PATH.fullmatch(path)
         user = USER_PATH.fullmatch(path)
-        journal_form = JOURNAL_FORM.fullmatch(path) if self.browser_journals and not header_auth else None
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
-        reaction_form = REACTION_FORM.fullmatch(path) if self.browser_reaction_mode == "edit" and not header_auth else None
-        delegated = path in WATCHER_ACTIONS and not header_auth and bool(self.watcher_modes)
-        subscription = path == WATCH_PATH and not header_auth and bool(self.subscription_types)
-        watcher_form = WATCHER_FORM.fullmatch(path) if self.browser_watcher_mode == "edit" and not header_auth else None
-        relation_form = RELATION_FORM.fullmatch(path) if self.browser_relation_mode == "edit" and not header_auth else None
         search_page = BROWSER_SEARCH.fullmatch(path) if use_projects and self.browser_search else None
         use_wiki = use_projects and self.browser_wiki_mode != "off"
         autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
@@ -664,12 +671,7 @@ class PythonCore:
             self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files or self.browser_wiki_files
             or self.browser_content_files
         )
-        browser_upload = None
-        if not header_auth and self.browser_issue_files == "read+write":
-            browser_upload = ISSUE_UPLOAD_PATH.fullmatch(path)
-            if browser_upload and ("create" if browser_upload["project"] else "update") not in self.browser_writes:
-                return await respond(404)
-            streaming = streaming or browser_upload
+        streaming = streaming or browser_upload
         wiki_stream = None
         if use_wiki and self.browser_wiki_mode == "edit+files":
             wiki_stream = WIKI_UPLOAD_PATH.fullmatch(path)
@@ -738,8 +740,7 @@ class PythonCore:
             self.browser_schedules or reader in (read_issue_list, read_issue_view, read_issue_report)
         )
         browser_form = issue_form if session_issues and path != "/issues" else None
-        browser_route = (reaction_form or journal_diff or quote_form or journal_form or watcher_form or relation_form
-                         or browser_gantt_save or browser_agile or browser_form
+        browser_route = (issue_interaction or browser_gantt_save or browser_agile or browser_form
                          or (linked if browser_issue else None))
         if browser_issue and not browser_form and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
@@ -961,7 +962,8 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (browser or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
+            elif not (browser or issue_interaction or browser_upload or delegated or subscription
+                      or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk

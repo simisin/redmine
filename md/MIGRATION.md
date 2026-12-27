@@ -357,7 +357,8 @@ working days, dates, locks and queued deliveries before accepting a copy.
 Reload the chart after a stale preference response (409).
 
 Use [issue actions](#direct-issue-actions) on the Gantt chart and calendar.
-Keep browser sessions on Rails. To edit queries, enable the [query editor](#direct-lists-reports-and-saved-queries).
+For local sessions, use [browser issue settings](#direct-browser-issues).
+For header-based query edits, enable the [query editor](#direct-lists-reports-and-saved-queries).
 To exercise both adapters, run
 the server integration suite above with its reader and writer accounts and
 the filter `-i /direct_schedule/`.
@@ -385,7 +386,8 @@ Changing public queries to private or role visibility clears affected
 project defaults. Reload the editor after a stale revision response (409).
 
 Server lists support GET and HEAD. Issue and time REST writes remain
-independent. Keep browser sessions on Rails. Run the server integration suite with
+independent. For local sessions, see [browser issues](#direct-browser-issues)
+and [browser time tracking](#direct-browser-time-tracking). Run the server integration suite with
 `-i /direct_queries/` to check both adapters with restricted accounts.
 
 ### Direct issue pages and forms
@@ -467,7 +469,7 @@ credentials. Set each required switch after `REDMINE_PYTHON_CORE_` to
   updates. Hidden issues count toward the project limit.
 
 The same credential must pass the read and applicable write checks.
-Keep browser sessions on Rails.
+For local sessions, use [browser issue settings](#direct-browser-issues).
 Run the server suite with `-i /direct_agile/` on each adapter to
 compare card order, persisted history, stale writes and WIP enforcement.
 
@@ -629,15 +631,50 @@ Use `/login` for local accounts, `/my/account` for profile, password,
 addresses and keys, and `/my/page` for the [dashboard](#personal-dashboard).
 Use `read` for a fixed dashboard or `off` to hide it. These pages work
 with REST disabled except for API key management. Header authentication
-remains independent. Enable [time tracking](#direct-browser-time-tracking)
-separately. Leave other browser modes off on server databases. Keep external
-sign-in, two-factor authentication, plugin traffic and session-based project
-and issue pages on Rails.
+remains independent. Enable [issue pages](#direct-browser-issues) and
+[time tracking](#direct-browser-time-tracking) separately. Leave other
+browser modes off on server databases. Keep external sign-in, two-factor
+authentication, plugin traffic and the browser project directory on Rails.
 
 Run the server integration suite with `-i /direct_browser/` to check the
 account flow on each isolated database. To disable these pages, set both
 switches to `off` and restart the Python service. Drain pending user mail.
 Disabling the routes does not revoke existing session rows.
+
+## Direct browser issues
+
+Start with [local browser accounts](#direct-browser-accounts) on an
+exclusive, plugin-free PostgreSQL or MySQL test copy. Configure the
+[writer and delivery queues](#direct-project-and-issue-writes). Enable
+`REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE=read` and restart the service.
+Open **Issues** from **My account** or **My page** to check the list,
+reports, history and exports. Test private issues and notes with a
+nonadministrator. Use `read+schedule` for Gantt and calendar views in
+projects with those modules enabled.
+
+The switches below use the prefix `REDMINE_PYTHON_CORE_BROWSER_` and
+default to `off`. Grant only the required mutations from `WriteOperation`
+in `tools/python_catalog.py`, including PostgreSQL sequence usage for
+inserts. Each operation also needs permission to refresh the session.
+
+| Browser switch | Controls | Additional writer operations |
+| --- | --- | --- |
+| `ISSUE_WRITE_MODE` | [Create, copy and edit](#browser-issue-changes) with `create`, `update` or `create+update` | `CREATE_ISSUE`, `COPY_ISSUE`, `UPDATE_ISSUE`, plus `UPDATE_ISSUE_WITH_TIME` for [inline hours](#direct-browser-time-tracking) |
+| `ISSUE_ACTIONS` | [Selection menu](#browser-issue-actions) with optional watches and deletion | Corresponding issue operations, `ADD_WATCHER`, `REMOVE_WATCHER`, `DELETE_ISSUE` |
+| `ISSUE_FILE_MODE` | [Attachments](#browser-issue-files) with `read` or `read+write` | `UPLOAD` for staging, plus [bound storage and cleanup](#direct-time-entries-and-file-transfers) |
+| `JOURNAL_MODE` | `edit` for existing notes | `UPDATE_JOURNAL` |
+| `REACTION_MODE` | [Reactions](#browser-issue-reactions) with `read` or `edit` | `ADD_REACTION`, `REMOVE_REACTION` |
+| `WATCHER_MODE` | [Watchers](#browser-issue-watchers) with `read` or `edit` | `ADD_WATCHER`, `REMOVE_WATCHER` |
+| `RELATION_MODE` | [Dependencies](#browser-issue-relations) with `read` or `edit` | `CREATE_RELATION`, `DELETE_RELATION` |
+| `QUERY_MODE` | `edit` for [saved filters](#browser-saved-queries) | `CREATE_QUERY`, `UPDATE_QUERY`, `UPDATE_GANTT_QUERY`, `DELETE_QUERY` |
+| `GANTT_PREFERENCE_MODE` | `edit` for defaults with `read+schedule` | `SAVE_PROJECT_PREFERENCES` |
+| `AGILE_MODE` | [Boards and sprints](#browser-kanban-and-scrum) with `read` or `edit` | `CREATE_SPRINT`, `EDIT_SPRINT`, `TRANSITION_SPRINT`, `ASSIGN_SPRINT`, `SET_BOARD_LIMIT` |
+
+Preserve the original HTTPS Origin and form tokens. Do not inject API
+credentials into browser requests. Reload stale forms after a conflict.
+Run the server integration suite with `-i /direct_browser_issues/` on both
+adapters. To roll back, disable the dependent browser switches and issue
+mode together, restart and drain pending notifications and file cleanup.
 
 ## Direct personal account edits
 
@@ -799,7 +836,7 @@ REST switches and API credentials are independent.
 - To edit [saved time queries](#browser-saved-queries), grant
   `CREATE_QUERY`, `UPDATE_QUERY` and `DELETE_QUERY` and set
   `REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE=edit`. This works with read-only
-  time entries. Issue queries still require an issue reader.
+  time entries. Issue queries require [browser issue reads](#direct-browser-issues).
 
 Use same-origin HTTPS forms. Run the server integration suite with
 `-i /direct_browser_time/` on both databases. Set both browser switches
@@ -1599,6 +1636,7 @@ After setting up [local browser sign-in](#local-browser-authentication), set
 `REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE=read`. The default is `off`. This
 setting requires `REDMINE_PYTHON_CORE_BROWSER_MODE=local` and works with the
 REST API disabled. It is independent of OAuth and API key settings.
+For PostgreSQL and MySQL, check the [server grants](#direct-browser-issues) first.
 
 Open **Issues** from **My account** or **My page**. Visit `/issues`,
 `/projects/{id-or-identifier}/issues` or `/issues/{id}` using GET or HEAD.

@@ -37,10 +37,11 @@ class ServerTest(unittest.TestCase):
                 PythonCore(db, "redmine.example", browser_mode="read")
             with self.assertRaisesRegex(ValueError, "dedicated writer"):
                 PythonCore(db, "redmine.example", browser_mode="local")
-            for feature in ("browser_project_mode", "browser_issue_mode"):
-                with self.assertRaisesRegex(ValueError, "accounts, dashboards and time tracking only"):
-                    PythonCore(replace(db, writer="writer"), "redmine.example", browser_mode="local", **{feature: "read"})
             target = replace(db, writer="writer")
+            with self.assertRaisesRegex(ValueError, "project pages"):
+                PythonCore(target, "redmine.example", browser_mode="local", browser_project_mode="read")
+            with self.assertRaisesRegex(ValueError, "local browser authentication"):
+                PythonCore(target, "redmine.example", browser_issue_mode="read")
             for mode in ("read", "edit", "edit+files"):
                 with self.assertRaisesRegex(ValueError, "requires browser authentication"):
                     PythonCore(target, "redmine.example", browser_time_mode=mode)
@@ -90,10 +91,20 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             issue.execute("UPDATE attachments SET container_id=? WHERE id=?", (1, 2))
 
+    def test_reaction_switch_uses_integer_prefix_without_sql_casts(self):
+        from python_core_reactions import _enabled
+
+        db = MagicMock()
+        for value, expected in (("1", True), ("2", True), (" +002", True), ("0.8", False), ("", False),
+                                (None, False), ("-1", False), ("disabled", False)):
+            with self.subTest(value=value):
+                db.execute.return_value.fetchall.return_value = [(value,)]
+                self.assertEqual(_enabled(db), expected)
+
     def test_time_session_refresh_is_separate_from_rest_token_use(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         with patch.object(server, "_open") as connect:
-            for operation in (None, WriteOperation.UPDATE_ISSUE, WriteOperation.UPDATE_GANTT_QUERY):
+            for operation in (None, WriteOperation.UPDATE_PROJECT, WriteOperation.CREATE_MEMBERSHIP):
                 with self.assertRaisesRegex(ValueError, "Unsupported local server operation"):
                     with server.server_snapshot(config, True, operation, browser=True):
                         self.fail("Unexpected browser access")
@@ -784,6 +795,33 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.get(path, headers={"Cookie": "foreign=1"})).status_code, 403)
                 self.assertEqual((await client.post("/my/page", data={"id": "1"})).status_code, 405)
                 self.assertEqual((await client.post("/login", data={"id": "1"})).status_code, 403)
+            connect.assert_not_called()
+
+    async def test_browser_issue_modes_restrict_route_and_credential_access_before_connecting(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        read = PythonCore(config, "redmine.example", browser_mode="local", browser_issue_mode="read")
+        edit = PythonCore(config, "redmine.example", browser_mode="local", browser_issue_mode="read+schedule",
+                          browser_issue_write_mode="create+update", browser_issue_actions="menu+watch+delete",
+                          browser_watcher_mode="edit", browser_journal_mode="edit", browser_reaction_mode="edit",
+                          browser_relation_mode="edit", browser_agile_mode="edit", issue_mode="oauth+api-key")
+        optional = ("/issues/1/edit", "/projects/1/issues/new", "/issues/bulk_edit", "/issues/bulk_delete",
+                    "/issues/1/watchers", "/issues/1/relations", "/issues/1/reaction", "/journals/1/edit",
+                    "/issues/1/quoted", "/projects/1/issues/board", "/issues/gantt")
+        with patch.object(server, "_open") as connect:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=read), base_url="https://redmine.example") as client:
+                for path in optional:
+                    self.assertEqual((await client.get(path)).status_code, 404, path)
+                self.assertEqual((await client.post("/issues/1")).status_code, 405)
+                self.assertEqual((await client.post("/projects/1/issues")).status_code, 405)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edit), base_url="https://redmine.example") as client:
+                for path in (*optional, "/issues/1", "/issues", "/journals/1/diff"):
+                    self.assertEqual((await client.get("http://redmine.example" + path)).status_code, 403, path)
+                    self.assertEqual((await client.get(path, headers={"Cookie": "foreign=1"})).status_code, 403, path)
+                for path in ("/issues/1", "/issues", "/issues/gantt", "/projects/1/issues/board"):
+                    headers = {"X-Redmine-API-Key": "key", "Cookie": "foreign=1"}
+                    self.assertEqual((await client.get(path, headers=headers)).status_code, 403, path)
+                self.assertEqual((await client.patch("/issues/bulk_update")).status_code, 405)
+                self.assertEqual((await client.post("/issues/1/edit/uploads")).status_code, 404)
             connect.assert_not_called()
 
     async def test_time_session_transport_and_method_limits_apply_before_connecting(self):
