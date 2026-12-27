@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Create standalone Redmine issues inside the authenticated SQLite transaction."""
+"""Create standalone Redmine issues inside the authenticated transaction."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime

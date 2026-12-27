@@ -325,7 +325,7 @@ def _valid_record(db, pid, field, value):
     if not re.fullmatch("[1-9][0-9]{0,18}", value):
         return False
     if field["field_format"] == "enumeration":
-        return db.execute("SELECT 1 FROM custom_field_enumerations WHERE custom_field_id=? AND active=1 AND id=?",
+        return db.execute("SELECT 1 FROM custom_field_enumerations WHERE custom_field_id=? AND active=TRUE AND id=?",
                           (field["id"], value)).fetchone() is not None
     settings = _settings(field["format_store"])
     if field["field_format"] == "user":
@@ -393,7 +393,7 @@ def _validate(db, pid, field, values, previous):
 
 
 ISSUE_CUSTOM_SCOPE = """
-    AND (is_for_all=1 OR id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
+    AND (is_for_all=TRUE OR id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
     AND id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
 """
 
@@ -418,13 +418,13 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
     if personal_controls is not None:
         if model != "User" or record_id is None or requested.keys() - personal_controls.keys():
             raise InvalidProjectQuery
-        scope = "AND editable=1"
+        scope = "AND editable=TRUE"
     if model == "Issue":
         scope = ISSUE_CUSTOM_SCOPE
         bindings.extend((pid, tracker))
     fields = db.execute(f"""
         SELECT id,name,visible,multiple,field_format,default_value,format_store,possible_values,
-               is_required,regexp,min_length,max_length
+               is_required,custom_fields.regexp,min_length,max_length
         FROM custom_fields WHERE type=? {scope} ORDER BY position,id LIMIT ?
     """, (*bindings, MAX_ROWS + 1)).fetchall()
     existing = defaultdict(list)

@@ -56,7 +56,7 @@ def _subscriptions(db, project, event, hook_id=None):
     hooks = db.execute("""
         SELECT u.id,u.admin,w.id AS hook_id,w.events,w.url FROM webhooks w
         JOIN users u ON u.id=w.user_id AND u.type='User' AND u.status=1
-        WHERE w.active=1 AND (:hook IS NULL OR w.id=:hook)
+        WHERE w.active=TRUE AND (:hook IS NULL OR w.id=:hook)
             AND EXISTS (SELECT 1 FROM projects_webhooks x WHERE x.project_id=:pid AND x.webhook_id=w.id)
         ORDER BY w.id LIMIT :limit
     """, dict(pid=project["id"], hook=hook_id, limit=MAX_ROWS + 1)).fetchall()

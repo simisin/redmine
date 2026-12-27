@@ -25,9 +25,9 @@ def board_slots(db, pid, status):
         return float("inf")
     if type(row[0]) is not int or not 1 <= row[0] <= 10000:
         raise ValueError("Invalid board limit")
-    # BEGIN IMMEDIATE serializes writers. Private issues consume capacity as well.
+    # The write transaction serializes capacity checks. Private issues consume capacity as well.
     occupied = db.execute("""
-        SELECT count(*) FROM (SELECT id FROM issues WHERE project_id=? AND status_id=? LIMIT ?)
+        SELECT count(*) FROM (SELECT id FROM issues WHERE project_id=? AND status_id=? LIMIT ?) occupied
     """, (pid, status, row[0] + 1)).fetchone()[0]
     return row[0] - occupied
 
@@ -66,7 +66,7 @@ def _rules(db, roles, tracker, status):
         visible = defaultdict(set)
         for field, role in _rows(db, """
             SELECT f.id,r.role_id FROM custom_fields f JOIN custom_fields_roles r ON r.custom_field_id=f.id
-            WHERE f.type='IssueCustomField' AND f.visible=0
+            WHERE f.type='IssueCustomField' AND f.visible=FALSE
         """, ()):
             visible[str(field)].add(role)
         for field, permitted in visible.items():
@@ -81,7 +81,7 @@ def initial_statuses(db, tracker, role_ids, *, child=False):
     choices = [] if child else _rows(db, f"""
         SELECT DISTINCT s.* FROM issue_statuses s JOIN workflows w ON w.new_status_id=s.id
         WHERE w.type='WorkflowTransition' AND w.tracker_id=? AND w.old_status_id=0
-        AND (w.author=1 OR w.assignee=0) AND w.role_id IN ({_marks(role_ids)}) ORDER BY s.position,s.id
+        AND (w.author=TRUE OR w.assignee=FALSE) AND w.role_id IN ({_marks(role_ids)}) ORDER BY s.position,s.id
     """, (tracker["id"], *role_ids))
     default = tracker["default_status_id"]
     if not choices:
@@ -110,7 +110,7 @@ def _assignable(db, pid, tracker, user, author, groups):
         SELECT r.settings FROM users u JOIN members m ON m.user_id=u.id
         JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
         WHERE u.id=? AND u.status=1 AND (u.type='User' OR (u.type='Group' AND ?))
-        AND m.project_id=? AND r.assignable=1
+        AND m.project_id=? AND r.assignable=TRUE
     """, (user, groups, pid))
     return any(ids is None or tracker in ids for ids in (tracker_ids(row[0]) for row in rows))
 
@@ -217,7 +217,7 @@ def values_for(db, project, access, attrs, tracker, status, rules, today, settin
     priority = _optional(attrs.get("priority_id"))
     row = db.execute("""
         SELECT id FROM enumerations WHERE type='IssuePriority' AND
-        ((? IS NULL AND (is_default=1 OR active=1)) OR id=?) ORDER BY is_default DESC,position,id LIMIT 1
+        ((? IS NULL AND (is_default=TRUE OR active=TRUE)) OR id=?) ORDER BY is_default DESC,position,id LIMIT 1
     """, (priority, priority)).fetchone()
     if not row:
         errors.append(FieldError("priority", "blank"))

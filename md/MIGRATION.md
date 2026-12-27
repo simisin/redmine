@@ -145,8 +145,8 @@ REDMINE_IMPORT_TEST_PYTHON="$VIRTUAL_ENV/bin/python" \
 The standalone core can serve the 39 [public REST paths](#standalone-python-core)
 directly from PostgreSQL 18 or MySQL 8.4. Each GET or HEAD opens a fresh
 repeatable-read transaction. Use this mode with a trusted, plugin-free test
-database at the migrations in this checkout. Keep browser sessions, file
-transfers and application writes on the existing service. A connection or
+database at the migrations in this checkout. Use the [separate writer](#direct-project-and-issue-writes) for project and issue saves.
+Keep browser sessions and file transfers on the existing service. A connection or
 schema failure returns 503 without switching to SQLite or Rails. The health
 endpoint only checks the process.
 
@@ -195,6 +195,78 @@ The separate reader needs the timestamp grant for this test.
 REDMINE_SERVER_TEST_PYTHON="$(command -v python3)" REDMINE_SERVER_TEST_READER=redmine_reader \
   bundle exec rails test test/integration/api_test/python_core_server_test.rb
 ```
+
+## Direct project and issue writes
+
+The local [server connection](#direct-postgresql-and-mysql-reads) also
+supports the operations below on an isolated, plugin-free database. All
+three switches default to `off`. Each accepts `oauth` or `oauth+api-key`.
+Follow the [HTTPS requirements](#authenticated-account-reads).
+
+| Switch after `REDMINE_PYTHON_CORE_` | REST operations with JSON or XML suffixes |
+| --- | --- |
+| `PROJECT_WRITE_MODE` | Create a project, update its fields or hierarchy, close, reopen, archive and unarchive |
+| `ISSUE_WRITE_MODE` | Create a ticket or subtask, including watcher and custom field assignments |
+| `ISSUE_UPDATE_MODE` | Edit a ticket, change its parent and add journal notes |
+
+Use an exclusive test copy. Stop Rails, other writers and external workers
+on this database before switching. All Python saves take a nonblocking
+database session lock before opening a repeatable-read snapshot. This
+serializes tree and board capacity checks across Python processes. Rails
+does not acquire this lock. A busy writer returns 503. Check persisted
+state before retrying an interrupted request. Supply the last observed
+`lock_version` when editing issues to detect stale updates. Deletes, issue
+copy, file mutations and inline time logging remain outside these modes.
+
+1. Back up the original database and files. Set the socket, database,
+   engine and reader as described above. With the server offline to
+   application traffic, create the three queue tables once. Use a local
+   provisioning account for this command only.
+
+   ```sh
+   unset REDMINE_PYTHON_CORE_DB_WRITER
+   REDMINE_PYTHON_CORE_DB_USER=redmine_setup python3 tools/python_core_server_queues.py init
+   ```
+
+2. Give a separate writer SELECT on the application tables. Grant only
+   the mutations in the enabled operations in `tools/python_catalog.py`
+   (`CREATE_PROJECT`, `UPDATE_PROJECT`, `PROJECT_STATUS`, `CREATE_ISSUE`,
+   `UPDATE_ISSUE`). Omit `attachments` and `python_attachment_removals`.
+   Limit UPDATE to the listed columns. PostgreSQL also needs USAGE on
+   sequences for inserted rows. Grant UPDATE on `tokens.updated_on` for
+   API keys. The service needs no DDL privileges. Verify the grants on a
+   disposable database before use.
+
+   ```sh
+   export REDMINE_PYTHON_CORE_DB_WRITER=redmine_writer
+   export REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE=oauth
+   export REDMINE_PYTHON_CORE_ISSUE_WRITE_MODE=oauth
+   export REDMINE_PYTHON_CORE_ISSUE_UPDATE_MODE=oauth
+   ```
+
+3. Start the standalone service. A save queues eligible notifications and
+   webhooks in the same transaction as the change. A failed queue insert
+   or render rolls the change back. Run workers separately with SELECT
+   access and only the queue UPDATE columns in `DELIVER_ISSUES`,
+   `DELIVER_ISSUE_UPDATES` and `DELIVER_WEBHOOK`. Keep the REST API enabled
+   for the service and the workers. The workers recheck
+   eligibility, commit the claim, then contact the configured local relay
+   or approved webhook endpoint. Investigate uncertain deliveries before
+   retrying. These commands process one delivery at a time.
+
+   ```sh
+   export REDMINE_PYTHON_CORE_DB_WRITER=redmine_worker
+   python3 tools/python_core_server_queues.py issue --smtp-port 2525
+   python3 tools/python_core_server_queues.py update --smtp-port 2525
+   python3 tools/python_core_server_queues.py webhook --policy /private/redmine/webhooks.json
+   ```
+
+For integration tests only, give the test writer both sets of permissions,
+use empty queues and add `REDMINE_SERVER_TEST_WRITER=redmine_writer` to the
+Rails comparison command above. Tests use committed fixtures and replace
+SMTP and webhook transport with local mocks. Keep the original backup
+separate. The offline Rails importer expects an unmodified Rails schema
+without these extra queue tables.
 
 ## Standalone Python core
 

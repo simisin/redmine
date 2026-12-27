@@ -93,9 +93,9 @@ def _transition(db, tree, pid, action, caller, language, fmt, stamp):
 
 def _flag(value):
     if value in ("1", "true", "on", True):
-        return 1
+        return True
     if value in ("0", "false", "off", False):
-        return 0
+        return False
     raise InvalidProjectQuery
 
 
@@ -166,7 +166,7 @@ def _safe_attributes(db, caller, pid, attrs):
     else:
         role = db.execute("""
             SELECT id,permissions FROM roles WHERE builtin=0 ORDER BY
-            (id=CAST((SELECT value FROM settings WHERE name='new_project_user_role_id') AS INTEGER)) DESC,
+            (CAST(id AS CHAR(20))=(SELECT value FROM settings WHERE name='new_project_user_role_id')) DESC,
             position,id LIMIT 1
         """).fetchone()
         if not role:
@@ -265,7 +265,7 @@ def _check_defaults(db, pid, caller, values, old):
     if assignee and not db.execute("""
         SELECT 1 FROM members m JOIN member_roles mr ON mr.member_id=m.id
         JOIN roles r ON r.id=mr.role_id JOIN users u ON u.id=m.user_id
-        WHERE m.project_id=? AND m.user_id=? AND r.assignable=1 AND u.status=1
+        WHERE m.project_id=? AND m.user_id=? AND r.assignable=TRUE AND u.status=1
         AND (u.type='User' OR (u.type='Group' AND EXISTS (
             SELECT 1 FROM settings WHERE name='issue_group_assignment' AND value='1')))
     """, (pid, assignee)).fetchone():
