@@ -270,6 +270,30 @@ SMTP and webhook transport with local mocks. Keep the original backup
 separate. The offline Rails importer expects an unmodified Rails schema
 without these extra queue tables.
 
+## Direct group and membership writes
+
+On a disposable, plugin-free PostgreSQL or MySQL copy, follow the
+[separate writer setup](#direct-project-and-issue-writes). Enable only the
+operations you need. Each switch defaults to `off` and accepts `oauth` or
+`oauth+api-key` over HTTPS. Reads have separate switches.
+
+| Switch after `REDMINE_PYTHON_CORE_` | REST contract | Writer operations in `tools/python_catalog.py` |
+| --- | --- | --- |
+| `GROUP_WRITE_MODE` | [Group administration and user links](#group-writes) | `CREATE_GROUP`, `UPDATE_GROUP`, `DELETE_GROUP`, `ADD_GROUP_USERS`, `REMOVE_GROUP_USERS` |
+| `MEMBERSHIP_WRITE_MODE` | [Project role assignments](#project-membership-writes) | `CREATE_MEMBERSHIP`, `UPDATE_MEMBERSHIP`, `DELETE_MEMBERSHIP` |
+
+Grant only the mutations in those operations, including the listed UPDATE
+columns and PostgreSQL sequence access for inserts. Group records share
+the `users` table with individual accounts. Restrict writer credentials to
+the service. These switches do not enable user account administration.
+If group deletion would remove a custom field attachment, configure
+[bound storage and cleanup](#direct-time-entries-and-file-transfers) first.
+
+Group changes propagate inherited roles even when membership writes are
+off. Removing a group keeps independent grants. Edit inherited roles at
+their source. Test on an exclusive copy with no competing writers and
+check the resulting memberships on child projects before retrying a request.
+
 ## Direct issue copies and deletions
 
 Use only an isolated server copy with the exclusive writer and HTTPS

@@ -631,6 +631,65 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct group and membership writes preserve independent grants' do
+    https!
+    @grants = true
+    admin = User.generate!(:admin => true, :language => 'en')
+    user = User.generate!
+    project = Project.generate!
+    child = Project.generate_with_parent!(project, :inherit_members => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    attrs = {:group => {:name => 'Server team', :twofa_required => true, :user_ids => [user.id]}}
+    path = "/projects/#{project.id}/memberships.json"
+    assert_save 403, 'POST', '/groups.json', attrs
+    assert_save 403, 'POST', path, :membership => {:user_id => user.id, :role_ids => [1]}
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    failed = native(['/groups.json'], @headers, :method => 'POST', :payload => attrs, :fail_render => true)
+    assert_equal 503, failed.first['status']
+    assert_not Group.exists?(:lastname => 'Server team')
+    assert_save 201, 'POST', '/groups.json', attrs
+    team = Group.find_by!(:lastname => 'Server team')
+    assert team.twofa_required?
+    base = "/groups/#{team.id}"
+    assert_save 422, 'POST', '/groups.json', :group => {:name => 'SERVER TEAM'}
+    assert_save 204, 'PATCH', "#{base}.json", :group => {:twofa_required => nil}
+    assert_nil team.reload.twofa_required
+    assert_save 204, 'PATCH', "#{base}.json", :group => {:name => 'New team', :twofa_required => false}
+    assert_not team.reload.twofa_required?
+    assert_equal 'New team', team.lastname
+    grant = {:membership => {:user_id => team.id, :role_ids => [2]}}
+    failed = native([path], @headers, :method => 'POST', :payload => grant, :fail_render => true)
+    assert_equal 503, failed.first['status']
+    assert_not Member.exists?(:project => [project, child], :user_id => [user.id, team.id])
+    assert_save 201, 'POST', path, grant
+    member = Member.find_by!(:project => project, :user_id => team.id)
+    inherited = Member.find_by!(:project => child, :user_id => user.id)
+    assert_equal [2], inherited.role_ids
+    compare_reads(["#{base}.json?include=users,memberships", "/memberships/#{member.id}.xml"], @headers)
+    assert_save 422, 'DELETE', "/memberships/#{inherited.id}.json"
+    assert_save 204, 'PUT', "/memberships/#{member.id}.json", :membership => {:role_ids => [3]}
+    assert_equal [3], inherited.reload.role_ids
+    assert_save 204, 'DELETE', "#{base}/users/#{user.id}.xml"
+    assert_not Member.exists?(:user_id => user.id, :project => [project, child])
+    assert_save 201, 'POST', path, :membership => {:user_id => user.id, :role_ids => [2]}
+    direct = Member.find_by!(:project => project, :user_id => user.id)
+    assert_save 204, 'POST', "#{base}/users.json", :user_id => user.id
+    assert_equal [2, 3], direct.reload.role_ids.sort
+    assert_save 204, 'DELETE', "#{base}.json"
+    assert_not Group.exists?(team.id)
+    assert_not Member.exists?(:user_id => team.id)
+    assert_equal [2], direct.reload.role_ids
+    assert_equal [2], Member.find_by!(:project => child, :user_id => user.id).role_ids
+    assert_save 204, 'DELETE', "/memberships/#{direct.id}.xml"
+    assert_not Member.exists?(:user_id => user.id, :project => [project, child])
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    team.destroy! if team && Group.exists?(team.id)
+    user&.destroy!
+    admin&.destroy!
+  end
+
   private
 
   def enable_files
@@ -722,7 +781,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     if @remove
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
     end
-    if method != 'GET' || @time
+    if @grants
+      %w[GROUP MEMBERSHIP GROUP_WRITE MEMBERSHIP_WRITE].each do |mode|
+        settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
+      end
+    end
+    if method != 'GET' || @time || @grants
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'

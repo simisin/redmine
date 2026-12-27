@@ -165,9 +165,11 @@ class Reader:
 # These statements are internal templates. Database grants remain mandatory.
 # Enforce the same per-operation permissions as the SQLite authorizer before
 # dispatch, including for batched link and journal updates.
-GENERATED_IDS = {"projects", "issues", "journals", "members", "member_roles",
+GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
                  "attachments", "time_entries", "python_attachment_removals"}
 SERVER_OPERATIONS = {
+    "CREATE_GROUP", "UPDATE_GROUP", "DELETE_GROUP", "ADD_GROUP_USERS", "REMOVE_GROUP_USERS",
+    "CREATE_MEMBERSHIP", "UPDATE_MEMBERSHIP", "DELETE_MEMBERSHIP",
     "CREATE_PROJECT", "UPDATE_PROJECT", "PROJECT_STATUS", "CREATE_ISSUE", "UPDATE_ISSUE",
     "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "UPDATE_ISSUE_WITH_TIME",
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",

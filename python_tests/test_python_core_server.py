@@ -35,10 +35,11 @@ class ServerTest(unittest.TestCase):
                         create_app()
             with self.assertRaisesRegex(ValueError, "REST reads"):
                 PythonCore(db, "redmine.example", browser_mode="read")
-            for key in ("download_mode", "file_write_mode", "attachment_write_mode", "time_entry_write_mode"):
+            transfers = ("download_mode", "file_write_mode", "attachment_write_mode")
+            for key in (*transfers, "time_entry_write_mode", "membership_write_mode", "group_write_mode"):
                 with self.assertRaisesRegex(ValueError, "dedicated writer"):
                     PythonCore(db, "redmine.example", **{key: "oauth"})
-                if key != "time_entry_write_mode":
+                if key in transfers:
                     with self.assertRaisesRegex(ValueError, "bound attachment directory"):
                         PythonCore(replace(db, writer="writer"), "redmine.example", **{key: "oauth"})
 
@@ -267,7 +268,7 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
     async def test_allow_header_matches_the_server_write_modes(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         app = PythonCore(config, "redmine.example", project_write_mode="oauth", issue_write_mode="oauth",
-                         issue_update_mode="oauth", membership_write_mode="oauth")
+                         issue_update_mode="oauth")
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
             for path, expected in (("/projects.json", "GET, HEAD, POST"), ("/projects/1.xml", "GET, HEAD, PUT, PATCH"),
@@ -277,6 +278,19 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     response = await client.delete(path)
                     self.assertEqual(response.status_code, 405)
                     self.assertEqual(response.headers["allow"], expected)
+
+    async def test_group_and_membership_modes_are_independent(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        for groups, members in (("off", "oauth"), ("oauth", "off")):
+            app = PythonCore(config, "redmine.example", group_write_mode=groups, membership_write_mode=members)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                for path, mode, disabled in (("/groups/3.json", groups, 405), ("/groups/3/users/1.xml", groups, 404),
+                                             ("/memberships/2.xml", members, 405), ("/users/2.json", "off", 405)):
+                    with self.subTest(groups=groups, path=path), patch.object(server, "_open") as connect:
+                        result = await client.delete(path, headers={"X-Redmine-API-Key": "key"})
+                        self.assertEqual(result.status_code, disabled if mode == "off" else 403)
+                        connect.assert_not_called()
 
     async def test_project_delete_requires_both_modes_for_the_same_credential(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
