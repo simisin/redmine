@@ -629,9 +629,10 @@ Use `/login` for local accounts, `/my/account` for profile, password,
 addresses and keys, and `/my/page` for the [dashboard](#personal-dashboard).
 Use `read` for a fixed dashboard or `off` to hide it. These pages work
 with REST disabled except for API key management. Header authentication
-remains independent. Leave all other browser modes off on server databases.
-Keep external sign-in, two-factor authentication, plugin traffic and
-session-based project, issue and time pages on Rails.
+remains independent. Enable [time tracking](#direct-browser-time-tracking)
+separately. Leave other browser modes off on server databases. Keep external
+sign-in, two-factor authentication, plugin traffic and session-based project
+and issue pages on Rails.
 
 Run the server integration suite with `-i /direct_browser/` to check the
 account flow on each isolated database. To disable these pages, set both
@@ -773,6 +774,38 @@ imports before switching back to Rails or rotating the key. Run the
 server suite with `-i /direct_CSV_imports/` on each adapter to verify
 authorization, recovery, row errors and persisted data.
 
+## Direct browser time tracking
+
+On an exclusive, plugin-free PostgreSQL or MySQL copy, configure
+[local browser accounts](#direct-browser-accounts) and the dedicated
+writer first. Set `REDMINE_PYTHON_CORE_BROWSER_TIME_MODE` to `read` and
+restart the Python service. Open **Spent time** from **My account** or
+**My page**. Filter the list, open a report or export CSV or Atom.
+A local session can refresh its timestamp even when the list is read-only.
+REST switches and API credentials are independent.
+
+- For [time entry forms](#browser-time-tracking), set the time mode to
+  `edit`. Grant the writer `CREATE_TIME_ENTRY`, `UPDATE_TIME_ENTRY` and
+  `DELETE_TIME_ENTRY` from `WriteOperation` in `tools/python_catalog.py`.
+  Include PostgreSQL sequence access for inserts. Use **Log time** on
+  the list or open `/issues/{id}/time_entries/new` for a specific issue.
+  Reload a stale selection after a 409. A bulk edit can save some entries
+  and return 422 for others. Review the result before retrying.
+- To use attachment fields, first [bind the matching private file store](#direct-time-entries-and-file-transfers)
+  and configure cleanup. Grant `CREATE_TIME_ENTRY_UPLOAD` and
+  `UPDATE_TIME_ENTRY_UPLOAD` and set the time mode to `edit+files`.
+  Only individual entries accept uploads. This mode does not grant access
+  to issue attachments.
+- To edit [saved time queries](#browser-saved-queries), grant
+  `CREATE_QUERY`, `UPDATE_QUERY` and `DELETE_QUERY` and set
+  `REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE=edit`. This works with read-only
+  time entries. Issue queries still require an issue reader.
+
+Use same-origin HTTPS forms. Run the server integration suite with
+`-i /direct_browser_time/` on both databases. Set both browser switches
+above to `off` and restart to disable these routes. Finish pending file
+cleanup before retiring the worker.
+
 ## Direct time entry forms
 
 On PostgreSQL and MySQL, enable `REDMINE_PYTHON_CORE_TIME_ENTRY_MODE`
@@ -792,7 +825,8 @@ For multipart forms, enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE`
 for the same credential and grant `CREATE_TIME_ENTRY_UPLOAD` and
 `UPDATE_TIME_ENTRY_UPLOAD` in addition to the relevant cleanup operations.
 Only individual entries accept uploads to visible attachment fields.
-Reselect files after a validation error. Keep cookie sessions on Rails.
+Reselect files after a validation error. For cookie sessions, see
+[direct browser time tracking](#direct-browser-time-tracking).
 Run the server suite with `-i /direct_time_forms/` to check both
 adapters against a private test directory.
 
@@ -1971,6 +2005,7 @@ and unsupported files on Rails until the stored files have been verified.
 Enable [local browser authentication](#local-browser-authentication), set
 `REDMINE_PYTHON_CORE_BROWSER_TIME_MODE` and restart the Python service.
 The default is `off`. Browser time tracking works with REST disabled.
+For PostgreSQL and MySQL, see the [server grants and file setup](#direct-browser-time-tracking).
 
 - `read` adds **Spent time** to My account, My page and issue details
   when those pages are enabled. Open `/time_entries` to filter visible

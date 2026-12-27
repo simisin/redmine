@@ -14,6 +14,7 @@ from functools import cache
 from itertools import islice
 from pathlib import Path
 
+SESSION_UPDATE = "UPDATE tokens SET updated_on=? WHERE id=? AND action='session'"
 TOKEN_UPDATE = "UPDATE tokens SET updated_on=? WHERE id=? AND user_id=? AND action='api' AND value=?"
 MAX_READ_ROWS = 4096
 MAX_VALUE = 64 * 1024
@@ -171,6 +172,8 @@ GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_r
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_PASSWORD",
     "BROWSER_ACCOUNT", "BROWSER_DASHBOARD", "BROWSER_ADD_EMAIL", "BROWSER_TOGGLE_EMAIL", "BROWSER_DELETE_EMAIL",
+    "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "CREATE_TIME_ENTRY_UPLOAD", "UPDATE_TIME_ENTRY_UPLOAD",
+    "CREATE_QUERY", "UPDATE_QUERY", "DELETE_QUERY",
 })
 SERVER_OPERATIONS = {
     *SERVER_BROWSER_OPERATIONS,
@@ -183,14 +186,13 @@ SERVER_OPERATIONS = {
     "CREATE_TRACKER", "UPDATE_TRACKER", "DELETE_TRACKER", "EDIT_TRACKER_FIELDS",
     "CREATE_ISSUE_STATUS", "UPDATE_ISSUE_STATUS", "DELETE_ISSUE_STATUS", "APPLY_DONE_RATIOS",
     "CREATE_SPRINT", "EDIT_SPRINT", "TRANSITION_SPRINT", "ASSIGN_SPRINT", "SET_BOARD_LIMIT",
-    "CREATE_QUERY", "UPDATE_QUERY", "UPDATE_GANTT_QUERY", "DELETE_QUERY",
+    "UPDATE_GANTT_QUERY",
     "CREATE_RELATION", "DELETE_RELATION", "ADD_WATCHER", "REMOVE_WATCHER", "SAVE_PROJECT_PREFERENCES",
     "CREATE_CATEGORY", "UPDATE_CATEGORY", "DELETE_CATEGORY",
     "CREATE_VERSION", "UPDATE_VERSION", "DELETE_VERSION", "CLOSE_VERSIONS",
     "CREATE_PROJECT", "UPDATE_PROJECT", "PROJECT_STATUS", "CREATE_ISSUE", "UPDATE_ISSUE",
-    "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "UPDATE_ISSUE_WITH_TIME",
+    "UPDATE_ISSUE_WITH_TIME",
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",
-    "CREATE_TIME_ENTRY_UPLOAD", "UPDATE_TIME_ENTRY_UPLOAD",
     "STAGE_IMPORT", "RUN_ISSUE_IMPORT", "RUN_TIME_IMPORT", "RUN_USER_IMPORT",
     "UPLOAD", "UPDATE_ATTACHMENT", "DELETE_ATTACHMENT", "CLEAN_ATTACHMENT", "DOWNLOAD",
     "CREATE_FILES", "DELIVER_FILES", "COPY_ISSUE", "DELETE_ISSUE",
@@ -200,8 +202,9 @@ SERVER_OPERATIONS = {
 
 
 class Writer(Reader):
-    def __init__(self, connection, engine, token_use, operation):
-        super().__init__(connection, engine, token_use)
+    def __init__(self, connection, engine, token_use, operation, *, browser=False):
+        super().__init__(connection, engine, token_use and not browser)
+        self.browser = browser
         self.savepoint = {"DELETE_PROJECT": "project_removal", "RUN_ISSUE_IMPORT": "issue_row"}.get(operation.name)
         self.permissions = operation.value
         self.storage_verified = False
@@ -216,6 +219,8 @@ class Writer(Reader):
         sql = sql.strip()
         if sql.startswith("SELECT ") or sql == TOKEN_UPDATE:
             return super().execute(sql, args)
+        if self.browser and sql == SESSION_UPDATE:
+            return self._run(sql, args)
         if self.savepoint and sql in (f"SAVEPOINT {self.savepoint}", f"ROLLBACK TO {self.savepoint}",
                                       f"RELEASE SAVEPOINT {self.savepoint}"):
             return self._run(sql, args)
@@ -330,7 +335,9 @@ def _check_schema(reader):
 
 
 @contextmanager
-def server_snapshot(config, token_use, operation=None):
+def server_snapshot(config, token_use, operation=None, *, browser=False):
+    if browser and (operation is None or operation.name not in SERVER_BROWSER_OPERATIONS):
+        raise ValueError("Unsupported local server operation")
     if operation is not None:
         if not config.writer or operation.name not in SERVER_OPERATIONS:
             raise ValueError("Server operation unavailable")
@@ -346,7 +353,7 @@ def server_snapshot(config, token_use, operation=None):
                 _lock(db, config.engine)
             _begin(db, config.engine, writing)
             reader = (Reader(db, config.engine, token_use) if operation is None
-                      else Writer(db, config.engine, token_use, operation))
+                      else Writer(db, config.engine, token_use, operation, browser=browser))
             _check_schema(reader)
             try:
                 yield reader

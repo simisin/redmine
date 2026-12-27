@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from python_catalog import WriteOperation, _boolean, anonymous_id, browser_snapshot
 from python_core_auth import Caller, _utc
 from python_core_projects import ProjectUnavailable
+from python_core_server import SESSION_UPDATE
 from python_core_user_policy import password_digest
 from python_trackers_route import _id
 
@@ -171,7 +172,7 @@ def session_user(db, host, secret, policy, now):
         return None
     user = local_user(db, policy, uid=_id(token["user_id"]))
     if user and used <= now - timedelta(minutes=1):
-        db.execute("UPDATE tokens SET updated_on=? WHERE id=? AND action='session'", (_stamp(now), token["id"]))
+        db.execute(SESSION_UPDATE, (_stamp(now), token["id"]))
     return user
 
 

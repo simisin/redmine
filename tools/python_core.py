@@ -186,8 +186,8 @@ class PythonCore:
         if browser_mode not in ("off", "local"):
             raise ValueError("Invalid browser authentication mode")
         if isinstance(database, ServerDatabase):
-            if any(mode != "off" for mode in (browser_project_mode, browser_issue_mode, browser_time_mode)):
-                raise ValueError("Server browser sessions support accounts and dashboards only")
+            if browser_project_mode != "off" or browser_issue_mode != "off":
+                raise ValueError("Server browser sessions support accounts, dashboards and time tracking only")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (browser_mode, project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
