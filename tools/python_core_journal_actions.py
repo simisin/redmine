@@ -108,7 +108,7 @@ def _source(db, access, issue, jid, language):
                 SELECT id,row_number() OVER (ORDER BY created_on,id) AS position
                 FROM journals WHERE journalized_type='Issue' AND journalized_id=?
             ) numbered JOIN journals j ON j.id=numbered.id
-            WHERE j.id=? AND (j.private_notes=0 OR j.user_id=? OR ?)
+            WHERE j.id=? AND (j.private_notes=FALSE OR j.user_id=? OR ?)
         """, (iid, jid, access.uid, access.permits(pid, "view_private_notes"))).fetchone()
         if not row:
             raise ProjectNotFound

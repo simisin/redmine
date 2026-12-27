@@ -2753,6 +2753,221 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser issues restrict private history and recheck note access' do
+    role = nil
+    with_issue_browser('JOURNAL_MODE' => 'edit', 'REACTION_MODE' => 'edit', 'ISSUE_WRITE_MODE' => 'update') do |user, project, base|
+      role = Role.generate!(:permissions => [:view_issues, :add_issue_notes], :issues_visibility => 'default')
+      User.add_to_project(user, project, role)
+      user.update_column(:admin, false)
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Public issue')
+      hidden = Issue.generate!(:project => project, :tracker_id => 1, :is_private => true, :subject => 'Hidden issue')
+      note = Journal.create!(:journalized => issue, :user => User.find(2), :notes => 'Private entry', :private_notes => true)
+      detail = "/issues/#{issue.id}"
+      path = "/journals/#{note.id}"
+      change = note.details.create!(:property => 'attr', :prop_key => 'description', :old_value => 'Before', :value => 'After')
+      diff = "#{path}/diff?detail_id=#{change.id}"
+      quote = "#{detail}/quoted?journal_id=#{note.id}"
+      assert_includes browse(base).text, issue.subject
+      assert_not_includes browse("#{base}.csv").text, hidden.subject
+      browse("/issues/#{hidden.id}", :status => 403)
+      assert_not_includes browse(detail).text, note.notes
+      browse(quote, :status => 404)
+      browse(diff, :status => 404)
+      role.add_permission!(:view_private_notes)
+      role.add_permission!(:set_notes_private)
+      role.add_permission!(:edit_issue_notes)
+      assert_includes browse(detail).text, note.notes
+      assert_includes browse(quote).text, note.notes
+      assert_includes browse(diff).text, 'Before'
+      reply = "#{detail}/quoted/reply?journal_id=#{note.id}"
+      browse(reply, browser_fields(quote, reply).merge('notes' => 'Private reply'), :status => 302)
+      assert issue.journals.find_by!(:notes => 'Private reply').private_notes?
+      data = browser_fields("#{path}/edit", path).merge('journal[notes]' => 'Updated note', 'journal[private_notes]' => '0')
+      browse(path, data, :status => 302)
+      assert_not note.reload.private_notes?
+      assert_equal 'Updated note', note.notes
+      browse(path, data, :status => 409)
+      reaction = "#{detail}/journals/#{note.id}/reaction"
+      like = browser_fields(reaction)
+      browse(reaction, like, :status => 302)
+      assert Reaction.exists?(:reactable => note, :user => user)
+      assert browse(detail).at_css("a[href='#{reaction}']")
+      browse(reaction, like, :status => 409)
+      browse(reaction, browser_fields(reaction), :status => 302)
+      assert_not Reaction.exists?(:reactable => note, :user => user)
+    end
+  ensure
+    role&.destroy!
+  end
+
+  test 'direct browser issues create, copy and update with inline time and session validation' do
+    with_issue_browser('ISSUE_WRITE_MODE' => 'create+update') do |user, project, base|
+      @browser_time = 'edit'
+      page = browse("#{base}/new")
+      save = issue_editor_token(page)
+      attrs = {:issue => {:subject => 'Browser report', :tracker_id => 1}}
+      browse(base, attrs, :status => 403, :csrf => issue_editor_token(page, 'preview'))
+      browse(base, attrs, :status => 403, :csrf => save, :origin => 'https://other.example.net')
+      browse("/issues/preview?project_id=#{project.id}", {:text => 'Preview'}, :csrf => issue_editor_token(page, 'preview'))
+      token = Token.find_by!(:user => user, :action => 'session')
+      token.update_columns(:created_on => 3.minutes.ago, :updated_on => 2.minutes.ago)
+      before = token.updated_on
+      browse(base, attrs, :status => 201, :csrf => save)
+      assert_operator token.reload.updated_on, :>, before
+      issue = project.issues.find_by!(:subject => 'Browser report')
+      assert_equal user.id, issue.author_id
+      edit = "/issues/#{issue.id}/edit"
+      update = issue_editor_token(browse(edit))
+      change = {:issue => {:subject => 'Work started', :lock_version => issue.lock_version},
+                :time_entry => {:hours => '30m', :activity_id => '9'}}
+      browse(edit, change.merge(:time_entry => {:hours => '-1'}), :status => 422, :csrf => update)
+      assert_equal 'Browser report', issue.reload.subject
+      browse(edit, change, :status => 204, :csrf => update)
+      browse(edit, change, :status => 409, :csrf => update)
+      assert_equal 'Work started', issue.reload.subject
+      assert_equal [0.5], issue.time_entries.pluck(:hours)
+      copy = browse("#{base}/#{issue.id}/copy")
+      payload = {:copy_from => issue.id.to_s, :issue => {:subject => 'Copy', :lock_version => issue.lock_version}}
+      browse(base, payload, :status => 201, :csrf => issue_editor_token(copy))
+      assert project.issues.exists?(:subject => 'Copy')
+      token.destroy!
+      browse(edit, change, :status => 401, :csrf => update)
+    end
+  end
+
+  test 'direct browser issues handle schedules, saved filters and sprint capacity' do
+    modes = {'ISSUE_MODE' => 'read+schedule', 'GANTT_PREFERENCE_MODE' => 'edit', 'QUERY_MODE' => 'edit', 'AGILE_MODE' => 'edit'}
+    with_issue_browser(modes) do |user, project, base|
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :status_id => 1, :subject => 'Planned delivery')
+      browse("#{base}/report")
+      browse("#{base}/calendar")
+      gantt = "#{base}/gantt"
+      defaults = browser_fields("#{gantt}?months=1&zoom=2", "#{gantt}/preferences")
+      browse("#{gantt}/preferences", defaults, :status => 302)
+      browse("#{gantt}/preferences", defaults, :status => 409)
+      assert_includes browse(gantt).text, 'Saved defaults'
+      query = browser_fields('/queries/new', '/queries').merge('query[name]' => 'Browser schedule', 'status_id' => '*')
+      browse('/queries', query, :status => 302)
+      saved = IssueQuery.find_by!(:user => user, :name => 'Browser schedule')
+      assert_includes browse("#{base}?query_id=#{saved.id}").text, issue.subject
+      path = "#{base}/sprints"
+      fields = browser_fields("#{path}/new", path)
+      fields['project_sprint[name]'] = 'Browser sprint'
+      fields['project_sprint[starts_on]'] = '2027-01-01'
+      fields['project_sprint[ends_on]'] = '2027-01-14'
+      browse(path, fields, :status => 302)
+      sprint = ProjectSprint.find_by!(:project => project)
+      url = "#{path}/#{sprint.id}"
+      changes = fields.merge(browser_fields("#{url}/edit", url)).merge('project_sprint[name]' => 'First sprint')
+      browse(url, changes, :status => 302)
+      assert_equal 'First sprint', sprint.reload.name
+      start = "#{url}/start"
+      browse(start, browser_fields(url, start), :status => 302)
+      assert_equal 'active', sprint.reload.state
+      assign = "#{base}/#{issue.id}/sprint"
+      data = browser_fields("#{base}/backlog", assign).merge('project_sprint_id' => sprint.id.to_s)
+      browse(assign, data, :status => 302)
+      browse(assign, data, :status => 409)
+      assert_equal sprint.id, IssueSprintAssignment.find_by!(:issue => issue).project_sprint_id
+      limits = "#{base}/board/limits"
+      limit = "#{limits}/1"
+      capacity = browser_fields(limits, limit).merge('maximum_issues' => '2')
+      browse(limit, capacity, :status => 302)
+      browse(limit, capacity, :status => 409)
+      board = browse("#{base}/board?sprint=#{sprint.id}")
+      assert_includes board.text, 'Project WIP · 1 / 2'
+      assert_includes board.text, issue.subject
+    ensure
+      saved&.destroy!
+    end
+  end
+
+  test 'direct browser issues manage links and watchers and validate bulk selection and deletion' do
+    modes = {'ISSUE_WRITE_MODE' => 'create+update', 'ISSUE_ACTIONS' => 'menu+watch+delete',
+             'RELATION_MODE' => 'edit', 'WATCHER_MODE' => 'edit'}
+    with_issue_browser(modes) do |user, project, _base|
+      user.pref.auto_watch_on = []
+      user.pref.save!
+      first, second = Array.new(2) {Issue.generate!(:project => project, :tracker_id => 1)}
+      relations = "/issues/#{first.id}/relations"
+      data = browser_fields(relations).merge('relation[issue_to_id]' => second.id.to_s,
+                                             'relation[relation_type]' => 'relates', 'relation[delay]' => '')
+      browse(relations, data, :status => 302)
+      relation = IssueRelation.find_by!(:issue_from => first, :issue_to => second)
+      unlink = "/relations/#{relation.id}"
+      browse(unlink, browser_fields(relations, unlink).merge('issue_id' => first.id.to_s), :status => 302)
+      assert_not IssueRelation.exists?(relation.id)
+      watchers = "/issues/#{first.id}/watchers"
+      me = "#{watchers}/me"
+      browse(me, browser_fields(watchers, me), :status => 302)
+      browse(me, browser_fields(watchers, me), :status => 302)
+      target = "object_type=issue&object_id=#{first.id}"
+      subscription = "/watchers/watch?#{target}"
+      browse(subscription, browser_fields(subscription), :status => 302)
+      assert first.watched_by?(user)
+      browse(subscription, browser_fields(subscription), :status => 302)
+      assert_not first.reload.watched_by?(user)
+      browse("/watchers/new?#{target}")
+      ids = [first.id, second.id]
+      selection = ids.to_query('ids')
+      watch = '/issues/context_menu/watchers'
+      fields = browser_fields("/issues/context_menu?#{selection}", watch).merge('ids[]' => ids, 'action' => 'watch')
+      browse(watch, fields.merge('ids[]' => [first.id]), :status => 403)
+      browse(watch, fields, :status => 302)
+      assert_equal 2, Watcher.where(:watchable_type => 'Issue', :watchable_id => ids, :user => user).count
+      edit = "/issues/bulk_edit?#{selection}"
+      save = '/issues/bulk_update'
+      changes = selection_fields(browse(edit)).merge(browser_fields(edit, save)).merge('notes' => 'Batch comment')
+      with_busy_writer {browse(save, changes, :status => 503)}
+      browse(save, changes, :status => 302)
+      browse(save, changes, :status => 409)
+      assert_equal 2, Journal.where(:journalized_type => 'Issue', :journalized_id => ids, :notes => 'Batch comment').count
+      copy = "#{edit}&copy=1"
+      copies = selection_fields(browse(copy)).merge(browser_fields(copy, save)).merge('copy' => '1')
+      browse(save, copies, :status => 302)
+      assert_equal 4, project.issues.count
+      remove = '/issues/bulk_delete'
+      confirm = browser_fields("#{remove}?#{selection}", remove).merge('ids[]' => ids, 'confirm' => '1', 'todo' => 'destroy')
+      browse(remove, confirm, :status => 302)
+      assert_not Issue.exists?(:id => ids)
+      assert_equal 2, project.issues.count
+    end
+  end
+
+  test 'direct browser issues bind staged uploads to the current writer and remove the last copy' do
+    skip 'Requires a bound test directory' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+    @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    with_issue_browser('ISSUE_WRITE_MODE' => 'create+update', 'ISSUE_FILE_MODE' => 'read+write') do |user, project, base|
+      page = browse("#{base}/new")
+      path = "#{base}/uploads?filename=readme.txt"
+      browse(path, 'File contents', :status => 403, :csrf => issue_editor_token(page))
+      response = browse(path, 'File contents', :status => 201, :csrf => issue_editor_token(page, 'upload'), :raw => true)
+      upload = JSON.parse(response).fetch('upload')
+      file = Attachment.find(upload.fetch('id'))
+      assert_equal user.id, file.author_id
+      assert_nil file.container_id
+      link = "/attachments/download/#{file.id}"
+      assert_equal 'File contents', browse(link, :raw => true)
+      attrs = {:subject => 'Attachment test', :tracker_id => 1, :uploads => [{:token => upload.fetch('token')}]}
+      browse(base, {:issue => attrs}, :status => 201, :csrf => issue_editor_token(page))
+      issue = project.issues.find_by!(:subject => 'Attachment test')
+      assert_equal issue, file.reload.container
+      detail = "/issues/#{issue.id}"
+      assert browse(detail).at_css("a[href='#{link}/readme.txt']")
+      @browser_issues['ISSUE_FILE_MODE'] = 'read'
+      edit = "#{detail}/edit"
+      removal = {:issue => {:lock_version => issue.lock_version, :deleted_attachment_ids => [file.id]}}
+      browse(edit, removal, :status => 403, :csrf => issue_editor_token(browse(edit)))
+      assert_equal 'File contents', browse(link, :raw => true)
+      @browser_issues['ISSUE_FILE_MODE'] = 'read+write'
+      browse(edit, removal, :status => 204, :csrf => issue_editor_token(browse(edit)))
+      assert_not Attachment.exists?(file.id)
+      assert_not File.exist?(File.join(@browser_files, file.disk_directory, file.disk_filename))
+      browse(link, :status => 404)
+    end
+  end
+
   test 'direct issue pages match Rails history and offer private exports' do
     https!
     log_user('jsmith', 'jsmith')
@@ -3143,8 +3358,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
   private
 
-  def browse(path, data=nil, status: 200, location: nil, origin: 'https://www.example.com')
+  def browse(path, data=nil, status: 200, location: nil, origin: 'https://www.example.com', csrf: nil, raw: false)
     headers = {}
+    headers['X-CSRF-Token'] = csrf if csrf
     headers['Cookie'] = @browser_cookie if @browser_cookie
     headers['Origin'] = origin if data
     result = native([path], headers, :method => 'BROWSER', :payload => data)
@@ -3155,7 +3371,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       assert result['protected']
       @browser_cookie = result['cookie'].end_with?('=') ? nil : result['cookie']
     end
-    Nokogiri::HTML(result['html'])
+    raw ? result['html'] : Nokogiri::HTML(result['html'])
   end
 
   def browser_fields(path, action=path, method=nil)
@@ -3165,7 +3381,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert form, action
     fields = form.css('input[type=hidden]').to_h {|input| [input['name'], input['value']]}
     assert fields.key?('authenticity_token')
-    fields.slice('authenticity_token', 'revision', '_method', 'notify', 'type')
+    fields.slice('authenticity_token', 'revision', '_method', 'notify', 'type', 'view')
   end
 
   def browser_login(user, password, target='/my/account')
@@ -3173,6 +3389,27 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     challenge = @browser_cookie
     browse('/login', fields, :status => 302, :location => target)
     assert @browser_cookie && @browser_cookie != challenge
+  end
+
+  def with_issue_browser(modes={})
+    with_browser_user do |user, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0', :reactions_enabled => '1') do
+        user.update_column(:admin, true)
+        project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking calendar gantt], :tracker_ids => [1])
+        @browser_issues = {'ISSUE_MODE' => 'read'}.merge(modes)
+        browse('/issues', :status => 302, :location => '/login')
+        browser_login(user, password)
+        yield user, project, "/projects/#{project.id}/issues"
+      ensure
+        project&.reload&.destroy!
+      end
+    end
+  end
+
+  def issue_editor_token(page, action='save')
+    token = page.at_css('#issue-form')["data-#{action}-token"]
+    assert token.present?
+    token
   end
 
   def with_time_browser
@@ -3402,6 +3639,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_BROWSER_TIME_MODE'] = @browser_time if @browser_time
       settings['REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE'] = 'edit' if @browser_queries
       settings['REDMINE_PYTHON_CORE_FILES'] = @browser_files if @browser_files
+      @browser_issues&.each {|key, value| settings["REDMINE_PYTHON_CORE_BROWSER_#{key}"] = value}
     end
     writing = !@issue_forms && !@selection_modes && !%w[GET HEAD BROWSER].include?(method) &&
               !paths.first.to_s.end_with?('/status_by') && @agile != :plan
@@ -3521,11 +3759,18 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                            base_url="https://www.example.com") as client:
                   request = "GET" if payload is None else "POST"
-                  files = None
-                  if payload and "upload" in payload:
-                      field, name, content = payload.pop("upload")
-                      files = {field: (name, content.encode(), "text/plain")}
-                  response = await client.request(request, paths[0], headers=headers, data=payload, files=files)
+                  if "X-CSRF-Token" in headers:
+                      if isinstance(payload, str):
+                          headers["Content-Type"] = "application/octet-stream"
+                          response = await client.post(paths[0], headers=headers, content=payload.encode())
+                      else:
+                          response = await client.post(paths[0], headers=headers, json=payload)
+                  else:
+                      files = None
+                      if payload and "upload" in payload:
+                          field, name, content = payload.pop("upload")
+                          files = {field: (name, content.encode(), "text/plain")}
+                      response = await client.request(request, paths[0], headers=headers, data=payload, files=files)
                   cookie = response.headers.get("set-cookie")
                   flags = ("Secure", "HttpOnly", "Path=/", "SameSite=Strict")
                   print(json.dumps(dict(status=response.status_code, html=response.text,

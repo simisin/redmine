@@ -87,7 +87,8 @@ def watcher_state(db, kind, rid, uid, number, *, view, add, remove):
     scope = """FROM watchers w JOIN users u ON u.id=w.user_id
                WHERE w.watchable_type=? AND w.watchable_id=? AND (? OR w.user_id=?)"""
     args = (kind, rid, view, uid)
-    total, watching = db.execute("SELECT count(*),max(w.user_id=?) " + scope, (uid, *args)).fetchone()
+    total, watching = db.execute("SELECT count(*),max(CASE WHEN w.user_id=? THEN 1 ELSE 0 END) " + scope,
+                                 (uid, *args)).fetchone()
     rows = db.execute(f"""SELECT w.id,w.user_id,u.type {scope}
         ORDER BY u.type DESC,{_user_order(db)},w.id LIMIT ? OFFSET ?
     """, (*args, MAX_USERS, (number - 1) * MAX_USERS)).fetchall()

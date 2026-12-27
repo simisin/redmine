@@ -82,7 +82,7 @@ def _save(db, caller, entry, attrs, can_set_private):
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
     result = db.execute("""
         UPDATE journals SET notes=?,private_notes=?,updated_on=?,updated_by_id=? WHERE id=?
-    """, (notes, private, stamp, caller.uid, entry["id"]))
+    """, (notes, bool(private), stamp, caller.uid, entry["id"]))
     if result.rowcount != 1:
         raise ValueError("Journal was not saved")
 

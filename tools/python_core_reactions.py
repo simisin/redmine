@@ -46,8 +46,9 @@ def content_reaction_route(path, modules):
 
 
 def _enabled(db):
-    rows = db.execute("SELECT CAST(value AS INTEGER)>0 FROM settings WHERE name='reactions_enabled' LIMIT 2").fetchall()
-    return not rows or (len(rows) == 1 and rows[0][0] == 1)
+    rows = db.execute("SELECT value FROM settings WHERE name='reactions_enabled' LIMIT 2").fetchall()
+    # Match Setting's positive integer prefix without adapter-specific casts or rounding.
+    return not rows or (len(rows) == 1 and bool(re.match(r"\s*\+?0*[1-9]", rows[0][0] or "")))
 
 
 def _buttons(db, caller, visibility, kind, ids, parent, editable):
@@ -60,12 +61,12 @@ def _buttons(db, caller, visibility, kind, ids, parent, editable):
         SELECT * FROM (
             SELECT r.reactable_id,r.user_id,
                    count(*) OVER (PARTITION BY r.reactable_id) AS total,
-                   max(r.user_id=?) OVER (PARTITION BY r.reactable_id) AS mine,
-                   row_number() OVER (PARTITION BY r.reactable_id ORDER BY r.id DESC) AS position
+                   max(CASE WHEN r.user_id=? THEN 1 ELSE 0 END) OVER (PARTITION BY r.reactable_id) AS mine,
+                   row_number() OVER (PARTITION BY r.reactable_id ORDER BY r.id DESC) AS reaction_rank
             FROM reactions r JOIN users u ON u.id=r.user_id
             WHERE r.reactable_type=? AND r.reactable_id IN ({marks})
               AND u.type='User' AND (? OR u.status=1) AND ({scope})
-        ) WHERE position<=10 ORDER BY reactable_id,position
+        ) ranked WHERE reaction_rank<=10 ORDER BY reactable_id,reaction_rank
     """, (caller.uid if caller else None, kind, *ids, bool(caller and caller.admin), *args)).fetchall()
     names = assignees(db, {r["user_id"] for r in rows})
     by_id = defaultdict(list)
