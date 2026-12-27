@@ -183,11 +183,13 @@ class PythonCore:
                  project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off",
                  attachment_write_mode: str = "off", download_mode: str = "off", file_write_mode: str = "off",
                  document_attachment_mode: str = "off", news_comment_mode: str = "off"):
+        if browser_mode not in ("off", "local"):
+            raise ValueError("Invalid browser authentication mode")
         if isinstance(database, ServerDatabase):
-            if browser_mode != "off":
-                raise ValueError("Server mode supports REST reads and selected writes and forms without browser sessions")
+            if any(mode != "off" for mode in (browser_project_mode, browser_issue_mode, browser_time_mode)):
+                raise ValueError("Server browser sessions support accounts and dashboards only")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
-            writes = (project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
+            writes = (browser_mode, project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
                       role_write_mode, workflow_write_mode, query_write_mode, agile_write_mode, watcher_mode,
@@ -227,8 +229,6 @@ class PythonCore:
             raise ValueError("Invalid account write mode")
         self.account_edits = account_write_mode == "api-key" and account_mode == "oauth+api-key"
         self.email_edits = self.account_edits and account_email_mode == "api-key"
-        if browser_mode not in ("off", "local"):
-            raise ValueError("Invalid browser authentication mode")
         self.browser_attempts = LoginAttempts() if browser_mode == "local" else None
         if browser_dashboard_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser dashboard mode")
@@ -566,7 +566,15 @@ class PythonCore:
         time_page = TIME_FORM.fullmatch(path) if use_time_session or self.time_entry_mode != "off" else None
         imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
         wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
-        if server and not (wizard or project or action or binary or time_issue or download or group_users
+        dashboard_enabled = self.browser_dashboard_mode != "off"
+        personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
+        browser_page = personal and dashboard_enabled and not header_auth
+        browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
+            (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
+        )
+        home = self.browser_attempts is not None and path in ("/", "/robots.txt")
+        browser = browser_account or browser_page or home
+        if server and not (browser or wizard or project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
                            or watcher or menu or delete_form or bulk
@@ -652,8 +660,6 @@ class PythonCore:
         overview = OVERVIEW.fullmatch(path) if use_projects or self.overview_mode != "off" else None
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
-        dashboard_enabled = self.browser_dashboard_mode != "off"
-        personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         browser_download = download and not header_auth and (
             self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files or self.browser_wiki_files
             or self.browser_content_files
@@ -668,7 +674,6 @@ class PythonCore:
         if use_wiki and self.browser_wiki_mode == "edit+files":
             wiki_stream = WIKI_UPLOAD_PATH.fullmatch(path)
             streaming = streaming or wiki_stream
-        browser_page = personal and dashboard_enabled and not header_auth
         activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
         browser_project = (directory or overview or activity) if use_projects else None
         browser_settings = use_settings and settings
@@ -680,11 +685,6 @@ class PythonCore:
                       or field_page or workflow_page or role_page or member_page or group_page
                       or user_page)
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
-        browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
-            (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
-        )
-        home = self.browser_attempts is not None and path in ("/", "/robots.txt")
-        browser = browser_account or browser_page or home
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         browser_time = use_time_session and time_page is not None
@@ -961,7 +961,7 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
+            elif not (browser or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk

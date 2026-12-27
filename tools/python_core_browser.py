@@ -159,7 +159,7 @@ def _change_password(db, user, fields, token, language, now):
     new = fields["new_password"]
     if not new.strip() or new == fields["password"]:
         return _form("/my/password", token, status=422, errors=["Choose a different, nonblank password."])
-    values = dict(old, must_change_passwd=0)
+    values = dict(old, must_change_passwd=False)
     attrs = {"password": new, "password_confirmation": fields["new_password_confirmation"]}
     errors = []
     _password(db, user["id"], attrs, old, values, address["address"], user_policy(db), errors)

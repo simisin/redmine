@@ -52,7 +52,7 @@ def _robots(db, private):
     else:
         anonymous_id(db)
         rows = db.execute("""
-            SELECT id,identifier FROM projects WHERE is_public=1 AND status IN (1,5) ORDER BY id LIMIT ?
+            SELECT id,identifier FROM projects WHERE is_public=TRUE AND status IN (1,5) ORDER BY id LIMIT ?
         """, (MAX_ROWS + 1,)).fetchall()
         if len(rows) > MAX_ROWS:
             raise ValueError("Too many public projects")
