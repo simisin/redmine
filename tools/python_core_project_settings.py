@@ -61,9 +61,11 @@ def _defaults(db, caller, pid):
 
 def assignable_members(db, pid):
     rows = bounded_rows(db, """
-        SELECT DISTINCT u.id FROM users u JOIN members m ON m.user_id=u.id
-        JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
-        WHERE m.project_id=? AND u.status=1 AND r.assignable=1 AND (u.type='User' OR
+        SELECT u.id FROM users u WHERE u.status=1 AND EXISTS (
+            SELECT 1 FROM members m JOIN member_roles mr ON mr.member_id=m.id
+            JOIN roles r ON r.id=mr.role_id
+            WHERE m.user_id=u.id AND m.project_id=? AND r.assignable=TRUE
+        ) AND (u.type='User' OR
         (u.type='Group' AND EXISTS (SELECT 1 FROM settings WHERE name='issue_group_assignment' AND value='1')))
         ORDER BY u.type DESC,u.lastname,u.firstname,u.id
     """, (pid,), MAX_ROWS)
@@ -114,7 +116,7 @@ def _information(db, caller, project, tree, today):
 def _issues(db, caller, pid):
     trackers = bounded_rows(db, "SELECT id,name FROM trackers ORDER BY position,id", (), MAX_ROWS)
     fields = bounded_rows(db, """
-        SELECT id,name FROM custom_fields WHERE type='IssueCustomField' AND is_for_all=0 ORDER BY position,id
+        SELECT id,name FROM custom_fields WHERE type='IssueCustomField' AND is_for_all=FALSE ORDER BY position,id
     """, (), MAX_ROWS)
     lists = {
         "tracker_ids": ("Trackers", {str(i): name for i, name in trackers}),

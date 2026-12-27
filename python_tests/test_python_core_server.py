@@ -391,6 +391,31 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result.status_code, 404 if mode == "off" else 403)
                 connect.assert_not_called()
 
+    async def test_server_project_settings_require_read_and_write_credentials(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        path = "/projects/demo"
+        for mode in ("off", "oauth", "oauth+api-key"):
+            app = PythonCore(config, "redmine.example", project_mode=mode, project_write_mode="oauth",
+                             membership_mode="oauth+api-key", overview_mode="oauth+api-key",
+                             project_delete_mode="oauth+api-key")
+            with self.subTest(mode=mode), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for suffix in ("/edit", "/settings", "/settings/info", "/settings/issues",
+                                   "/settings?tab=info", "/settings?tab=%69ssues"):
+                        self.assertEqual((await client.get(path + suffix)).status_code, 404 if mode == "off" else 401)
+                        if mode == "oauth":
+                            self.assertEqual((await client.head(path + suffix, headers=key)).status_code, 403)
+                    for verb in ("POST", "PUT", "PATCH"):
+                        result = await client.request(verb, path, headers=key, data={"tab": "info"})
+                        self.assertEqual(result.status_code, 404 if mode == "off" else 403)
+                    for verb in ("GET", "HEAD", "DELETE"):
+                        self.assertEqual((await client.request(verb, path, headers=key)).status_code, 404)
+                    result = await client.patch(path + "/settings/info", headers=key, data={"tab": "info"})
+                    self.assertEqual(result.status_code, 404 if mode == "off" else 405)
+                connect.assert_not_called()
+
     async def test_server_group_and_member_forms_check_the_route_and_credential(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         key = {"X-Redmine-API-Key": "key"}
@@ -403,8 +428,8 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode), patch.object(server, "_open") as connect:
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
-                    for suffix in ("", "?tab=info", "?tab=members&tab=members", "?tab=activities",
-                                   "?tab=boards", "?tab=versions", "/issues"):
+                    for suffix in ("?tab=issues&tab=info", "?tab=members&tab=members", "?tab=activities",
+                                   "?tab=boards", "?tab=versions", "?tab=categories", "/activities", "/versions"):
                         result = await client.get(settings + suffix, headers=key)
                         self.assertEqual(result.status_code, 404, suffix)
                     for path in ("/groups", "/groups/new", settings + "?tab=members", settings + "/members",

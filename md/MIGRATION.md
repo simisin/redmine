@@ -271,6 +271,29 @@ SMTP and webhook transport with local mocks. Keep the original backup
 separate. The offline Rails importer expects an unmodified Rails schema
 without these extra queue tables.
 
+### Direct project settings
+
+On an exclusive PostgreSQL or MySQL test copy, review existing project
+switches before upgrading. They now cover HTML settings as well as REST.
+Keep browser sessions on Rails. Use one HTTPS credential accepted by every
+required switch.
+
+- Enable `REDMINE_PYTHON_CORE_PROJECT_MODE` for an active project with
+  `edit_project`. Open `/projects/{key}/settings` or `/projects/{key}/edit`
+  for project information. Select `info` or `issues` with a path suffix
+  such as `/settings/issues` or a single query such as `/settings?tab=issues`.
+  Issue settings require the issue tracking module.
+- To save [project fields and issue defaults](#project-settings-and-role-administration),
+  enable `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` and provision the
+  [project writer](#direct-project-and-issue-writes) with `UPDATE_PROJECT`
+  privileges. Send a same-origin form to `/projects/{key}` with its tab and
+  revision. Use PATCH, PUT or POST with the form's method override.
+  Reload after HTTP 409 and review changes before resubmitting.
+- Removing inherited roles can revoke access immediately. A nonadministrator
+  with permission to disable inheritance must confirm the change. The
+  [Members tab](#direct-group-and-member-forms) has separate switches.
+  Keep other tabs and unsupported custom field formats on Rails.
+
 ## Direct role and workflow administration
 
 Use the [dedicated writer setup](#direct-project-and-issue-writes) on an
@@ -337,7 +360,7 @@ member CSV exports as well as REST reads.
   scope when using OAuth. Editing groups and user links requires `GROUP_WRITE_MODE`.
 - `MEMBERSHIP_MODE` enables [member settings and CSV](#member-administration-and-csv).
   Project managers can use `/projects/{key}/settings/members` or
-  `/projects/{key}/settings?tab=members`. Other settings tabs stay on Rails.
+  `/projects/{key}/settings?tab=members`. [Project settings](#direct-project-settings) use separate switches.
   CSV requires `view_members`. To change roles, enable `MEMBERSHIP_WRITE_MODE`.
 - The group Projects tab needs both read switches. Assigning roles from
   this tab also requires both write switches.
@@ -2446,7 +2469,7 @@ On a disposable plugin-free SQLite copy or a [configured server copy](#direct-ro
 
 ### Project settings and role administration
 
-Use a trusted HTTPS gateway on a disposable, plugin-free SQLite copy. The role pages also support [configured server copies](#direct-role-and-workflow-administration). Each mode below accepts `oauth` or `oauth+api-key` and defaults to `off`. Use matching credentials for reads and writes. The forms require the current revision and a same-origin submission. Reload on a 409 response.
+Use a trusted HTTPS gateway on a disposable, plugin-free SQLite copy. Configured server copies also support [project settings](#direct-project-settings) and [role pages](#direct-role-and-workflow-administration). Each mode below accepts `oauth` or `oauth+api-key` and defaults to `off`. Use matching credentials for reads and writes. The forms require the current revision and a same-origin submission. Reload on a 409 response.
 
 - Enable `REDMINE_PYTHON_CORE_PROJECT_MODE` for project information at `/projects/{key}/settings/info`. Enable `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` to edit an active project with `edit_project`. Separate permissions control public visibility, module selection, parent changes and member inheritance. The Issues tab at `/projects/{key}/settings/issues` requires issue tracking. It covers trackers, optional issue custom fields, the default version, public issue queries and the default assignee. Keep unsupported custom field formats and other tabs on Rails.
 - Enable `REDMINE_PYTHON_CORE_ROLE_MODE` for administrator HTML at `/roles` and the report at `/roles/permissions`. OAuth administrators need the `admin` scope. Use `/roles/permissions.csv` with optional repeated `ids[]` and `encoding` parameters. The interactive matrix compares up to 32 roles at once.

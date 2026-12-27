@@ -503,11 +503,20 @@ class PythonCore:
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
         use_projects = bool(self.browser_projects) and not header_auth
         use_members = use_projects and self.browser_membership_mode != "off"
+        use_settings = use_projects and self.browser_project_settings_mode != "off"
+        settings = PROJECT_SETTINGS.fullmatch(path) if use_settings or self.project_mode != "off" else None
+        if server and settings:
+            if settings["view"] == "/settings":
+                raw_tab = scope.get("query_string", b"")
+                if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) not in (b"", b"tab=info", b"tab=issues"):
+                    settings = None
+            elif not settings["view"] and method not in ("POST", "PATCH", "PUT"):
+                settings = None
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         if server and not (project or action or binary or time_issue or download or group_users
-                           or account_form or emails or user_page or group_page or member_page
+                           or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
@@ -531,7 +540,6 @@ class PythonCore:
         watcher_form = WATCHER_FORM.fullmatch(path) if self.browser_watcher_mode == "edit" and not header_auth else None
         relation_form = RELATION_FORM.fullmatch(path) if self.browser_relation_mode == "edit" and not header_auth else None
         search_page = BROWSER_SEARCH.fullmatch(path) if use_projects and self.browser_search else None
-        use_settings = use_projects and self.browser_project_settings_mode != "off"
         use_wiki = use_projects and self.browser_wiki_mode != "off"
         autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
@@ -555,7 +563,6 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) != b"tab=activities":
                 field_page = None
-        settings = PROJECT_SETTINGS.fullmatch(path) if use_settings or self.project_mode != "off" else None
         roadmap = roadmap_route(path, scope.get("query_string", b"")) if use_roadmap or self.roadmap_mode != "off" else None
         browser_roadmap = use_roadmap and roadmap
         browser_files = use_files and file_page
@@ -567,8 +574,7 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) <= 2048 and unquote_to_bytes(raw_tab) == b"tab=members":
                 settings = None
-            elif server:
-                # The server adapter supports only the Members tab on this shared path.
+            elif server and not settings:
                 return await respond(404)
             elif settings or field_page or roadmap or forum or use_members:
                 member_page = None
@@ -951,7 +957,7 @@ class PythonCore:
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
-                      or role_page or workflow_page
+                      or role_page or workflow_page or settings
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
@@ -1036,6 +1042,8 @@ class PythonCore:
                         return await respond(403)
                     mode = self.repository_mode
                 elif settings:
+                    if method not in ("GET", "HEAD") and not _accepts(self.project_write_mode, header):
+                        return await respond(403)
                     mode = self.project_mode
                 elif deletion:
                     mode = self.project_delete_mode
@@ -1434,8 +1442,8 @@ class PythonCore:
                         if settings:
                             handler = partial(project_settings, self.database, settings, language=language,
                                               writable=_accepts(self.project_write_mode, header),
-                                              roadmap=_accepts(self.roadmap_mode, header),
-                                              activities=_accepts(self.field_admin_mode, header),
+                                              roadmap=not server and _accepts(self.roadmap_mode, header),
+                                              activities=not server and _accepts(self.field_admin_mode, header),
                                               members=_accepts(self.membership_mode, header))
                         elif roadmap:
                             downloads = self.files is not None and _accepts(self.download_mode, header)
