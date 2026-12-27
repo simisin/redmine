@@ -25,7 +25,7 @@ def field_choices(db, access, pid, field):
     if kind == "enumeration":
         rows = _rows(db, """
             SELECT id,name FROM custom_field_enumerations
-            WHERE custom_field_id=? AND active=1 ORDER BY position,id
+            WHERE custom_field_id=? AND active=TRUE ORDER BY position,id
         """, (field["id"],))
         return {str(_id(k)): _text(name, required=True) for k, name in rows}
     if kind == "user":

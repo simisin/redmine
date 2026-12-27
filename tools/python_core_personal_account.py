@@ -179,7 +179,7 @@ def _save(db, editor, address, data, language, fmt, dashboard, *, browser=None):
         """, dict(values, uid=uid, now=now.replace(tzinfo=None).isoformat(" ")))
     if email is not None and email != address["address"]:
         updated = db.execute("""
-            UPDATE email_addresses SET address=?,updated_on=? WHERE id=? AND user_id=? AND is_default=1
+            UPDATE email_addresses SET address=?,updated_on=? WHERE id=? AND user_id=? AND is_default=TRUE
         """, (email, now.replace(tzinfo=None).isoformat(" "), address["id"], uid))
         if updated.rowcount != 1:
             raise ValueError("Missing primary address")

@@ -10,6 +10,7 @@ from python_core_auth import authenticated_snapshot, revoke_login_tokens
 from python_core_field_forms import StaleField, revision
 from python_core_issue_bulk_form import page
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
+from python_core_server import Reader
 from python_core_time_html import _hidden
 from python_core_user_editor import STYLE
 from python_core_user_mail import enqueue_address
@@ -65,7 +66,8 @@ def _render(base, back, primary, rows, limit, token, messages=(), submitted="", 
         return (_hidden("authenticity_token", form_token(path, operation)) +
                 '<label>Current password<input type="password" name="password" autocomplete="current-password" required></label>')
 
-    parts = [_start("Email addresses", PAGE_STYLE), f'<a href="{back}">Back to account</a>',
+    link = f'<a href="{back}">Back to account</a>' if back else ""
+    parts = [_start("Email addresses", PAGE_STYLE), link,
              '<h1>Email addresses</h1>', f'<h2>Primary email</h2><p>{escape(primary)}</p>',
              '<p>Removing an address signs this user out of existing sessions.</p>']
     hidden = _hidden("revision", token)
@@ -114,10 +116,12 @@ def address_page(db, caller, uid, aid, operation, fields, language, *, admin_ena
     if user["status"] == 0 or primary is None:
         raise ProjectNotFound
     back = "/my/account" if own else f"/users/{uid}/edit"
+    if not own and isinstance(db, Reader):
+        back = None
     limit, policy = _limit(db), user_policy(db)
     rows = db.execute("""
         SELECT id,address,notify,updated_on FROM email_addresses
-        WHERE user_id=? AND is_default=0 ORDER BY id LIMIT ?
+        WHERE user_id=? AND is_default=FALSE ORDER BY id LIMIT ?
     """, (uid, MAX_ROWS)).fetchall()
     if len(rows) >= MAX_ROWS:
         raise ValueError("Too many email addresses")
@@ -147,20 +151,20 @@ def address_page(db, caller, uid, aid, operation, fields, language, *, admin_ena
             return render(validation_messages(db, caller.uid, language, errors), fields[EMAIL])
         db.execute("""
             INSERT INTO email_addresses(user_id,address,is_default,notify,created_on,updated_on)
-            VALUES(?,?,0,1,?,?)
+            VALUES(?,?,FALSE,TRUE,?,?)
         """, (uid, address, stamp, stamp))
         enqueue_address(db, actor, uid, user["login"], "alias_added", address)
     elif operation is WriteOperation.DELETE_EMAIL:
-        result = db.execute("DELETE FROM email_addresses WHERE id=? AND user_id=? AND is_default=0", (aid, uid))
+        result = db.execute("DELETE FROM email_addresses WHERE id=? AND user_id=? AND is_default=FALSE", (aid, uid))
         if result.rowcount != 1:
             raise ProjectNotFound
         revoke_login_tokens(db, uid)
         enqueue_address(db, actor, uid, user["login"], "alias_removed", target["address"], former=target)
     else:
-        notify = int(fields["notify"])
+        notify = fields["notify"] == "1"
         if notify != target["notify"]:
             result = db.execute("""
-                UPDATE email_addresses SET notify=?,updated_on=? WHERE id=? AND user_id=? AND is_default=0
+                UPDATE email_addresses SET notify=?,updated_on=? WHERE id=? AND user_id=? AND is_default=FALSE
             """, (notify, stamp, aid, uid))
             if result.rowcount != 1:
                 raise ProjectNotFound

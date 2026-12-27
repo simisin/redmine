@@ -185,11 +185,11 @@ class PythonCore:
                  document_attachment_mode: str = "off", news_comment_mode: str = "off"):
         if isinstance(database, ServerDatabase):
             if browser_mode != "off":
-                raise ValueError("Server mode supports REST reads and selected REST writes only")
+                raise ValueError("Server mode supports REST reads and selected writes and forms without browser sessions")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (project_write_mode, project_delete_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
-                      user_write_mode, user_delete_mode, *transfers)
+                      user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
             if files is None and any(mode != "off" for mode in transfers):
@@ -494,7 +494,11 @@ class PythonCore:
         binary = UPLOAD_PATH.fullmatch(path) if self.attachment_write_mode != "off" else None
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         group_users = GROUP_USERS_PATH.fullmatch(path) if self.group_write_mode != "off" else None
+        address_route = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits or self.browser_attempts else None
+        emails = address_route if self.email_edits else None
+        account_form = self.account_edits and path == "/my/account"
         if server and not (project or action or binary or time_issue or download or group_users
+                           or account_form or emails
                            or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
@@ -616,14 +620,11 @@ class PythonCore:
                       or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
-        address_route = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits or self.browser_attempts else None
-        emails = address_route if self.email_edits else None
         browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
         home = self.browser_attempts is not None and path in ("/", "/robots.txt")
         browser = browser_account or browser_page or home
-        account_form = self.account_edits and path == "/my/account"
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
@@ -944,6 +945,7 @@ class PythonCore:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
+                      or account or account_form or emails
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
@@ -1325,7 +1327,7 @@ class PythonCore:
                         fmt = "html" if account_form else account["format"]
                         result = await asyncio.to_thread(
                             personal_account, self.database, credential, fmt, method, raw_query, headers, bytes(payload),
-                            self.host, language, _accepts(self.my_page_mode, header), self.email_edits,
+                            self.host, language, not server and _accepts(self.my_page_mode, header), self.email_edits,
                         )
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())

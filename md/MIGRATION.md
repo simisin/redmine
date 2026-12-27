@@ -146,7 +146,8 @@ The standalone core can serve the 39 [public REST paths](#standalone-python-core
 directly from PostgreSQL 18 or MySQL 8.4. Each GET or HEAD opens a fresh
 repeatable-read transaction. Use this mode with a trusted, plugin-free test
 database at the migrations in this checkout. Use the [separate writer](#direct-project-and-issue-writes) for project and issue saves.
-See [time and file operations](#direct-time-entries-and-file-transfers) for additional modes.
+See [time and file operations](#direct-time-entries-and-file-transfers) and
+[personal account edits](#direct-personal-account-edits) for additional modes.
 Keep browser sessions on the existing service. A connection or
 schema failure returns 503 without switching to SQLite or Rails. The health
 endpoint only checks the process.
@@ -332,6 +333,45 @@ REDMINE_PYTHON_CORE_DB_WRITER=redmine_mail python3 tools/python_core_server_queu
 
 Check the relay before recovering a job left in `sending`. Never replay an
 uncertain delivery automatically. Treat the queue as private account data.
+
+## Direct personal account edits
+
+On an exclusive, plugin-free PostgreSQL or MySQL test copy, configure
+the [separate writer](#direct-project-and-issue-writes). Start with these
+settings for the [profile, preferences and editable custom fields](#my-account).
+
+```sh
+export REDMINE_PYTHON_CORE_ACCOUNT_MODE=oauth+api-key
+export REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE=api-key
+```
+
+Use a trusted client that supplies a single HTTPS `X-Redmine-API-Key`
+header only to the intended origin. Open `/my/account` for the form or
+PUT changes to `/my/account.json` or `/my/account.xml`. Grant the writer
+the mutations in `UPDATE_PERSONAL_ACCOUNT` and `UPDATE_PERSONAL_FIELDS`
+from `tools/python_catalog.py`. Keep sign-in, password changes and browser
+sessions on Rails. OAuth cannot submit these edits.
+
+To change the primary mailbox or manage additional addresses, first
+initialize the [user notification queue and separate mail worker](#direct-user-administration).
+Grant the writer `UPDATE_PERSONAL_EMAIL`, `UPDATE_PERSONAL_EMAIL_FIELDS`,
+`ADD_EMAIL`, `TOGGLE_EMAIL` and `DELETE_EMAIL`. Limit UPDATE to the listed
+columns. Give the writer PostgreSQL sequence access for inserts.
+
+```sh
+export REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE=api-key
+```
+
+Use the link from My account to `/users/{id}/email_addresses`.
+Administrators managing another account also need both `USER_INDEX_MODE`
+and `USER_WRITE_MODE` set to `oauth+api-key` under the same prefix.
+Both edit switches default to `off`. Submit forms with the current revision
+and matching HTTPS Origin. Reload the form after HTTP 409.
+
+Changing the primary address or deleting an alias revokes interactive login
+and recovery tokens while preserving the API key. Notice creation shares
+the transaction. If the queue is missing, the address and token changes
+roll back. Test with a local relay before using any real addresses.
 
 ## Direct issue copies and deletions
 

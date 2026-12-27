@@ -168,6 +168,8 @@ class Reader:
 GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
                  "attachments", "time_entries", "python_attachment_removals"}
 SERVER_OPERATIONS = {
+    "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
+    "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
     "CREATE_USER", "UPDATE_USER", "LOCK_USER", "DELETE_USER", "DELIVER_USERS",
     "CREATE_GROUP", "UPDATE_GROUP", "DELETE_GROUP", "ADD_GROUP_USERS", "REMOVE_GROUP_USERS",
     "CREATE_MEMBERSHIP", "UPDATE_MEMBERSHIP", "DELETE_MEMBERSHIP",
