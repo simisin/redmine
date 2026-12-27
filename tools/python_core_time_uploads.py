@@ -28,7 +28,7 @@ def multipart(route, method, headers):
 
 
 class Rejected(Exception):
-    """Propagate validation errors through SQLite and file rollback before rendering."""
+    """Propagate validation errors through database and file rollback before rendering."""
 
 
 def _parse(headers, data):

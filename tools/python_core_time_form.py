@@ -60,7 +60,7 @@ def time_fields(db, access, projects, stored, *, files=False, entry_id=None):
     count = 0
     upload = None
     for field in _rows(db, """
-        SELECT id,name,field_format,visible,multiple,regexp,is_required,default_value,format_store,possible_values
+        SELECT id,name,field_format,visible,multiple,custom_fields.regexp,is_required,default_value,format_store,possible_values
         FROM custom_fields WHERE type='TimeEntryCustomField' ORDER BY position,id
     """, ()):
         fid = _id(field["id"])
@@ -81,7 +81,7 @@ def time_fields(db, access, projects, stored, *, files=False, entry_id=None):
                 current = db.execute("""
                     SELECT a.filename FROM attachments a JOIN custom_values v ON a.container_id=v.id
                     WHERE a.container_type='CustomValue' AND v.customized_type='TimeEntry'
-                    AND v.customized_id=? AND v.custom_field_id=? AND CAST(a.id AS TEXT)=v.value LIMIT 2
+                    AND v.customized_id=? AND v.custom_field_id=? AND CAST(a.id AS CHAR(20))=v.value LIMIT 2
                 """, (entry_id, fid)).fetchall()
                 if len(current) != 1 or len(stored[fid]) != 1:
                     raise ValueError("Invalid time entry field file")

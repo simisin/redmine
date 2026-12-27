@@ -564,9 +564,6 @@ class PythonCore:
         query_form = QUERY_FORM_PATH.fullmatch(path) if use_query_session or header_queries else None
         use_time_session = not header_auth and self.browser_time_mode != "off"
         time_page = TIME_FORM.fullmatch(path) if use_time_session or self.time_entry_mode != "off" else None
-        if server and time_page and (time_page["action"] or time_page["id"] or time_page["issue"]
-                                     or time_page["suffix"] == "/new"):
-            return await respond(404)
         if server and not (project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
@@ -580,7 +577,7 @@ class PythonCore:
         )):
             return await respond(404)
         # Only a create form may write to an extensionless server issue collection.
-        if server and method not in ("GET", "HEAD") and (time_page or not collection_post and ISSUE_LIST_PATH.fullmatch(path)):
+        if server and method not in ("GET", "HEAD") and not collection_post and ISSUE_LIST_PATH.fullmatch(path):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         resource = RESOURCE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
@@ -964,7 +961,7 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
+            elif not (project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
                       or query_form or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
@@ -1170,6 +1167,10 @@ class PythonCore:
                 elif version:
                     mode = self.version_mode
                 elif time_entry or time_page:
+                    if server and time_page and (method not in ("GET", "HEAD") or time_page["action"]
+                                                 or time_page["id"] or time_page["suffix"] == "/new"):
+                        if not _accepts(self.time_entry_write_mode, header):
+                            return await respond(403)
                     mode = self.time_entry_mode
                 elif queries:
                     mode = self.query_mode
@@ -1520,9 +1521,10 @@ class PythonCore:
                                 storage = self.files if session.time_mode == "edit+files" else None
                                 time_writable = session.time_writable
                             else:
-                                time_writable = not server and _accepts(self.time_entry_write_mode, header)
+                                time_writable = _accepts(self.time_entry_write_mode, header)
                             handler = partial(time_form, self.database, time_page, language=language, files=storage,
-                                              writable=time_writable, session=session, actions_enabled=not server,
+                                              writable=time_writable, session=session, imports=not server,
+                                              actions_enabled=not server or time_writable,
                                               queries=browser_time or _accepts(self.query_mode, header),
                                               query_writes=session.query_writes if browser_time else
                                               _accepts(self.query_write_mode, header))
@@ -1739,7 +1741,7 @@ class PythonCore:
                                                  repository_enabled=_accepts(self.repository_mode, header),
                                                  wiki_enabled=_accepts(self.wiki_mode, header),
                                                  time_enabled=_accepts(self.time_entry_mode, header),
-                                                 time_writable=not server and _accepts(self.time_entry_write_mode, header),
+                                                 time_writable=_accepts(self.time_entry_write_mode, header),
                                                  editor_enabled=_accepts(self.issue_update_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
                             elif reader is read_wiki_view:
