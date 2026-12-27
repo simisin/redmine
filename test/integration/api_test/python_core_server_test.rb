@@ -1105,6 +1105,109 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser login and dashboard work without REST and enforce origin and session limits' do
+    with_browser_user do |user, password|
+      with_settings(:rest_api_enabled => '0') do
+        browse('/')
+        browse('/robots.txt')
+        browse('/my/account', :status => 302, :location => '/login')
+        fields = browser_fields('/login').merge('username' => user.login, 'password' => password)
+        with_busy_writer {browse('/login', fields, :status => 503)}
+        browse('/login', fields, :status => 403, :origin => 'https://other.example.net')
+        browse('/login', fields.merge('authenticity_token' => 'invalid'), :status => 403)
+        sessions = Token.where(:user => user, :action => 'session')
+        10.times {sessions.create!}
+        oldest = sessions.minimum(:id)
+        browser_login(user, password)
+        assert_equal 10, sessions.count
+        assert_not sessions.exists?(oldest)
+        assert user.reload.last_login_on
+        browse('/')
+        browse('/my/account')
+        browse('/my/api_key', :status => 403)
+        data = browser_fields('/my/page', '/my/add_block').merge('block' => 'news')
+        browse('/my/add_block', data, :status => 302, :location => '/my/page')
+        browse('/my/add_block', data, :status => 409)
+        assert_includes user.reload.pref.my_page_layout.values.flatten, 'news'
+        browse('/logout', browser_fields('/logout'), :status => 302, :location => '/login')
+        assert_not @browser_cookie
+        assert_equal 9, sessions.count
+        with_settings(:login_required => '1') do
+          browse('/', :status => 302, :location => '/login')
+          assert_includes browse('/robots.txt').text, 'Disallow: /'
+        end
+      end
+    end
+  end
+
+  test 'direct browser password changes replace sessions and enforce account and lifetime policy' do
+    with_browser_user do |user, password|
+      user.update_column(:must_change_passwd, true)
+      browser_login(user, password, '/my/password')
+      browse('/my/account', :status => 302, :location => '/my/password')
+      previous = @browser_cookie
+      replacement = SecureRandom.hex(18) + 'Az!'
+      fields = browser_fields('/my/password').merge('password' => password, 'new_password' => replacement)
+      browse('/my/password', fields.merge('new_password_confirmation' => password), :status => 422)
+      browse('/my/password', fields.merge('new_password_confirmation' => replacement), :status => 302, :location => '/my/account')
+      assert_equal [user.mail], native([], {}, :method => 'USER_MAIL')
+      assert user.reload.check_password?(replacement)
+      assert_not user.must_change_passwd?
+      assert @browser_cookie && @browser_cookie != previous
+      browse('/my/account')
+      Token.where(:user => user, :action => 'session').update_all(:created_on => 2.hours.ago, :updated_on => 2.hours.ago)
+      browse('/my/account', :status => 302, :location => '/login')
+      browser_login(user, replacement)
+      user.update_column(:status, User::STATUS_LOCKED)
+      browse('/my/account', :status => 302, :location => '/login')
+      user.update_column(:status, User::STATUS_ACTIVE)
+      browser_login(user, replacement)
+      with_settings(:twofa => '2') do
+        browse('/my/account', :status => 302, :location => '/login')
+      end
+    end
+  end
+
+  test 'direct browser profile, keys and extra addresses require a current session' do
+    with_browser_user do |user, password|
+      with_settings(:rest_api_enabled => '1', :max_additional_emails => '5') do
+        browser_login(user, password)
+        previous = user.mail
+        current = 'browser@example.net'
+        backup = 'additional@example.net'
+        path = '/my/account'
+        auth = {'password' => password}
+        fields = browser_fields(path).merge(auth).merge('user[firstname]' => 'Mary', 'user[mail]' => current)
+        cookie = @browser_cookie
+        browse(path, fields, :status => 302, :location => path)
+        assert_equal [current, previous], native([], {}, :method => 'USER_MAIL')
+        assert @browser_cookie && @browser_cookie != cookie
+        assert_equal 'Mary', user.reload.firstname
+        assert_equal current, user.mail
+        %w[/my/api_key /my/atom_key].each do |key|
+          fields = browser_fields(key).merge(auth).merge('intent' => 'reset')
+          cookie = @browser_cookie
+          assert browse(key, fields).at_css('code')
+          assert @browser_cookie && @browser_cookie != cookie
+          browse(key, fields, :status => 403)
+        end
+        base = "/users/#{user.id}/email_addresses"
+        fields = browser_fields(base).merge(auth).merge('email_address[address]' => backup)
+        browse(base, fields, :status => 302, :location => base)
+        assert_equal [current, backup], native([], {}, :method => 'USER_MAIL')
+        extra = user.email_addresses.find_by!(:address => backup)
+        detail = "#{base}/#{extra.id}"
+        browse(detail, browser_fields(base, detail, 'patch').merge(auth), :status => 302, :location => base)
+        assert_equal [current, backup], native([], {}, :method => 'USER_MAIL')
+        assert_not extra.reload.notify?
+        browse(detail, browser_fields(base, detail, 'delete').merge(auth), :status => 302, :location => base)
+        assert_equal [current, backup], native([], {}, :method => 'USER_MAIL')
+        assert_not EmailAddress.exists?(extra.id)
+        browse(path)
+      end
+    end
+  end
+
   test 'direct personal settings persist across requests and reject stale forms' do
     https!
     @personal = :profile
@@ -2902,6 +3005,49 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
   private
 
+  def browse(path, data=nil, status: 200, location: nil, origin: 'https://www.example.com')
+    headers = {}
+    headers['Cookie'] = @browser_cookie if @browser_cookie
+    headers['Origin'] = origin if data
+    result = native([path], headers, :method => 'BROWSER', :payload => data)
+    assert_equal status, result['status'], path
+    assert_equal location, result['location'] if location
+    assert_includes result['cache'], 'no-store'
+    if result['cookie']
+      assert result['protected']
+      @browser_cookie = result['cookie'].end_with?('=') ? nil : result['cookie']
+    end
+    Nokogiri::HTML(result['html'])
+  end
+
+  def browser_fields(path, action=path, method=nil)
+    form = browse(path).css("form[action='#{action}']").find do |candidate|
+      !method || candidate.at_css("input[name='_method'][value='#{method}']")
+    end
+    assert form, action
+    fields = form.css('input[type=hidden]').to_h {|input| [input['name'], input['value']]}
+    assert fields.key?('authenticity_token')
+    fields.slice('authenticity_token', 'revision', '_method', 'notify')
+  end
+
+  def browser_login(user, password, target='/my/account')
+    fields = browser_fields('/login').merge('username' => user.login.upcase, 'password' => password)
+    challenge = @browser_cookie
+    browse('/login', fields, :status => 302, :location => target)
+    assert @browser_cookie && @browser_cookie != challenge
+  end
+
+  def with_browser_user
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+    password = SecureRandom.hex(18) + 'Az!'
+    user = User.generate!(:language => 'en', :password => password, :password_confirmation => password)
+    with_settings(:twofa => '0', :text_formatting => 'none') do
+      yield user, password
+    end
+  ensure
+    user&.destroy!
+  end
+
   def stage_csv(kind, csv, project=nil)
     upload = {'type' => kind, 'upload' => ['file', 'rows.csv', csv]}
     upload['project_id'] = project.id.to_s if project
@@ -3096,7 +3242,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       @selection_modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER') if @selection_modes.any?
     end
-    writing = !@issue_forms && !@selection_modes && !%w[GET HEAD].include?(method) &&
+    if method == 'BROWSER'
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
+      settings['REDMINE_PYTHON_CORE_BROWSER_MODE'] = 'local'
+      settings['REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE'] = 'edit'
+    end
+    writing = !@issue_forms && !@selection_modes && !%w[GET HEAD BROWSER].include?(method) &&
               !paths.first.to_s.end_with?('/status_by') && @agile != :plan
     if writing || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
@@ -3210,6 +3361,18 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   outcomes = [deliver_next(app.database, None) for _ in range(2)]
                   print(json.dumps([sent, *outcomes, post.call_count]))
                   return
+          if method == "BROWSER":
+              async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                           base_url="https://www.example.com") as client:
+                  request = "GET" if payload is None else "POST"
+                  response = await client.request(request, paths[0], headers=headers, data=payload)
+                  cookie = response.headers.get("set-cookie")
+                  flags = ("Secure", "HttpOnly", "Path=/", "SameSite=Strict")
+                  print(json.dumps(dict(status=response.status_code, html=response.text,
+                                        location=response.headers.get("location"), cache=response.headers.get("cache-control"),
+                                        cookie=cookie.split(";", 1)[0] if cookie else None,
+                                        protected=bool(cookie and all(x in cookie for x in flags)))))
+              return
           results = []
           async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                        base_url=("https" if headers else "http") + "://www.example.com") as client:

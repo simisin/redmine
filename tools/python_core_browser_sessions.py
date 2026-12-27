@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Local browser credentials and Redmine session rows on standalone SQLite."""
+"""Local browser credentials and Redmine session rows on standalone databases."""
 
 import hashlib
 import hmac
@@ -41,7 +41,7 @@ def _verifier(secret, host):
 
 
 class LoginAttempts:
-    """Bound failed checks per application process. Called under the SQLite writer lock."""
+    """Bound failed checks per application process. Called under the database writer lock."""
 
     def __init__(self):
         self.failures = deque()
@@ -81,7 +81,7 @@ def settings(db):
 
 
 def local_user(db, policy, *, login=None, uid=None):
-    condition = "login=? COLLATE NOCASE" if login is not None else "id=?"
+    condition = "lower(login)=lower(?)" if login is not None else "id=?"
     rows = db.execute(f"""
         SELECT id,login,admin,auth_source_id,status,twofa_scheme,salt,hashed_password,
                last_login_on,must_change_passwd,passwd_changed_on
@@ -90,6 +90,9 @@ def local_user(db, policy, *, login=None, uid=None):
     if len(rows) != 1:
         return None
     user = rows[0]
+    # Some server collations also ignore accents or trailing spaces.
+    if login is not None and user["login"].casefold() != login.casefold():
+        return None
     uid = _id(user["id"])
     if (user["status"] != 1 or user["auth_source_id"] is not None or user["twofa_scheme"]
             or not user["hashed_password"] or policy.get("twofa") == "2"
@@ -97,7 +100,7 @@ def local_user(db, policy, *, login=None, uid=None):
         return None
     if db.execute("""
         SELECT 1 FROM groups_users g JOIN users u ON u.id=g.group_id
-        WHERE g.user_id=? AND u.twofa_required=1 LIMIT 1
+        WHERE g.user_id=? AND u.twofa_required=TRUE LIMIT 1
     """, (uid,)).fetchone():
         return None
     return user
@@ -112,7 +115,8 @@ def password_due(user, policy, now):
 
 
 def _stamp(now):
-    return now.replace(tzinfo=None).isoformat(" ")
+    # Avoid rounding into the future on second-precision token columns.
+    return now.replace(tzinfo=None, microsecond=0).isoformat(" ")
 
 
 def new_session(db, host, user, now, *, login=False):
@@ -120,11 +124,15 @@ def new_session(db, host, user, now, *, login=False):
     stamp = _stamp(now)
     if login and (not user["last_login_on"] or _utc(user["last_login_on"]) <= now - timedelta(minutes=1)):
         db.execute("UPDATE users SET last_login_on=? WHERE id=?", (stamp, uid))
-    db.execute("""
-        DELETE FROM tokens WHERE user_id=? AND action='session' AND id NOT IN (
-            SELECT id FROM tokens WHERE user_id=? AND action='session' ORDER BY updated_on DESC,id DESC LIMIT 9
-        )
-    """, (uid, uid))
+    # MySQL cannot delete from the same table as a limited subquery.
+    # Both statements run under the exclusive writer lock.
+    recent = db.execute("""
+        SELECT id FROM tokens WHERE user_id=? AND action='session' ORDER BY updated_on DESC,id DESC LIMIT 10
+    """, (uid,)).fetchall()
+    if len(recent) == 10:
+        db.execute("""
+            DELETE FROM tokens WHERE user_id=? AND action='session' AND id NOT IN (?,?,?,?,?,?,?,?,?)
+        """, (uid, *(row[0] for row in recent[:9])))
     secret = b"s" + secrets.token_hex(32).encode()
     db.execute("""
         INSERT INTO tokens(user_id,action,value,created_on,updated_on) VALUES(?,'session',?,?,?)
@@ -150,10 +158,11 @@ def end_session(db, host, secret):
 def session_user(db, host, secret, policy, now):
     if not secret.startswith(b"s"):
         return None
+    verifier = _verifier(secret, host)
     rows = db.execute("""
-        SELECT id,user_id,created_on,updated_on FROM tokens WHERE action='session' AND value=? LIMIT 2
-    """, (_verifier(secret, host),)).fetchall()
-    if len(rows) != 1:
+        SELECT id,user_id,created_on,updated_on,value FROM tokens WHERE action='session' AND value=? LIMIT 2
+    """, (verifier,)).fetchall()
+    if len(rows) != 1 or not hmac.compare_digest(rows[0]["value"].encode(), verifier.encode()):
         return None
     token = rows[0]
     born, used = _utc(token["created_on"]), _utc(token["updated_on"])

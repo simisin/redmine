@@ -33,8 +33,13 @@ class ServerTest(unittest.TestCase):
                 with self.subTest(key=key), patch.dict(os.environ, {"REDMINE_PYTHON_CORE_" + key: value}):
                     with self.assertRaises(ValueError):
                         create_app()
-            with self.assertRaisesRegex(ValueError, "REST reads"):
+            with self.assertRaisesRegex(ValueError, "Invalid browser authentication mode"):
                 PythonCore(db, "redmine.example", browser_mode="read")
+            with self.assertRaisesRegex(ValueError, "dedicated writer"):
+                PythonCore(db, "redmine.example", browser_mode="local")
+            for feature in ("browser_project_mode", "browser_issue_mode", "browser_time_mode"):
+                with self.assertRaisesRegex(ValueError, "accounts and dashboards only"):
+                    PythonCore(replace(db, writer="writer"), "redmine.example", browser_mode="local", **{feature: "read"})
             for key in ("account_write_mode", "account_email_mode"):
                 with self.assertRaisesRegex(ValueError, "dedicated writer"):
                     PythonCore(db, "redmine.example", account_mode="oauth+api-key", **{key: "api-key"})
@@ -733,6 +738,26 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     response = await client.delete("/projects/1.json", headers={"X-Redmine-API-Key": "key"})
                     self.assertEqual(response.status_code, status)
                     connect.assert_not_called()
+
+    async def test_browser_server_checks_credentials_and_transport_before_database_access(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        app = PythonCore(config, "redmine.example", browser_mode="local", browser_dashboard_mode="read",
+                         account_mode="oauth+api-key", account_write_mode="api-key", account_email_mode="api-key",
+                         issue_mode="oauth+api-key")
+        transport = httpx.ASGITransport(app=app)
+        with patch.object(server, "_open") as connect:
+            async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                for path in ("/", "/login", "/my/account", "/my/password", "/logout", "/my/page",
+                             "/users/1/email_addresses", "/robots.txt"):
+                    self.assertEqual((await client.get("http://redmine.example" + path)).status_code, 403, path)
+                    mixed = {"X-Redmine-API-Key": "key", "Cookie": "foreign=1"}
+                    expected = 404 if path == "/my/page" else 403
+                    self.assertEqual((await client.get(path, headers=mixed)).status_code, expected, path)
+                for path in ("/login", "/my/account", "/my/page", "/issues.json", "/my/account.json"):
+                    self.assertEqual((await client.get(path, headers={"Cookie": "foreign=1"})).status_code, 403)
+                self.assertEqual((await client.post("/my/page", data={"id": "1"})).status_code, 405)
+                self.assertEqual((await client.post("/login", data={"id": "1"})).status_code, 403)
+            connect.assert_not_called()
 
     async def test_unavailable_server_and_rejected_routes(self):
         with patch.dict(os.environ, ENV, clear=True):

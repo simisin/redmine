@@ -168,7 +168,12 @@ class Reader:
 GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
                  "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses",
                  "issue_categories", "versions", "issue_relations", "queries", "project_sprints"}
+SERVER_BROWSER_OPERATIONS = frozenset({
+    "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_PASSWORD",
+    "BROWSER_ACCOUNT", "BROWSER_DASHBOARD", "BROWSER_ADD_EMAIL", "BROWSER_TOGGLE_EMAIL", "BROWSER_DELETE_EMAIL",
+})
 SERVER_OPERATIONS = {
+    *SERVER_BROWSER_OPERATIONS,
     "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
     "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
     "CREATE_USER", "UPDATE_USER", "CREATE_USER_FORM", "UPDATE_USER_FORM", "LOCK_USER", "DELETE_USER", "DELIVER_USERS",

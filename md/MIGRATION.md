@@ -148,7 +148,7 @@ repeatable-read transaction. Use this mode with a trusted, plugin-free test
 database at the migrations in this checkout. Use the [separate writer](#direct-project-and-issue-writes) for project and issue saves.
 See [time and file operations](#direct-time-entries-and-file-transfers) and
 [personal account edits](#direct-personal-account-edits) for additional modes.
-Keep browser sessions on the existing service. A connection or
+For local sign-in, see [direct browser accounts](#direct-browser-accounts). A connection or
 schema failure returns 503 without switching to SQLite or Rails. The health
 endpoint only checks the process.
 
@@ -606,6 +606,38 @@ Use the same credential for every required switch. Submit the matching HTTPS
 Origin and the revision supplied by the form when present. Review changed
 data again after HTTP 409. A failed deletion rolls back the entire selection.
 
+## Direct browser accounts
+
+Use an exclusive, plugin-free PostgreSQL or MySQL test copy with the
+[separate writer](#direct-project-and-issue-writes). Initialize the
+[user notification queue](#direct-user-administration) and run the server
+`user-mail` worker under a separate account. Give the writer only the
+mutations in the `BROWSER_*` entries of `WriteOperation` in
+`tools/python_catalog.py`, plus PostgreSQL sequence access for inserts.
+Even reading a page can refresh the session. Keep the database clock in UTC.
+
+Follow the [HTTPS, proxy, rate limit and cookie requirements](#local-browser-authentication)
+before enabling sign-in on a dedicated origin.
+
+```sh
+export REDMINE_PYTHON_CORE_BROWSER_MODE=local
+export REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE=edit
+```
+
+Check guest access to `/` and `/robots.txt` against the site's login policy.
+Use `/login` for local accounts, `/my/account` for profile, password,
+addresses and keys, and `/my/page` for the [dashboard](#personal-dashboard).
+Use `read` for a fixed dashboard or `off` to hide it. These pages work
+with REST disabled except for API key management. Header authentication
+remains independent. Leave all other browser modes off on server databases.
+Keep external sign-in, two-factor authentication, plugin traffic and
+session-based project, issue and time pages on Rails.
+
+Run the server integration suite with `-i /direct_browser/` to check the
+account flow on each isolated database. To disable these pages, set both
+switches to `off` and restart the Python service. Drain pending user mail.
+Disabling the routes does not revoke existing session rows.
+
 ## Direct personal account edits
 
 On an exclusive, plugin-free PostgreSQL or MySQL test copy, configure
@@ -621,8 +653,8 @@ Use a trusted client that supplies a single HTTPS `X-Redmine-API-Key`
 header only to the intended origin. Open `/my/account` for the form or
 PUT changes to `/my/account.json` or `/my/account.xml`. Grant the writer
 the mutations in `UPDATE_PERSONAL_ACCOUNT` and `UPDATE_PERSONAL_FIELDS`
-from `tools/python_catalog.py`. Keep sign-in, password changes and browser
-sessions on Rails. OAuth cannot submit these edits.
+from `tools/python_catalog.py`. These switches do not enable [browser
+sessions](#direct-browser-accounts). OAuth cannot submit these edits.
 
 To change the primary mailbox or manage additional addresses, first
 initialize the [user notification queue and separate mail worker](#direct-user-administration).
@@ -1060,10 +1092,11 @@ The standalone process serializes SQLite snapshots because closing a separate fi
 
 ### Local browser authentication
 
-On a dedicated HTTPS origin with a disposable plugin-free SQLite copy, set
+On a dedicated HTTPS origin with a disposable plugin-free copy, set
 `REDMINE_PYTHON_CORE_BROWSER_MODE=local` to enable browser accounts. The
-default is `off`. Before enabling it, initialize the [user notification
-queue](#user-csv-imports) and run the current worker with a local relay.
+default is `off`. Before enabling it, initialize the [SQLite user notification
+queue](#user-csv-imports) or follow the [server setup](#direct-browser-accounts)
+and run the corresponding worker with a local relay.
 Configure the trusted reverse proxy to enforce HTTPS, preserve Host and Origin,
 rate-limit sign-in and credential checks across all workers, and exclude
 request bodies, cookies and credential responses from logs and caches.
