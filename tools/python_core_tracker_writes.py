@@ -10,12 +10,25 @@ from python_core_workflow_forms import parameters
 from python_core_workflow_writes import MAX_CELLS, choices
 from python_core_writes import identifier
 
+CLOSE_ISSUES = """
+UPDATE issues SET closed_on=coalesce((
+    SELECT max(j.created_on) FROM journals j JOIN journal_details d ON d.journal_id=j.id
+    WHERE j.journalized_type='Issue' AND j.journalized_id=issues.id
+    AND d.property='attr' AND d.prop_key='status_id' AND d.value=?
+),created_on) WHERE status_id=? AND closed_on IS NULL
+""".strip()
+APPLY_RATIOS = """
+UPDATE issues SET done_ratio=(SELECT default_done_ratio FROM issue_statuses WHERE id=issues.status_id),
+                  lock_version=coalesce(lock_version,0)+1
+WHERE status_id IN (SELECT id FROM issue_statuses WHERE default_done_ratio BETWEEN 0 AND 100)
+""".strip()
+
 
 def _flag(fields, name, default):
     value = fields.pop(name, str(int(default)))
     if value not in ("0", "1"):
         raise InvalidProjectQuery
-    return int(value)
+    return value == "1"
 
 
 def _bits(selected, default):
@@ -99,22 +112,12 @@ def _save_status(db, sid, row, values, attrs):
     db.execute("UPDATE issue_statuses SET name=?,description=?,is_closed=?,default_done_ratio=? WHERE id=?",
                (*values, sid))
     if closed and not row["is_closed"]:
-        db.execute("""
-            UPDATE issues SET closed_on=coalesce((
-                SELECT max(j.created_on) FROM journals j JOIN journal_details d ON d.journal_id=j.id
-                WHERE j.journalized_type='Issue' AND j.journalized_id=issues.id
-                AND d.property='attr' AND d.prop_key='status_id' AND d.value=?
-            ),created_on) WHERE status_id=? AND closed_on IS NULL
-        """, (str(sid), sid))
+        db.execute(CLOSE_ISSUES, (str(sid), sid))
     return sid
 
 
 def apply_ratios(db):
-    db.execute("""
-        UPDATE issues SET done_ratio=(SELECT default_done_ratio FROM issue_statuses WHERE id=issues.status_id),
-                          lock_version=coalesce(lock_version,0)+1
-        WHERE status_id IN (SELECT id FROM issue_statuses WHERE default_done_ratio BETWEEN 0 AND 100)
-    """)
+    db.execute(APPLY_RATIOS)
 
 
 def _positions(db, tracker, items, ordered):

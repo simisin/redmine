@@ -189,6 +189,7 @@ class PythonCore:
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (project_write_mode, project_delete_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
+                      role_write_mode, workflow_write_mode,
                       user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
@@ -503,9 +504,11 @@ class PythonCore:
         use_projects = bool(self.browser_projects) and not header_auth
         use_members = use_projects and self.browser_membership_mode != "off"
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
+        workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
+        role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         if server and not (project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page
-                           or path in HEALTH or path in CATALOG or any(
+                           or role_page or workflow_page or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
                 USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
@@ -552,8 +555,6 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) != b"tab=activities":
                 field_page = None
-        workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
-        role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         settings = PROJECT_SETTINGS.fullmatch(path) if use_settings or self.project_mode != "off" else None
         roadmap = roadmap_route(path, scope.get("query_string", b"")) if use_roadmap or self.roadmap_mode != "off" else None
         browser_roadmap = use_roadmap and roadmap
@@ -950,6 +951,7 @@ class PythonCore:
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
+                      or role_page or workflow_page
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):

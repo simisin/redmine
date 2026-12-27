@@ -22,6 +22,7 @@ from python_core_role_writes import (
 from python_core_time_columns import CSVTooLarge, csv_document
 from python_core_time_html import _hidden
 from python_core_wiki_render import _start
+from python_core_workflow_writes import workflow_rules
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
 ROLE_ADMIN = re.compile(
@@ -189,7 +190,7 @@ def _editor(db, roles, rid, source, locale, revision, trackers, activities, mana
     if not builtin:
         parts.extend(['<fieldset><legend>Member management</legend>',
                       _select("role[all_roles_managed]", "Manage", {"1": "All roles", "0": "Selected roles"},
-                              str(parent["all_roles_managed"])), _hidden("role[managed_role_ids][]", ""),
+                              str(int(parent["all_roles_managed"]))), _hidden("role[managed_role_ids][]", ""),
                       '<div class="choices">'])
         for key, other in roles.items():
             if not other["builtin"]:
@@ -227,8 +228,10 @@ def _editor(db, roles, rid, source, locale, revision, trackers, activities, mana
         if members is not None:
             parts.append("<h2>Projects using this role</h2>")
             for pid, name in bounded_rows(db, """
-                SELECT DISTINCT p.id,p.name FROM projects p JOIN members m ON p.id=m.project_id
-                JOIN member_roles mr ON mr.member_id=m.id WHERE mr.role_id=? ORDER BY p.lft
+                SELECT p.id,p.name FROM projects p WHERE EXISTS (
+                    SELECT 1 FROM members m JOIN member_roles mr ON mr.member_id=m.id
+                    WHERE m.project_id=p.id AND mr.role_id=?
+                ) ORDER BY p.lft,p.id
             """, (rid,)):
                 link = f'<a href="/projects/{pid}/settings/members">{escape(name)}</a>'
                 parts.append(f'<p>{link if members else escape(name)}</p>')
@@ -294,7 +297,7 @@ def role_admin(path, route, method, credential, query, headers, body, *, host, l
                 return _directory(db, roles, locale, writable, workflows)
             trackers = dict(bounded_rows(db, "SELECT id,name FROM trackers ORDER BY position,id", (), MAX_ROWS))
             activities = dict(bounded_rows(db, """
-                SELECT id,name FROM enumerations WHERE type='TimeEntryActivity' AND active=1
+                SELECT id,name FROM enumerations WHERE type='TimeEntryActivity' AND active=TRUE
                 AND project_id IS NULL ORDER BY position,id
             """, (), MAX_ROWS))
             managed = [tuple(r) for r in bounded_rows(db, """
@@ -302,6 +305,10 @@ def role_admin(path, route, method, credential, query, headers, body, *, host, l
             """, ())]
             assigned = rid and db.execute("SELECT 1 FROM member_roles WHERE role_id=?", (rid,)).fetchone() is not None
             digest.update(repr((trackers, activities, managed, assigned)).encode())
+            if not rid:
+                # A new role can copy the rules of any source selected at submission.
+                for rule in workflow_rules(db):
+                    digest.update(repr(rule).encode())
         revision = digest.hexdigest()
         if not writing:
             if route["matrix"]:

@@ -14,7 +14,7 @@ from python_core_role_admin import READ, _check
 from python_core_time_html import _hidden, _select as multiple
 from python_core_tracker_writes import apply_ratios, delete, save, update_fields
 from python_core_workflow_forms import END, confirm, failure, form, heading, matrix
-from python_core_workflow_writes import MAX_CELLS
+from python_core_workflow_writes import MAX_CELLS, ordered_rows
 from python_core_writes import WriteResponse, identifier, unique_fields
 
 FIELDS = "/trackers/fields"
@@ -170,10 +170,10 @@ def catalog_admin(db, data, actor, route, method, pairs, writable, token):
     if not tracker and writable and stage == "index" and data.ratios:
         # Invalidate confirmation when an issue changes, enters or leaves the affected set.
         digest = sha256()
-        for row in db.execute("""
-            SELECT i.id,i.status_id,i.done_ratio,i.lock_version FROM issues i
-            JOIN issue_statuses s ON s.id=i.status_id WHERE s.default_done_ratio BETWEEN 0 AND 100 ORDER BY i.id
-        """):
+        for row in ordered_rows(db, """
+            SELECT i.status_id,i.done_ratio,i.lock_version,i.id FROM issues i
+            JOIN issue_statuses s ON s.id=i.status_id AND s.default_done_ratio BETWEEN 0 AND 100
+        """, "i.id"):
             digest.update(repr(tuple(row)).encode())
         data.affected = digest.hexdigest()
     revision = data.revision(actor, base, stage)

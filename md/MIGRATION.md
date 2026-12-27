@@ -271,6 +271,36 @@ SMTP and webhook transport with local mocks. Keep the original backup
 separate. The offline Rails importer expects an unmodified Rails schema
 without these extra queue tables.
 
+## Direct role and workflow administration
+
+Use the [dedicated writer setup](#direct-project-and-issue-writes) on an
+exclusive, plugin-free PostgreSQL or MySQL copy. Both read switches now
+include HTML administration. `ROLE_MODE` also enables the permissions CSV.
+Use an active administrator over HTTPS with the OAuth `admin` scope or
+an enabled administrator API key. Every switch defaults to `off` and
+accepts `oauth` or `oauth+api-key` after the `REDMINE_PYTHON_CORE_` prefix.
+
+| Read switch | Additional write switch | Writer operations in `tools/python_catalog.py` |
+| --- | --- | --- |
+| `ROLE_MODE` | `ROLE_WRITE_MODE` | `CREATE_ROLE`, `UPDATE_ROLE`, `UPDATE_PERMISSIONS`, `DELETE_ROLE` |
+| `WORKFLOW_MODE` | `WORKFLOW_WRITE_MODE` | `EDIT_WORKFLOWS`, `CREATE_TRACKER`, `UPDATE_TRACKER`, `EDIT_TRACKER_FIELDS`, `DELETE_TRACKER`, `CREATE_ISSUE_STATUS`, `UPDATE_ISSUE_STATUS`, `DELETE_ISSUE_STATUS`, `APPLY_DONE_RATIOS` |
+
+Grant only the listed mutations and required sequence access.
+[Role changes](#project-settings-and-role-administration) can copy or delete
+workflow rules even when the workflow editor is off. Reload the new role form
+if workflow rules changed before submission. Check existing grants
+before changing the permission matrix. Role assignments are managed on the
+[member pages](#direct-group-and-member-forms).
+
+Use the same credential for reads and writes. Submit forms with the current
+revision and matching HTTPS Origin. Reload and review after HTTP 409.
+[Workflow administration](#workflow-tracker-and-issue-status-administration)
+includes tracker fields and issue statuses. Closing a status can fill in
+missing closure dates. Applying status percentages updates affected issues
+and increments their lock versions. Confirm the scope before submission.
+Large rule sets are read in primary key order within one snapshot and remain
+subject to the server query limits.
+
 ## Direct group and membership writes
 
 On a disposable, plugin-free PostgreSQL or MySQL copy, follow the
@@ -2408,7 +2438,7 @@ On a disposable plugin-free SQLite copy behind a trusted HTTPS gateway, enable `
 
 ### Workflow, tracker and issue status administration
 
-On a disposable plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_WORKFLOW_MODE` to `oauth` or `oauth+api-key` behind a trusted HTTPS gateway. Administrators need the OAuth `admin` scope or an enabled administrator API key. Both modes default to `off`. Set `REDMINE_PYTHON_CORE_WORKFLOW_WRITE_MODE` separately to allow same-origin form submissions. Reload after a revision conflict.
+On a disposable plugin-free SQLite copy or a [configured server copy](#direct-role-and-workflow-administration), set `REDMINE_PYTHON_CORE_WORKFLOW_MODE` to `oauth` or `oauth+api-key` behind a trusted HTTPS gateway. Administrators need the OAuth `admin` scope or an enabled administrator API key. Both modes default to `off`. Set `REDMINE_PYTHON_CORE_WORKFLOW_WRITE_MODE` separately to allow same-origin form submissions. Reload after a revision conflict.
 
 - Start at `/workflows` or follow the link from the enabled roles directory. Select roles, trackers and used or all statuses in `/workflows/edit` and `/workflows/permissions`. Mixed cells default to no change. Confirming a copy replaces both rule types on the selected targets.
 - Manage ordering, default status, project links and fields in `/trackers` and `/trackers/fields`. Use `/issue_statuses` for closure and status-based done ratios. Applying percentages changes existing issues and their lock versions. Reload and confirm again if any affected issue changed. Remove board limits before deleting an unused status.
@@ -2416,7 +2446,7 @@ On a disposable plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_WORKFLOW_MODE`
 
 ### Project settings and role administration
 
-Keep the standalone service behind a trusted HTTPS gateway on a disposable, plugin-free SQLite copy. Each mode below accepts `oauth` or `oauth+api-key` and defaults to `off`. Use matching credentials for reads and writes. The forms require the current revision and a same-origin submission. Reload on a 409 response.
+Use a trusted HTTPS gateway on a disposable, plugin-free SQLite copy. The role pages also support [configured server copies](#direct-role-and-workflow-administration). Each mode below accepts `oauth` or `oauth+api-key` and defaults to `off`. Use matching credentials for reads and writes. The forms require the current revision and a same-origin submission. Reload on a 409 response.
 
 - Enable `REDMINE_PYTHON_CORE_PROJECT_MODE` for project information at `/projects/{key}/settings/info`. Enable `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` to edit an active project with `edit_project`. Separate permissions control public visibility, module selection, parent changes and member inheritance. The Issues tab at `/projects/{key}/settings/issues` requires issue tracking. It covers trackers, optional issue custom fields, the default version, public issue queries and the default assignee. Keep unsupported custom field formats and other tabs on Rails.
 - Enable `REDMINE_PYTHON_CORE_ROLE_MODE` for administrator HTML at `/roles` and the report at `/roles/permissions`. OAuth administrators need the `admin` scope. Use `/roles/permissions.csv` with optional repeated `ids[]` and `encoding` parameters. The interactive matrix compares up to 32 roles at once.

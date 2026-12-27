@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from python_catalog import MAX_ROWS
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, tracker_settings
+from python_core_workflow_writes import MAX_RULES
 from python_core_writes import identifier, unique_fields
 
 # Maximum built-in number allowed by Role#setable_permissions. Public grants are implicit.
@@ -118,7 +119,7 @@ VISIBILITY = {
     "time_entries_visibility": {"all": "All time entries", "own": "Own time entries"},
     "users_visibility": {"members_of_visible_projects": "Members of visible projects", "all": "All active users"},
 }
-DEFAULTS = dict(name="", builtin=MEMBER, assignable=1, permissions=None, settings=None, all_roles_managed=1,
+DEFAULTS = dict(name="", builtin=MEMBER, assignable=True, permissions=None, settings=None, all_roles_managed=True,
                 default_time_entry_activity_id=None, **{key: next(iter(values)) for key, values in VISIBILITY.items()})
 
 
@@ -190,7 +191,7 @@ def _attributes(role, roles, trackers, activities, pairs):
         if key in attrs:
             if attrs[key] not in ("1", "0"):
                 raise InvalidProjectQuery
-            attrs[key] = int(attrs[key])
+            attrs[key] = attrs[key] == "1"
     for key, choices in VISIBILITY.items():
         if key in attrs and attrs[key] not in choices:
             raise InvalidProjectQuery
@@ -252,6 +253,8 @@ def save_role(db, roles, rid, pairs, trackers, activities, workflow):
                 SELECT tracker_id,?,old_status_id,new_status_id,author,assignee,field_name,rule,type FROM workflows
                 WHERE role_id=? AND tracker_id IN (SELECT id FROM trackers)
             """, (rid, workflow))
+            if db.execute("SELECT count(*) FROM workflows").fetchone()[0] > MAX_RULES:
+                raise InvalidProjectQuery
     if position:
         _order(db, roles, rid, position)
     if managed:
