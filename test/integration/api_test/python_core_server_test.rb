@@ -1428,6 +1428,123 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct settings require live project permissions and confirmed inheritance removal' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    user = User.generate!
+    parent = Project.generate!
+    child = Project.generate_with_parent!(parent, :inherit_members => true)
+    path = "/projects/#{child.identifier}"
+    settings = "#{path}/settings"
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    assert_save 403, 'GET', settings
+    role = Role.generate!(:permissions => [:edit_project, :manage_members])
+    User.add_to_project(user, parent, role)
+    app = Doorkeeper::Application.create!(
+      :name => 'Project viewer', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project'
+    )
+    token = Doorkeeper::AccessToken.create!(
+      :application_id => app.id, :resource_owner_id => user.id, :scopes => 'view_project', :expires_in => 7200
+    )
+    bearer = {'Authorization' => "Bearer #{token.plaintext_token}"}
+    assert_equal 403, native([settings], bearer).first['status']
+    page = native([settings], @headers).first
+    assert_equal 200, page['status']
+    assert_nil page['revision']
+    @settings_write = true
+    revision = form_revision("#{settings}?tab=info")
+    assert_equal revision, form_revision("#{path}/edit")
+    assert_save 403, 'PATCH', path, 'revision' => revision, 'project[is_public]' => '0'
+    assert child.reload.is_public?
+    data = {'revision' => revision, 'project[inherit_members]' => '0'}
+    assert_save 422, 'PATCH', path, data
+    assert child.reload.inherit_members?
+    assert_save 302, 'PATCH', path, data.merge('confirm' => '1')
+    assert_not child.reload.inherit_members?
+    assert_not Member.exists?(:project => child, :user_id => user.id)
+    assert Member.exists?(:project => parent, :user_id => user.id)
+    assert_save 403, 'GET', settings
+    assert_save 403, 'PATCH', path, data.merge('confirm' => '1')
+  ensure
+    https!(false)
+    token&.destroy!
+    app&.destroy!
+    child&.reload&.destroy!
+    parent&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct settings preserve project fields and reject stale or invalid submissions' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @settings_write = true
+    admin = User.generate!(:admin => true)
+    project = Project.generate!
+    field = ProjectCustomField.generate!(:field_format => 'string')
+    path = "/projects/#{project.id}"
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    revision = form_revision("#{path}/settings/info")
+    data = {'revision' => revision, '_method' => 'patch', 'tab' => 'info',
+            'project[homepage]' => 'https://example.org/', 'project[description]' => 'New notes',
+            "project[custom_field_values][#{field.id}]" => 'Ready',
+            'project[enabled_module_names][]' => %w[wiki time_tracking]}
+    assert_save 422, 'POST', path, data.merge('project[name]' => '')
+    assert_not_equal 'New notes', project.reload.description
+    assert_save 302, 'POST', path, data
+    assert_save 409, 'POST', path, data.merge('project[description]' => 'Stale')
+    assert_equal 'New notes', project.reload.description
+    assert_equal 'https://example.org/', project.homepage
+    assert_equal 'Ready', project.custom_field_value(field.id)
+    assert_equal %w[time_tracking wiki], project.enabled_module_names.sort
+    assert_save 403, 'GET', "#{path}/settings/issues"
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    field&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct settings check issue defaults and save tracker and custom field links' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @settings_write = true
+    admin = User.generate!(:admin => true)
+    user = User.generate!
+    project = Project.generate!(:tracker_ids => [1])
+    User.add_to_project(user, project, [Role.find(1), Role.find(2)])
+    version = Version.generate!(:project => project)
+    query = IssueQuery.generate!(:project => project, :visibility => Query::VISIBILITY_PUBLIC)
+    field = IssueCustomField.generate!(:is_for_all => false, :tracker_ids => [2])
+    path = "/projects/#{project.identifier}"
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    revision = form_revision("#{path}/settings/issues")
+    assert_equal revision, form_revision("#{path}/settings?tab=issues")
+    data = {'tab' => 'issues', 'revision' => revision, 'project[tracker_ids][]' => %w[2 3],
+            'project[default_version_id]' => version.id.to_s, 'project[default_assigned_to_id]' => user.id.to_s,
+            'project[default_issue_query_id]' => query.id.to_s,
+            'project[issue_custom_field_ids][]' => [field.id.to_s]}
+    assert_save 403, 'PUT', path, data.merge('project[default_assigned_to_id]' => admin.id.to_s)
+    assert_equal [1], project.reload.tracker_ids
+    assert_nil project.default_version_id
+    assert_save 302, 'PUT', path, data
+    assert_equal [2, 3], project.reload.tracker_ids.sort
+    assert_equal version.id, project.default_version_id
+    assert_equal user.id, project.default_assigned_to_id
+    assert_equal query.id, project.default_issue_query_id
+    assert_includes project.issue_custom_field_ids, field.id
+    assert_save 409, 'PUT', path, data
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    field&.destroy!
+    user&.destroy!
+    admin&.destroy!
+  end
+
   private
 
   def form_revision(path)
@@ -1550,7 +1667,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
-    if method != 'GET' || @time || @grants == true || @accounts || @personal || @policies == :edit
+    if method != 'GET' || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
