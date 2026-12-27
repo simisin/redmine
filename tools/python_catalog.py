@@ -1015,11 +1015,12 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if isinstance(path, ServerDatabase):
-        if delivery or local:
+        if delivery or (local and operation is not WriteOperation.CLEAN_ATTACHMENT):
             raise ValueError("Server mode requires REST access")
         with server_snapshot(path, record_token_use, operation) as db:
             _plugin_guard(db)
-            _api_access(db, anonymous=anonymous)
+            if not local:
+                _api_access(db, anonymous=anonymous)
             yield db
         return
     if not _file_guard.acquire(timeout=READ_SECONDS):

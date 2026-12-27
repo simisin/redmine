@@ -146,7 +146,8 @@ The standalone core can serve the 39 [public REST paths](#standalone-python-core
 directly from PostgreSQL 18 or MySQL 8.4. Each GET or HEAD opens a fresh
 repeatable-read transaction. Use this mode with a trusted, plugin-free test
 database at the migrations in this checkout. Use the [separate writer](#direct-project-and-issue-writes) for project and issue saves.
-Keep browser sessions and file transfers on the existing service. A connection or
+See [time and file operations](#direct-time-entries-and-file-transfers) for additional modes.
+Keep browser sessions on the existing service. A connection or
 schema failure returns 503 without switching to SQLite or Rails. The health
 endpoint only checks the process.
 
@@ -215,12 +216,12 @@ database session lock before opening a repeatable-read snapshot. This
 serializes tree and board capacity checks across Python processes. Rails
 does not acquire this lock. A busy writer returns 503. Check persisted
 state before retrying an interrupted request. Supply the last observed
-`lock_version` when editing issues to detect stale updates. Deletes, issue
-copy, file mutations and inline time logging remain outside these modes.
+`lock_version` when editing issues to detect stale updates. Project and issue deletes and issue
+copy remain unavailable. File operations and inline time logging need separate switches.
 
 1. Back up the original database and files. Set the socket, database,
    engine and reader as described above. With the server offline to
-   application traffic, create the three queue tables once. Use a local
+   application traffic, initialize the queue and storage tables. Use a local
    provisioning account for this command only.
 
    ```sh
@@ -267,6 +268,80 @@ Rails comparison command above. Tests use committed fixtures and replace
 SMTP and webhook transport with local mocks. Keep the original backup
 separate. The offline Rails importer expects an unmodified Rails schema
 without these extra queue tables.
+
+## Direct time entries and file transfers
+
+Use the same exclusive writer and HTTPS restrictions as for project and
+issue saves. Each mode defaults to `off` and accepts `oauth` or
+`oauth+api-key`. Enable only the operations needed by this service.
+
+| Switch after `REDMINE_PYTHON_CORE_` | REST behavior |
+| --- | --- |
+| `TIME_ENTRY_WRITE_MODE` | Create, edit and delete time entries. Combine with `ISSUE_UPDATE_MODE` to log time in the same transaction as an issue edit. |
+| `ATTACHMENT_WRITE_MODE` | Stage binary uploads, edit metadata, remove attachments and bind staged uploads to issues or supported custom fields on saves. |
+| `FILE_WRITE_MODE` | Add staged files to a project or version. |
+| `DOWNLOAD_MODE` | Retrieve authenticated files, including HEAD and range requests. Project and version transfers update download counts. |
+
+For time alone, grant the writer the operations `CREATE_TIME_ENTRY`,
+`UPDATE_TIME_ENTRY` and `DELETE_TIME_ENTRY` without file privileges.
+Include `UPDATE_ISSUE_WITH_TIME` for inline logging. Time entries with
+attached custom values require the matching storage to remove them.
+
+For transfers, prepare a separate private POSIX directory with mode 0700,
+owned by the service account. Keep it outside the database, web root and
+socket directory. Use an empty directory for a new instance or an isolated
+copy of the matching Redmine files with SHA-256 digests. Do not bind
+production files or reuse a directory across databases. With applications
+stopped, run the queue initializer above, then bind once under the same
+OS account using the provisioning database role.
+
+```sh
+unset REDMINE_PYTHON_CORE_DB_WRITER
+export REDMINE_PYTHON_CORE_FILES=/private/redmine/files
+REDMINE_PYTHON_CORE_DB_USER=redmine_setup python3 tools/python_core_server_queues.py bind \
+  --files "$REDMINE_PYTHON_CORE_FILES"
+```
+
+The database records the engine, socket, database name, random binding
+and directory identity. The private marker must match on each verified
+transfer. An interrupted bind can be retried with the same inputs. A
+foreign marker, changed directory identity or missing binding requires
+operator review. Do not overwrite the marker. The runtime roles need
+SELECT on the storage binding and no permission to change it.
+
+Grant only the enabled operations from `WriteOperation`, including the
+applicable attachment columns in issue and time saves. For file-backed
+time saves use `CREATE_TIME_ENTRY_WITH_FILES` and
+`UPDATE_TIME_ENTRY_WITH_FILES`. For attachment operations use `UPLOAD`,
+`UPDATE_ATTACHMENT`, `DELETE_ATTACHMENT`, `DOWNLOAD` and `CREATE_FILES`.
+Grant `CLEAN_ATTACHMENT` for post-commit removal. Use a dedicated worker
+with `DELIVER_FILES` for file notices. Confirm the reader and writer can
+read the newly provisioned tables. Example service settings follow.
+
+```sh
+export REDMINE_PYTHON_CORE_DB_WRITER=redmine_writer
+export REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE=oauth
+export REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE=oauth
+export REDMINE_PYTHON_CORE_FILE_WRITE_MODE=oauth
+export REDMINE_PYTHON_CORE_DOWNLOAD_MODE=oauth
+```
+
+Deletion records the expected file identity in the same transaction as
+the row removal. Cleanup reacquires the writer lock and rechecks remaining
+references, the marker, file identity and digest. Changed files stay
+pending for investigation. Process a pending removal or a file notice
+with the corresponding role. Use a local test relay for mail.
+
+```sh
+python3 tools/python_core_server_queues.py clean-next --files "$REDMINE_PYTHON_CORE_FILES"
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_worker python3 tools/python_core_server_queues.py files --smtp-port 2525
+```
+
+For the committed fixture tests, also set `REDMINE_SERVER_TEST_FILES`
+to a freshly bound test directory for each engine. Run with empty queues.
+The tests use real files and mock SMTP. Browser sessions, plugin storage,
+legacy file digests and issue moves that would strand a custom attachment
+on a retired custom value ID remain outside direct server support.
 
 ## Standalone Python core
 

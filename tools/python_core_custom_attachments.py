@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Check attachment ownership for custom value removal and reassignment."""
 
+from python_core_server import Reader
+
+
+def attachment_reference(db):
+    # Preserve SQLite's numeric affinity when detecting noncanonical references.
+    return "CAST(a.id AS CHAR(20))" if isinstance(db, Reader) else "a.id"
+
 
 def custom_file_filter(db, values, args, *, model=None):
     """Validate owner links before their custom values disappear.
@@ -10,7 +17,9 @@ def custom_file_filter(db, values, args, *, model=None):
     """
     owners = f"SELECT id FROM custom_values WHERE {values}"
     linked = f"container_type='CustomValue' AND container_id IN ({owners})"
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_storage_attachments'").fetchone():
+    # Both server adapters require the complete Rails schema.
+    if isinstance(db, Reader) or db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_storage_attachments'").fetchone():
         if db.execute(f"""
             SELECT 1 FROM active_storage_attachments
             WHERE record_type='CustomValue' AND record_id IN ({owners}) LIMIT 1
@@ -19,19 +28,20 @@ def custom_file_filter(db, values, args, *, model=None):
 
     # Only activity overrides are owned by a project. A direct owner deletion
     # supplies its concrete Rails class for Principal and Enumeration records.
-    expected = "?" if model else """CASE v.customized_type WHEN 'Enumeration'
-                                   THEN 'TimeEntryActivity' ELSE v.customized_type END"""
+    expected = "?" if model else """(CASE v.customized_type WHEN 'Enumeration'
+                                   THEN 'TimeEntryActivity' ELSE v.customized_type END || 'CustomField')"""
+    missing_owner = "" if model else "OR v.customized_type IS NULL"
     if db.execute(f"""
         SELECT 1 FROM (SELECT * FROM custom_values WHERE {values}) v
         LEFT JOIN custom_fields f ON f.id=v.custom_field_id
         LEFT JOIN attachments a ON a.container_type='CustomValue' AND a.container_id=v.id
         WHERE (a.id IS NOT NULL OR (f.field_format='attachment' AND coalesce(v.value,'')<>''))
-          AND (f.field_format IS NOT 'attachment' OR f.type IS NOT ({expected} || 'CustomField')
+          AND (f.field_format IS NULL OR f.field_format<>'attachment' OR f.type IS NULL {missing_owner} OR f.type<>{expected}
                OR (coalesce(v.value,'')<>'' AND NOT EXISTS (
-                   SELECT 1 FROM attachments ref WHERE ref.id=v.value AND CAST(ref.id AS TEXT)=v.value
+                   SELECT 1 FROM attachments ref WHERE CAST(ref.id AS CHAR(20))=v.value
                        AND ref.container_type='CustomValue' AND ref.container_id=v.id)))
         LIMIT 1
-    """, (*args, model) if model else args).fetchone():
+    """, (*args, model + "CustomField") if model else args).fetchone():
         raise ValueError("Inconsistent attachment field ownership")
 
     # A separate attachment row may share the same bytes. A different custom
@@ -40,7 +50,7 @@ def custom_file_filter(db, values, args, *, model=None):
         return linked
     if db.execute(f"""
         SELECT 1 FROM custom_values cv JOIN custom_fields f ON f.id=cv.custom_field_id
-        JOIN (SELECT id,container_id FROM attachments WHERE {linked}) a ON a.id=cv.value
+        JOIN (SELECT id,container_id FROM attachments WHERE {linked}) a ON {attachment_reference(db)}=cv.value
         WHERE f.field_format='attachment' AND cv.id<>a.container_id LIMIT 1
     """, args).fetchone():
         raise ValueError("Attachment referenced by another custom value")
@@ -55,7 +65,7 @@ def check_field_owners(db, owners, model):
     if db.execute(f"""
         SELECT 1 FROM attachments WHERE {linked} AND NOT EXISTS (
             SELECT 1 FROM custom_values v WHERE v.id=attachments.container_id
-            AND v.value=CAST(attachments.id AS TEXT)
+            AND v.value=CAST(attachments.id AS CHAR(20))
         ) LIMIT 1
     """, args).fetchone():
         raise ValueError("Unexpected file on custom value")
@@ -82,6 +92,8 @@ def check_issue_move_files(db, original, destination, existing):
         return
     check_field_owners(db, owners, "Issue")
     if detached:
+        if isinstance(db, Reader):
+            raise ValueError("Cannot guarantee retired custom value IDs on a server")
         # Rails deletes only the CustomValue on a move. Its former ID must stay retired
         # because the attachment keeps that container_id even after moving back.
         sequence = db.execute("""

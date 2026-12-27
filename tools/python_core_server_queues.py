@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Provision or drain standalone issue queues on a dedicated server database."""
+"""Provision or drain standalone issue and file queues on a dedicated server database."""
 
 import argparse
 from contextlib import closing
+from pathlib import Path
 
 from python_catalog import ApiDisabled
 from python_core_server import ServerDatabase, _open, configured_database
@@ -39,33 +40,65 @@ def initialize_queue_tables(config):
                 wiki_page_id BIGINT, wiki_snapshot {binary}
             ){storage}
         """)
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS python_attachment_storage (
+                id INTEGER PRIMARY KEY CHECK(id=1), engine VARCHAR(16) NOT NULL, endpoint TEXT NOT NULL,
+                db_name VARCHAR(63) NOT NULL, nonce CHAR(64) NOT NULL, root TEXT NOT NULL,
+                device BIGINT NOT NULL, inode BIGINT NOT NULL
+            ){storage}
+        """)
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS python_attachment_removals (
+                id {identity} PRIMARY KEY, disk_directory VARCHAR(7) NOT NULL, disk_filename VARCHAR(80) NOT NULL,
+                digest VARCHAR(64) NOT NULL, filesize BIGINT NOT NULL, device BIGINT NOT NULL,
+                inode BIGINT NOT NULL, changed_ns BIGINT NOT NULL, UNIQUE(disk_directory,disk_filename)
+            ){storage}
+        """)
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS python_file_notifications (
+                id {identity} PRIMARY KEY, project_id BIGINT NOT NULL, version_id BIGINT,
+                author_id BIGINT NOT NULL, attachments TEXT NOT NULL, user_id BIGINT NOT NULL,
+                address_id BIGINT NOT NULL, address TEXT NOT NULL, message_id VARCHAR(255) NOT NULL UNIQUE,
+                state VARCHAR(16) NOT NULL DEFAULT 'pending',
+                created_on {timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on {timestamp} NULL
+            ){storage}
+        """)
         db.commit()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "issue", "update", "webhook"))
+    parser.add_argument("command", choices=("init", "bind", "clean-next", "files", "issue", "update", "webhook"))
+    parser.add_argument("--files", type=Path)
     parser.add_argument("--smtp-port", type=int)
     parser.add_argument("--policy")
     args = parser.parse_args()
     config = configured_database()
     if not isinstance(config, ServerDatabase):
         parser.error("A local PostgreSQL or MySQL database is required")
-    if args.command == "init":
+    if args.command in ("bind", "clean-next") and not args.files:
+        parser.error("Supply the private attachment directory with --files")
+    if args.command in ("init", "bind"):
         if config.writer:
             parser.error("Initialize queues separately with the provisioning account")
         try:
-            initialize_queue_tables(config)
+            if args.command == "bind":
+                from python_core_storage import bind_server
+                bind_server(config, args.files)
+            else:
+                initialize_queue_tables(config)
         except Exception:
-            parser.exit(1, "Check the local server and queue schema.\n")
+            parser.exit(1, "Check the local server, queue schema and attachment directory.\n")
         return
     if not config.writer:
         parser.error("Supply a dedicated queue worker account")
     try:
-        if args.command == "webhook":
+        if args.command == "clean-next":
+            from python_core_storage import clean_one
+            print("Completed" if clean_one(config, args.files) else "Empty")
+        elif args.command == "webhook":
             if not args.policy:
                 parser.error("Supply the webhook policy")
-            from pathlib import Path
             from python_core_webhook_http import Policy
             from python_core_webhooks import deliver_next
             result = deliver_next(config, Policy.load(Path(args.policy)))
@@ -75,9 +108,12 @@ def main():
         else:
             if not args.smtp_port or not 1 <= args.smtp_port <= 65535:
                 parser.error("Supply the local relay port")
-            from python_core_issue_mail import queue, updates
-            worker = updates if args.command == "update" else queue
-            print("Sent" if worker.deliver_next(config, args.smtp_port) else "Empty")
+            if args.command == "files":
+                from python_core_file_mail import deliver_next
+            else:
+                from python_core_issue_mail import queue, updates
+                deliver_next = (updates if args.command == "update" else queue).deliver_next
+            print("Sent" if deliver_next(config, args.smtp_port) else "Empty")
     except (ApiDisabled, OSError, KeyError, ValueError):
         parser.exit(1, "Check the queue state and delivery service before retrying.\n")
 

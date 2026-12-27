@@ -184,10 +184,14 @@ class PythonCore:
                  attachment_write_mode: str = "off", download_mode: str = "off", file_write_mode: str = "off",
                  document_attachment_mode: str = "off", news_comment_mode: str = "off"):
         if isinstance(database, ServerDatabase):
-            if any(mode != "off" for mode in (browser_mode, download_mode, attachment_write_mode, time_entry_write_mode)):
-                raise ValueError("Server mode supports REST reads and project or issue saves only")
-            if not database.writer and any(mode != "off" for mode in (project_write_mode, issue_write_mode, issue_update_mode)):
+            if browser_mode != "off":
+                raise ValueError("Server mode supports REST reads and selected REST writes only")
+            transfers = (download_mode, attachment_write_mode, file_write_mode)
+            writes = (project_write_mode, issue_write_mode, issue_update_mode, time_entry_write_mode, *transfers)
+            if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
+            if files is None and any(mode != "off" for mode in transfers):
+                raise ValueError("Server file transfers require a bound attachment directory")
         elif not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -485,7 +489,9 @@ class PythonCore:
         project = PROJECT_PATH.fullmatch(path)
         action = PROJECT_ACTION_PATH.fullmatch(path) if self.project_write_mode != "off" else None
         server = isinstance(self.database, ServerDatabase)
-        if server and not (project or action or path in HEALTH or path in CATALOG or any(
+        binary = UPLOAD_PATH.fullmatch(path) if self.attachment_write_mode != "off" else None
+        time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
+        if server and not (project or action or binary or time_issue or download or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
                 USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
@@ -493,7 +499,6 @@ class PythonCore:
             )
         )):
             return await respond(404)
-        binary = UPLOAD_PATH.fullmatch(path) if self.attachment_write_mode != "off" else None
         resource = RESOURCE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
         relation = RELATION_PATH.fullmatch(path)
@@ -627,7 +632,6 @@ class PythonCore:
         time_upload = time_multipart(time_page, method, headers)
         streaming = streaming or time_upload
         time_entry = TIME_PATH.fullmatch(path)
-        time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
         if content:
@@ -936,7 +940,8 @@ class PythonCore:
         if server:
             if project or action or (linked and reader is read_issues):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            else:
+            elif not (binary or time_entry or time_issue or (linked and reader is self.attachment_reader)
+                      or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")
         if method not in allowed:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
