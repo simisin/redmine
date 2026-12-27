@@ -183,8 +183,8 @@ def save_group(db, caller, group, attrs):
         errors.append(FieldError("name", "blank"))
     if db.execute("""
         SELECT 1 FROM users WHERE type IN ('Group','GroupAnonymous','GroupNonMember')
-        AND lower(lastname)=lower(?) AND id IS NOT ?
-    """, (name, gid)).fetchone():
+        AND lower(lastname)=lower(?) AND (? IS NULL OR id<>?)
+    """, (name, gid, gid)).fetchone():
         errors.append(FieldError("name", "taken"))
     if name and len(name) > 255:
         errors.append(FieldError("name", "too_long", 255))
@@ -193,15 +193,17 @@ def save_group(db, caller, group, attrs):
     fields = prepare_fields(db, "Group", None, gid, attrs, [], True, today, errors)
     if errors:
         return gid, errors
+    if required is not None:
+        required = bool(required)
     if group:
         if (name, required) != (group["lastname"], group["twofa_required"]):
             db.execute("""
-                UPDATE users SET lastname=?,twofa_required=?,updated_on=datetime('now') WHERE id=? AND type='Group'
+                UPDATE users SET lastname=?,twofa_required=?,updated_on=CURRENT_TIMESTAMP WHERE id=? AND type='Group'
             """, (name, required, gid))
     else:
         gid = db.execute("""
             INSERT INTO users(type,lastname,status,admin,twofa_required,created_on,updated_on)
-            VALUES('Group',?,1,0,?,datetime('now'),datetime('now'))
+            VALUES('Group',?,1,FALSE,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
         """, (name, required)).lastrowid
     save_fields(db, "Group", gid, fields)
     if users is not None:

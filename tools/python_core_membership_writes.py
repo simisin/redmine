@@ -161,7 +161,7 @@ class GrantChanges:
                 "INSERT INTO member_roles(member_id,role_id,inherited_from) VALUES(?,?,?)", (mid, role, origin),
             ).lastrowid
             children = bounded_rows(self.db, """
-                SELECT id FROM projects WHERE parent_id=? AND inherit_members=1 ORDER BY lft
+                SELECT id FROM projects WHERE parent_id=? AND inherit_members=TRUE ORDER BY lft
             """, (project,), self.remaining - len(stack))
             stack.extend((r[0], principal, grant) for r in reversed(children))
             if origin is None and self.db.execute(

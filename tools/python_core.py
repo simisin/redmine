@@ -188,7 +188,7 @@ class PythonCore:
                 raise ValueError("Server mode supports REST reads and selected REST writes only")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (project_write_mode, project_delete_mode, issue_write_mode, issue_update_mode,
-                      issue_delete_mode, time_entry_write_mode, *transfers)
+                      issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
             if files is None and any(mode != "off" for mode in transfers):
@@ -492,7 +492,9 @@ class PythonCore:
         server = isinstance(self.database, ServerDatabase)
         binary = UPLOAD_PATH.fullmatch(path) if self.attachment_write_mode != "off" else None
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
-        if server and not (project or action or binary or time_issue or download or path in HEALTH or path in CATALOG or any(
+        group_users = GROUP_USERS_PATH.fullmatch(path) if self.group_write_mode != "off" else None
+        if server and not (project or action or binary or time_issue or download or group_users
+                           or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
                 USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
@@ -506,7 +508,6 @@ class PythonCore:
         membership = MEMBERSHIP_PATH.fullmatch(path)
         role = ROLE_PATH.fullmatch(path)
         group = GROUP_PATH.fullmatch(path)
-        group_users = GROUP_USERS_PATH.fullmatch(path) if self.group_write_mode != "off" else None
         user = USER_PATH.fullmatch(path)
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
@@ -941,7 +942,8 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (project or binary or time_entry or time_issue or (linked and reader is read_issues)
+            elif not (project or binary or time_entry or time_issue or group or group_users or membership
+                      or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")
