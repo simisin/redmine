@@ -1746,6 +1746,126 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct schedule relations propagate working dates and roll back failed writes' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @schedule = :edit
+    Setting.notified_events = []
+    Setting.webhooks_enabled = '0'
+    Setting.non_working_week_days = %w[6 7]
+    user = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking gantt calendar], :tracker_ids => [1])
+    a, b, c = Array.new(3) do
+      Issue.generate!(:project => project, :start_date => '2026-12-18', :due_date => '2026-12-18')
+    end
+    xml = "<relation><issue_to_id>#{b.id}</issue_to_id><relation_type>follows</relation_type></relation>"
+    assert_save 201, 'POST', "/issues/#{c.id}/relations.xml", xml
+    assert_equal '2026-12-21', c.reload.start_date.to_s
+    path = "/issues/#{a.id}/relations.json"
+    attrs = {:relation => {:issue_to_id => b.id, :relation_type => 'precedes', :delay => 1}}
+    before = [b, c].map {|issue| [issue.reload.lock_version, issue.journals.count]}
+    failed = native([path], @headers, :method => 'POST', :payload => attrs, :fail_render => true).first
+    assert_equal 503, failed['status']
+    assert_not IssueRelation.exists?(:issue_from_id => a.id)
+    assert_equal before, [b, c].map {|issue| [issue.reload.lock_version, issue.journals.count]}
+    assert_save 201, 'POST', path, attrs
+    relation = IssueRelation.find_by!(:issue_from_id => a.id, :issue_to_id => b.id)
+    assert_equal 1, relation.delay
+    assert_equal %w[2026-12-22 2026-12-23], [b, c].map {|issue| issue.reload.start_date.to_s}
+    [b, c].each_with_index do |issue, index|
+      assert_operator issue.lock_version, :>, before[index][0]
+      assert_operator issue.journals.count, :>, before[index][1]
+    end
+    assert_save 422, 'POST', "/issues/#{c.id}/relations.json",
+                :relation => {:issue_to_id => a.id, :relation_type => 'precedes'}
+    assert_save 204, 'PUT', "/issues/#{a.id}.json", :issue => {:due_date => '2026-12-21'}
+    assert_equal %w[2026-12-23 2026-12-24], [b, c].map {|issue| issue.reload.due_date.to_s}
+    result = native(["/projects/#{project.id}/issues/gantt?year=2026&month=12"], @headers).first
+    assert_equal 200, result['status']
+    chart = Nokogiri::HTML(result['schedule_html'])
+    assert chart.at_css("tr#issue-#{a.id} a[data-relation='precedes'][href='#issue-#{b.id}']")
+    assert_includes chart.at_css("tr#issue-#{c.id}").text, '2026-12-24'
+    assert_save 204, 'DELETE', "/relations/#{relation.id}.xml"
+    assert_save 404, 'DELETE', "/relations/#{relation.id}.json"
+    assert_not IssueRelation.exists?(relation.id)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct schedule charts and calendars respect visibility and save only fresh defaults' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @schedule = :edit
+    user = User.generate!
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking gantt calendar time_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :view_gantt, :view_calendar, :view_time_entries],
+                          :issues_visibility => 'default')
+    User.add_to_project(user, project, role)
+    version = Version.generate!(:project => project, :effective_date => '2026-12-28')
+    visible, hidden = [false, true].map do |private_issue|
+      Issue.generate!(:project => project, :is_private => private_issue, :fixed_version => version,
+                      :subject => private_issue ? 'Restricted appointment' : 'Open appointment',
+                      :start_date => '2026-12-18', :due_date => '2026-12-21')
+    end
+    TimeEntry.generate!(:issue => visible, :hours => 1.5)
+    resource = "/issues/#{visible.id}/relations.json"
+    assert_save 403, 'POST', resource, :relation => {:issue_to_id => hidden.id}
+    role.add_permission!(:manage_issue_relations)
+    assert_save 422, 'POST', resource, :relation => {:issue_to_id => hidden.id}
+    assert_not IssueRelation.exists?(:issue_from_id => visible.id)
+    base = "/projects/#{project.identifier}/issues"
+    period = 'year=2026&month=12'
+    options = "#{period}&months=1&zoom=2&draw_selected_columns=1&c[]=spent_hours"
+    paths = ["#{base}/gantt?#{options}", "#{base}/calendar?#{period}", "/issues/gantt?#{period}",
+             "/issues/calendar?#{period}", "#{base}/gantt.pdf?#{period}", "#{base}/gantt.png?#{period}"]
+    results = native(paths, @headers)
+    assert_equal [200] * paths.size, results.pluck('status')
+    chart, calendar, global_chart, global_calendar = results.first(4).map do |result|
+      assert_equal 'private, no-store', result['cache']
+      html = result.fetch('schedule_html')
+      assert_not_includes html, '/issues/context_menu'
+      assert_not html.include?(hidden.subject)
+      Nokogiri::HTML(html)
+    end
+    [chart, global_chart].each do |page|
+      assert page.at_css("tr#issue-#{visible.id} .bar")
+      assert_nil page.at_css("tr#issue-#{hidden.id}")
+    end
+    assert_equal '1.50', chart.at_css("tr#issue-#{visible.id} td[data-column='spent_hours']").text
+    [calendar, global_calendar].each do |page|
+      assert page.at_css("article[data-issue='#{visible.id}']")
+      assert_nil page.at_css("article[data-issue='#{hidden.id}']")
+      assert page.at_css(".milestone[data-version='#{version.id}']")
+    end
+    assert results[4]['signature'].start_with?('25504446')
+    assert_equal '89504e470d0a1a0a', results[5]['signature']
+    form = chart.at_css('form.defaults')
+    payload = form.css('input').to_h {|input| [input['name'], input['value']]}
+    assert_save 302, 'POST', form['action'], payload
+    assert_save 409, 'POST', form['action'], payload
+    assert_equal [1, 2], user.reload.pref.others.values_at(:gantt_months, :gantt_zoom)
+    @schedule = :read
+    filtered = paths.first(2).map {|path| "#{path}&start_date_min=2026-12-19"}
+    readonly, *narrow = native([paths.first] + filtered, @headers)
+    assert_equal 200, readonly['status']
+    assert_nil Nokogiri::HTML(readonly['schedule_html']).at_css('form.defaults')
+    narrow.each do |result|
+      assert_equal 200, result['status']
+      assert_not result.fetch('schedule_html').include?(visible.subject)
+    end
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   private
 
   def form_revision(path)
@@ -1844,6 +1964,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
     if @remove
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+    end
+    if @schedule
+      modes = %w[RELATION]
+      modes += %w[RELATION_WRITE PREFERENCE_WRITE] if @schedule == :edit
+      modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER') if @schedule == :edit
     end
     if @releases
       modes = %w[CATEGORY VERSION ROADMAP]
@@ -2002,6 +2128,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   results.append(dict(status=response.status_code, media=response.headers.get("content-type"),
                                       cache=response.headers.get("cache-control"),
                                       digest=hashlib.sha256(response.content).hexdigest()))
+                  if response.status_code == 200 and ("/issues/gantt" in route or "/issues/calendar" in route):
+                      if route.endswith((".pdf", ".png")):
+                          results[-1]["signature"] = response.content[:8].hex()
+                      else:
+                          results[-1]["schedule_html"] = response.text
                   if form and response.status_code == 200:
                       if "/roadmap" in route or route.startswith("/versions/"):
                           spent = re.search(r"<p>([0-9.]+) h spent</p>", response.text)

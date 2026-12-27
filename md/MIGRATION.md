@@ -334,6 +334,33 @@ sharing. These changes may update issue locks, create journals and queue
 notifications. Review pending deliveries before starting workers. Remove
 release files explicitly before deleting a version.
 
+### Direct issue dependencies and schedules
+
+On an exclusive, plugin-free [server database](#direct-postgresql-and-mysql-reads),
+enable only the required switches below. Each uses the prefix
+`REDMINE_PYTHON_CORE_` and accepts `oauth` or `oauth+api-key` over HTTPS.
+All default to `off`.
+
+| Switch | Access |
+| --- | --- |
+| `ISSUE_MODE` | [Gantt](#standalone-gantt-pages) HTML, PDF and PNG and [calendar](#standalone-issue-calendars) HTML, globally or within a project |
+| `PREFERENCE_WRITE_MODE` | [Save Gantt defaults](#saving-gantt-defaults) with a credential also accepted by `ISSUE_MODE` |
+| `RELATION_MODE` | Read issue relations through the REST API |
+| `RELATION_WRITE_MODE` | [Create and delete relations](#issue-relation-writes) independently of issue edits and relation reads |
+
+Use the [dedicated writer and queue setup](#direct-project-and-issue-writes)
+for either write switch. Grant the mutations in `CREATE_RELATION` and
+`DELETE_RELATION` for relation writes and `SAVE_PROJECT_PREFERENCES` for
+Gantt defaults. Include PostgreSQL sequence usage for inserted rows.
+A precedence link can reschedule successors and update journals. Check
+working days, dates, locks and queued deliveries before accepting a copy.
+Reload the chart after a stale preference response (409).
+
+Keep browser sessions and ordinary issue navigation on Rails. Direct charts
+omit issue action menus and query editing. To exercise both adapters, run
+the server integration suite above with its reader and writer accounts and
+the filter `-i /direct_schedule/`.
+
 ## Direct role and workflow administration
 
 Use the [dedicated writer setup](#direct-project-and-issue-writes) on an
@@ -2095,7 +2122,7 @@ Apply OAuth scopes to the corresponding grants. Administrators need the `admin` 
 
 ### Issue relation writes
 
-Set `REDMINE_PYTHON_CORE_RELATION_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable database. It defaults to `off` independently of relation reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Keep production writes on Rails. Initialize the [issue update queues](#issue-updates) and run the mail and webhook workers before testing with notifications. Relation writes work independently of the issue update switch.
+Set `REDMINE_PYTHON_CORE_RELATION_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable database. It defaults to `off` independently of relation reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes) or the [server setup](#direct-issue-dependencies-and-schedules). Keep production writes on Rails. Initialize the [issue update queues](#issue-updates) and run the mail and webhook workers before testing with notifications. Relation writes work independently of the issue update switch.
 
 Adding or removing a relation records a detail on each endpoint. With `issue_updated` enabled, mail goes to eligible recipients who can see the journal content. A relation detail requires visibility of the other issue, including across projects. A batch reuses the source journal. Adding or removing a link alone leaves issue timestamps and locks unchanged and sends no issue webhook. A dependency that changes dates can also save successors, subtasks or parents. Compare the `issue.updated` deliveries for those saves with Rails.
 
@@ -2872,7 +2899,7 @@ Default Rails routing and Ruby plugin hooks are unchanged.
 
 Enable authenticated issue reads for HTML GET and HEAD on `/issues/calendar` and
 `/projects/:project_id/issues/calendar`. The reader checks `view_issues` and
-`view_calendar` in the same plugin-free SQLite snapshot as the issue list.
+`view_calendar` in the same plugin-free snapshot as the issue list.
 Supply `year` and `month` together or use the caller's local month. The site
 or locale determines the first weekday. The table includes complete weeks,
 ISO week numbers, nonworking days and the adjacent months' events. Narrow
@@ -2887,8 +2914,7 @@ Calendar forms use `calendar=1` to retain schedule ranges and return to the
 calendar after saving. Month navigation does not change a saved definition.
 
 The same response size limit applies to the entire calendar. Unsupported
-filters, Rails session defaults, plugin hooks and other database adapters
-remain outside this reader. Default routing is unchanged.
+filters, Rails session defaults and plugin hooks remain outside this reader. Default routing is unchanged.
 
 ### Standalone Gantt pages
 

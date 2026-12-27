@@ -458,7 +458,7 @@ def _bar(coords, kind):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
-            chart, fmt, preferences_enabled, queries_enabled, query_writes, session):
+            chart, fmt, preferences_enabled, queries_enabled, query_writes, actions_enabled, session):
     today = local_day(db, access.uid, datetime.now(UTC))
     prefs, state = _preferences_state(db, access.uid)
     values, maximum, window = _window(prefs, _month_limit(db), chart.options, today)
@@ -496,7 +496,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         selected = {}
     cells, details = _issue_details(db, access, rows, ids, selected, settings, resolve, custom)
     saved = all(str(values[key]) == prefs.get(key) for key in ("months", "zoom"))
-    menus = ids and (not session or bool(session.issue_actions))
+    menus = ids and actions_enabled and (not session or bool(session.issue_actions))
     parts = [_start(title, STYLE + (MENU_STYLE if menus else "")), session.workspace_nav() if session else "",
              f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, chart, values, maximum, window,
@@ -596,14 +596,15 @@ def _chart_query(route, query, queries_enabled, *, browser=False, search=False):
 
 
 def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
-               preferences_enabled=False, query_writes=False, session=None):
+               preferences_enabled=False, query_writes=False, actions_enabled=True, session=None):
     chart = _chart_query(route, query, queries_enabled, browser=session is not None, search=session and session.search)
     fmt = route["format"]
     result = read_issues(path, {"id": None, "key": chart.key}, chart.filters, False, origin, thumbnails, language,
                          credential=credential, issue_ids=chart.ids, gantt=True, session=session,
                          search=search_filters.filters(chart.params),
                          render_list=partial(_render, chart=chart, fmt=fmt, preferences_enabled=preferences_enabled,
-                                             queries_enabled=queries_enabled, query_writes=query_writes, session=session))
+                                             queries_enabled=queries_enabled, query_writes=query_writes,
+                                             actions_enabled=actions_enabled, session=session))
     if fmt in ("pdf", "png"):
         # Release the authenticated SQLite snapshot before starting a rendering process.
         stem, document = result

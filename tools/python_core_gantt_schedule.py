@@ -43,7 +43,7 @@ def project_dates(db, access, ids):
     """, (*targets, *args))}
     shared = db.execute(f"""
         SELECT target.id, min(v.effective_date), max(v.effective_date), min(i.start_date), max(i.due_date)
-        FROM projects target JOIN versions v JOIN projects owner ON owner.id=v.project_id
+        FROM projects target CROSS JOIN versions v JOIN projects owner ON owner.id=v.project_id
         LEFT JOIN issues i ON i.fixed_version_id=v.id AND {visible}
         WHERE target.id IN ({_marks(targets)}) AND owner.id IN ({_marks(access.trackers)})
         {VERSION_SHARING}

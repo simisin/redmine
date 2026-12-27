@@ -188,7 +188,7 @@ class PythonCore:
                 raise ValueError("Server mode supports REST reads and selected writes and forms without browser sessions")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
-                      roadmap_write_mode, issue_write_mode, issue_update_mode,
+                      roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
                       role_write_mode, workflow_write_mode,
                       user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
@@ -518,13 +518,16 @@ class PythonCore:
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
+        use_gantt_preferences = self.browser_gantt_preferences and not header_auth
+        gantt_save = (GANTT_SAVE.fullmatch(path)
+                      if use_gantt_preferences or "off" not in (self.issue_mode, self.preference_write_mode) else None)
         if server and not (project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
-                           or role_page or workflow_page or roadmap or path in HEALTH or path in CATALOG or any(
+                           or role_page or workflow_page or roadmap or gantt_save or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
                 USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
-                DOCUMENT_PATH, NEWS_PATH,
+                DOCUMENT_PATH, NEWS_PATH, GANTT_PATH, CALENDAR_PATH,
             )
         )):
             return await respond(404)
@@ -620,9 +623,6 @@ class PythonCore:
         browser_project = (directory or overview or activity) if use_projects else None
         browser_settings = use_settings and settings
         browser_members = use_members and member_page
-        use_gantt_preferences = self.browser_gantt_preferences and not header_auth
-        gantt_save = (GANTT_SAVE.fullmatch(path)
-                      if use_gantt_preferences or "off" not in (self.issue_mode, self.preference_write_mode) else None)
         browser_gantt_save = gantt_save if use_gantt_preferences else None
         use_session = not header_auth and self.browser_agile_mode != "off"
         agile = AGILE.fullmatch(path) if use_session or self.issue_mode != "off" else None
@@ -958,7 +958,7 @@ class PythonCore:
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
-                      or role_page or workflow_page or settings or category or version or roadmap
+                      or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
@@ -1717,11 +1717,12 @@ class PythonCore:
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
                             elif reader is read_calendar:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
-                                                 roadmap_enabled=_accepts(self.roadmap_mode, header),
-                                                 query_writes=_accepts(self.query_write_mode, header))
+                                                 roadmap_enabled=_accepts(self.roadmap_mode, header), actions_enabled=not server,
+                                                 query_writes=not server and _accepts(self.query_write_mode, header))
                             elif reader is read_gantt:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
-                                                 query_writes=_accepts(self.query_write_mode, header),
+                                                 query_writes=not server and _accepts(self.query_write_mode, header),
+                                                 actions_enabled=not server,
                                                  preferences_enabled=_accepts(self.preference_write_mode, header))
                             elif reader is read_issue_view:
                                 reader = partial(reader, files=self.files if _accepts(self.download_mode, header) else None,

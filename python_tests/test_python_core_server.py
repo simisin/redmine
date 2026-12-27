@@ -391,6 +391,29 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result.status_code, 404 if mode == "off" else 403)
                 connect.assert_not_called()
 
+    async def test_server_schedules_keep_read_relation_and_preference_modes_separate(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader")
+        key = {"X-Redmine-API-Key": "key"}
+        for name in ("relation_write_mode", "preference_write_mode"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "dedicated writer"):
+                PythonCore(config, "redmine.example", **{name: "oauth"})
+        for read, edit in (("off", "oauth"), ("oauth", "off"), ("oauth", "oauth")):
+            app = PythonCore(replace(config, writer="writer"), "redmine.example",
+                             issue_mode=read, relation_write_mode=edit, preference_write_mode=edit)
+            with self.subTest(read=read, edit=edit), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for path in ("/issues/gantt", "/issues/gantt.pdf", "/projects/demo/issues/calendar"):
+                        self.assertEqual((await client.get(path)).status_code, 404 if read == "off" else 401)
+                        self.assertEqual((await client.head(path, headers=key)).status_code, 404 if read == "off" else 403)
+                    for verb, path in (("POST", "/issues/2/relations.json"), ("DELETE", "/relations/2.xml")):
+                        result = await client.request(verb, path, headers=key, json={} if verb == "POST" else None)
+                        self.assertEqual(result.status_code, 405 if edit == "off" else 403)
+                    result = await client.post("/issues/gantt/preferences", headers=key, data={"view": "x"})
+                    self.assertEqual(result.status_code, 404 if "off" in (read, edit) else 403)
+                    self.assertEqual((await client.get("/issues/context_menu", headers=key)).status_code, 404)
+                connect.assert_not_called()
+
     async def test_server_release_writes_need_their_own_modes_and_writer(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader")
         key = {"X-Redmine-API-Key": "key"}
