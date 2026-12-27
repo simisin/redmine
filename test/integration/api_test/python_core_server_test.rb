@@ -442,6 +442,144 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct browser time enforces form scope, refreshes sessions and rechecks access on bulk writes' do
+    role = nil
+    with_time_browser do |user, project|
+      permissions = [:view_issues, :view_time_entries, :log_time, :edit_own_time_entries]
+      role = Role.generate!(:permissions => permissions)
+      User.add_to_project(user, project, role)
+      user.update_column(:admin, false)
+      issue = Issue.generate!(:project => project, :tracker_id => 1)
+      path = "/issues/#{issue.id}/time_entries"
+      list = "/projects/#{project.identifier}/time_entries"
+      assert browse('/my/account').at_css('a[href="/time_entries"]')
+      assert browse('/my/page').at_css('a[href="/time_entries"]')
+      @browser_time = 'read'
+      assert_not browse(list).at_css('a[href$="/time_entries/new"]')
+      browse("#{path}/new", :status => 403)
+      browse(path, {'time_entry[hours]' => '2'}, :status => 405)
+      @browser_time = 'edit'
+      attrs = {'time_entry[activity_id]' => '9', 'time_entry[hours]' => '1:30', 'time_entry[spent_on]' => '2025-01-05'}
+      data = browser_fields("#{path}/new", path).merge(attrs)
+      browse(list, data, :status => 403)
+      browse(path, data, :status => 403, :origin => 'https://other.example.net')
+      browse(path, data.merge('time_entry[hours]' => '-1'), :status => 422)
+      assert_empty project.time_entries
+      token = Token.find_by!(:user => user, :action => 'session')
+      token.update_columns(:created_on => 3.minutes.ago, :updated_on => 2.minutes.ago)
+      before = token.updated_on
+      with_busy_writer {browse(path, data, :status => 503)}
+      browse(path, data, :status => 302, :location => "/projects/#{project.id}/time_entries")
+      assert_operator token.reload.updated_on, :>, before
+      browse(list, browser_fields("#{list}/new", list).merge(attrs), :status => 302)
+      entries = project.time_entries.order(:id)
+      assert_equal [[issue.id, 1.5], [nil, 1.5]], entries.pluck(:issue_id, :hours)
+      assert_equal 2, browse(list).css('tr.time-entry').size
+      selection = entries.ids.to_query('ids')
+      update = '/time_entries/bulk_update'
+      fields = browser_fields("/time_entries/bulk_edit?#{selection}", update)
+      fields.merge!('ids[]' => entries.ids, 'time_entry[comments]' => 'Reviewed', 'time_entry[hours]' => '45m')
+      browse(update, fields, :status => 302)
+      assert_equal [[0.75, 'Reviewed']] * 2, entries.pluck(:hours, :comments)
+      browse(update, fields, :status => 409)
+      remove = '/time_entries/destroy'
+      confirm = browser_fields("#{remove}?#{selection}", remove).merge('ids[]' => entries.ids, 'confirm' => '1')
+      role.update!(:permissions => [:view_issues, :view_time_entries])
+      browse(remove, confirm, :status => 403)
+      assert_equal 2, entries.count
+      role.update!(:permissions => permissions)
+      browse(remove, confirm, :status => 302)
+      assert_empty project.time_entries.reload
+      token.destroy!
+      browse(path, data, :status => 401)
+      browse(list, :status => 302, :location => '/login')
+    end
+  ensure
+    role&.destroy!
+  end
+
+  test 'direct browser time queries retain their type and filter lists, reports and exports' do
+    with_time_browser do |user, project|
+      @browser_queries = true
+      @browser_time = 'read'
+      issue = Issue.generate!(:project => project, :tracker_id => 1)
+      visible = TimeEntry.generate!(:issue => issue, :hours => 1.75, :spent_on => '2026-12-18')
+      TimeEntry.generate!(:issue => issue, :hours => 3, :spent_on => '2026-12-19')
+      browse('/queries/new', :status => 404)
+      fields = browser_fields('/queries/new?type=TimeEntryQuery', '/queries')
+      attrs = {'query[name]' => 'Browser time', 'issue_id' => issue.id.to_s,
+               'from' => '2026-12-18', 'to' => '2026-12-18', 'sort' => 'hours:desc'}
+      browse('/queries', fields.merge(attrs).merge('type' => 'IssueQuery'), :status => 403)
+      browse('/queries', fields.merge(attrs), :status => 302)
+      saved = TimeEntryQuery.find_by!(:user => user, :name => 'Browser time')
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      filter = "query_id=#{saved.id}"
+      listing = browse("/time_entries?#{filter}")
+      assert_equal ["time-entry-#{visible.id}"], listing.css('tr.time-entry').pluck('id')
+      assert_not listing.at_css('a.open-menu')
+      assert_includes browse("/time_entries/report.csv?criteria[]=issue&#{filter}&encoding=UTF-8").text, '1.75'
+      assert_equal 2, browse("/time_entries.csv?#{filter}&encoding=UTF-8").text.lines.size
+      assert_equal 1, browse("/time_entries.atom?#{filter}").css('entry').size
+      path = "/queries/#{saved.id}"
+      edit = browser_fields("#{path}/edit", path)
+      browse(path, edit.merge(attrs).merge('query[name]' => 'Modified'), :status => 302)
+      assert_equal 'Modified', saved.reload.name
+      browse(path, edit.merge(attrs), :status => 409)
+      deletion = browser_fields("#{path}/edit", path, 'delete')
+      browse(path, deletion.merge('authenticity_token' => edit['authenticity_token']), :status => 403)
+      browse(path, deletion, :status => 302)
+      assert_not TimeEntryQuery.exists?(saved.id)
+    ensure
+      saved.destroy! if saved && TimeEntryQuery.exists?(saved.id)
+    end
+  end
+
+  test 'direct browser time file fields check storage, restrict downloads and clean up replacements' do
+    skip 'Requires a bound test directory' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+    with_time_browser do |user, project|
+      @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+      field = TimeEntryCustomField.generate!(:field_format => 'attachment')
+      key = "time_entry[custom_field_values][#{field.id}]"
+      path = "/projects/#{project.identifier}/time_entries"
+      fields = browser_fields("#{path}/new", path).merge('time_entry[activity_id]' => '9', 'time_entry[hours]' => '1',
+                                                        'upload' => [key, 'receipt.txt', 'First receipt'])
+      browse(path, fields, :status => 403)
+      @browser_time = 'edit+files'
+      Dir.mktmpdir do |unbound|
+        @browser_files = unbound
+        browse(path, fields, :status => 503)
+      end
+      @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+      browse(path, fields.merge('time_entry[hours]' => '-1'), :status => 422)
+      assert_not Attachment.exists?(:author => user)
+      browse(path, fields, :status => 302)
+      entry = project.time_entries.first
+      attachment = Attachment.find(entry.custom_field_value(field))
+      download = "/attachments/download/#{attachment.id}"
+      assert_equal 'First receipt', browse(download).text
+      browse('/attachments/download/4', :status => 403)
+      update = '/time_entries/bulk_update'
+      edit = browser_fields("/time_entries/#{entry.id}/edit", update)
+      edit['ids[]'] = [entry.id]
+      edit['upload'] = [key, 'replacement.txt', 'Second receipt']
+      browse(update, edit, :status => 302)
+      browse(update, edit, :status => 409)
+      browse(download, :status => 404)
+      replacement = Attachment.find(entry.reload.custom_field_value(field))
+      assert_equal 'Second receipt', browse("/attachments/download/#{replacement.id}").text
+      remove = '/time_entries/destroy'
+      deletion = browser_fields("#{remove}?ids[]=#{entry.id}", remove).merge('ids[]' => [entry.id], 'confirm' => '1')
+      browse(remove, deletion, :status => 302)
+      assert_not Attachment.exists?(replacement.id)
+      [attachment, replacement].each do |file|
+        assert_not File.exist?(File.join(@browser_files, file.disk_directory, file.disk_filename))
+      end
+    ensure
+      field&.destroy!
+    end
+  end
+
   test 'direct time forms create entries and review bulk changes before deletion' do
     skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
 
@@ -3027,7 +3165,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert form, action
     fields = form.css('input[type=hidden]').to_h {|input| [input['name'], input['value']]}
     assert fields.key?('authenticity_token')
-    fields.slice('authenticity_token', 'revision', '_method', 'notify')
+    fields.slice('authenticity_token', 'revision', '_method', 'notify', 'type')
   end
 
   def browser_login(user, password, target='/my/account')
@@ -3035,6 +3173,21 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     challenge = @browser_cookie
     browse('/login', fields, :status => 302, :location => target)
     assert @browser_cookie && @browser_cookie != challenge
+  end
+
+  def with_time_browser
+    with_browser_user do |user, password|
+      with_settings(:rest_api_enabled => '0') do
+        user.update_column(:admin, true)
+        project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+        @browser_time = 'edit'
+        browse('/time_entries', :status => 302, :location => '/login')
+        browser_login(user, password)
+        yield user, project
+      ensure
+        project&.reload&.destroy!
+      end
+    end
   end
 
   def with_browser_user
@@ -3246,6 +3399,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       settings['REDMINE_PYTHON_CORE_BROWSER_MODE'] = 'local'
       settings['REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE'] = 'edit'
+      settings['REDMINE_PYTHON_CORE_BROWSER_TIME_MODE'] = @browser_time if @browser_time
+      settings['REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE'] = 'edit' if @browser_queries
+      settings['REDMINE_PYTHON_CORE_FILES'] = @browser_files if @browser_files
     end
     writing = !@issue_forms && !@selection_modes && !%w[GET HEAD BROWSER].include?(method) &&
               !paths.first.to_s.end_with?('/status_by') && @agile != :plan
@@ -3365,7 +3521,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                            base_url="https://www.example.com") as client:
                   request = "GET" if payload is None else "POST"
-                  response = await client.request(request, paths[0], headers=headers, data=payload)
+                  files = None
+                  if payload and "upload" in payload:
+                      field, name, content = payload.pop("upload")
+                      files = {field: (name, content.encode(), "text/plain")}
+                  response = await client.request(request, paths[0], headers=headers, data=payload, files=files)
                   cookie = response.headers.get("set-cookie")
                   flags = ("Secure", "HttpOnly", "Path=/", "SameSite=Strict")
                   print(json.dumps(dict(status=response.status_code, html=response.text,
