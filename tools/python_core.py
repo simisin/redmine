@@ -522,7 +522,21 @@ class PythonCore:
         agile = AGILE.fullmatch(path) if use_session or self.issue_mode != "off" else None
         session_issues = self.browser_issues and not header_auth
         can_update = "update" in self.browser_writes if session_issues else self.issue_update_mode != "off"
-        issue_form = ISSUE_EDITOR_PATH.fullmatch(path) if can_update and (session_issues or self.issue_mode != "off") else None
+        can_create = "create" in self.browser_writes if session_issues else self.issue_write_mode != "off"
+        issue_form = None
+        creating = collection_post = False
+        if session_issues or self.issue_mode != "off":
+            if can_update:
+                issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
+            if can_create and (not issue_form or issue_form["preview"]):
+                candidate = ISSUE_NEW_PATH.fullmatch(path)
+                if candidate and candidate["preview"]:
+                    creating = not candidate["key"] and new_preview(scope.get("query_string", b""))
+                elif candidate:
+                    collection_post = not (candidate["new"] or candidate["copy"])
+                    creating = not collection_post or method == "POST"
+                if creating:
+                    issue_form = candidate
         use_gantt_preferences = self.browser_gantt_preferences and not header_auth
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if use_gantt_preferences or "off" not in (self.issue_mode, self.preference_write_mode) else None)
@@ -542,12 +556,12 @@ class PythonCore:
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
                 USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
-                DOCUMENT_PATH, NEWS_PATH, GANTT_PATH, CALENDAR_PATH, ISSUE_LIST_PATH, REPORT_PATH,
+                DOCUMENT_PATH, NEWS_PATH, GANTT_PATH, CALENDAR_PATH, ISSUE_LIST_PATH, ISSUE_VIEW_PATH, REPORT_PATH,
             )
         )):
             return await respond(404)
-        # The extensionless collections also accept form writes on SQLite.
-        if server and method not in ("GET", "HEAD") and (time_page or ISSUE_LIST_PATH.fullmatch(path)):
+        # Only a create form may write to an extensionless server issue collection.
+        if server and method not in ("GET", "HEAD") and (time_page or not collection_post and ISSUE_LIST_PATH.fullmatch(path)):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         resource = RESOURCE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
@@ -673,10 +687,8 @@ class PythonCore:
                 return await respond(404)
         browser_query = use_query_session and query_form is not None
         bulk = None
-        creating = False
         journal_diff = JOURNAL_DIFF.fullmatch(path) if session_issues else None
         quote_form = QUOTE_FORM.fullmatch(path) if session_issues and can_update else None
-        can_create = "create" in self.browser_writes if session_issues else self.issue_write_mode != "off"
         use_actions = session_issues and "menu" in self.browser_actions
         if use_actions:
             delete_form = "delete" in self.browser_actions and path == "/issues/bulk_delete"
@@ -684,7 +696,7 @@ class PythonCore:
             if can_update or can_create:
                 bulk = BULK_PATH.fullmatch(path)
         else:
-            delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
+            delete_form = (not server and "off" not in (self.issue_mode, self.issue_delete_mode)
                            and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
             menu_watch = path == "/issues/context_menu/watchers" and self.watcher_mode != "off"
             if self.issue_mode != "off" and (self.issue_update_mode != "off" or self.issue_write_mode != "off"):
@@ -693,13 +705,6 @@ class PythonCore:
         browser_actions = use_actions and bool(menu or delete_form or bulk)
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
-        if not server and (session_issues or self.issue_mode != "off"):
-            if not delete_form and can_create and (not issue_form or issue_form["preview"]):
-                candidate = ISSUE_NEW_PATH.fullmatch(path)
-                if candidate and (not candidate["preview"] or
-                                  not candidate["key"] and new_preview(scope.get("query_string", b""))):
-                    issue_form = candidate
-                    creating = True
         wiki_admin = WIKI_ADMIN_PATH.fullmatch(path) if use_wiki and self.browser_wiki_admin else None
         wiki_action = None
         if not wiki_admin and self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
@@ -717,10 +722,6 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        # The extensionless collection accepts both the new issue POST and ordinary list reads.
-        if linked and reader is read_issue_list and method in ("GET", "HEAD"):
-            issue_form = None
-            creating = False
         dynamic = (browser or delegated or subscription or content_reaction or reaction_form or journal_diff
                    or quote_form or journal or journal_form or watcher_form
                    or relation_form or search_page or autocomplete
@@ -906,7 +907,7 @@ class PythonCore:
                 allowed += ("POST",)
             elif not (browser_form["new"] or browser_form["copy"]):
                 allowed = ("POST",)
-        elif creating and not (issue_form["preview"] or issue_form["new"] or issue_form["copy"]):
+        elif collection_post:
             allowed += ("POST",)
         elif creating and issue_form["copy"]:
             allowed = ("GET", "HEAD")
@@ -965,7 +966,7 @@ class PythonCore:
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
-                      or query_form or agile or issue_form or (linked and reader is read_issues)
+                      or query_form or agile or issue_form or collection_post or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")
@@ -1721,7 +1722,7 @@ class PythonCore:
                                                  bulk_enabled=_accepts(self.issue_update_mode, header),
                                                  delete_enabled=_accepts(self.issue_delete_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),
-                                                 creation_enabled=not server and _accepts(self.issue_write_mode, header),
+                                                 creation_enabled=_accepts(self.issue_write_mode, header),
                                                  actions_enabled=not server)
                             elif reader is read_calendar:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
@@ -1737,7 +1738,7 @@ class PythonCore:
                                                  repository_enabled=_accepts(self.repository_mode, header),
                                                  wiki_enabled=_accepts(self.wiki_mode, header),
                                                  time_enabled=_accepts(self.time_entry_mode, header),
-                                                 time_writable=_accepts(self.time_entry_write_mode, header),
+                                                 time_writable=not server and _accepts(self.time_entry_write_mode, header),
                                                  editor_enabled=_accepts(self.issue_update_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
                             elif reader is read_wiki_view:

@@ -434,6 +434,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_save 201, 'POST', '/issues.json', :issue => attrs
     issue = project.issues.first
     assert_equal issue, first.reload.container
+    page = issue_page("/issues/#{issue.id}")
+    assert_equal 'create.txt', page.at_css("a[href*='/attachments/download/#{first.id}/']")&.text
+    assert page.at_css("a[href='/issues/#{issue.id}/edit']")
+    assert_nil page.at_css("a[href='/issues/#{issue.id}/time_entries/new']")
     second = stage_file(user, 'edit.txt', 'Added on update')
     target = "/issues/#{issue.id}.json"
     update = {:issue => {:uploads => [{:token => second.token}], :notes => 'Edited'}}
@@ -2178,7 +2182,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_save 403, 'PATCH', path, 'project_sprint_id' => closed.id.to_s
     assert_save 404, 'GET', "#{base}/board?sprint=#{foreign.id}"
     assert_save 404, 'GET', "/issues/#{issue.id}/edit"
-    backlog = agile_page("#{base}/backlog")
+    backlog = issue_page("#{base}/backlog")
     assert_nil backlog.at_css("li[data-issue='#{hidden.id}']")
     assert_nil backlog.at_css("option[value='#{closed.id}']")
     token = backlog.at_css("form[action='#{path}'] input[name=revision]")['value']
@@ -2189,7 +2193,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal first.id, assignment.project_sprint_id
     assert_save 302, 'PATCH', path, 'project_sprint_id' => second.id.to_s
     assert_equal second.id, assignment.reload.project_sprint_id
-    board = agile_page("#{base}/board?sprint=#{second.id}")
+    board = issue_page("#{base}/board?sprint=#{second.id}")
     assert_equal [issue.id.to_s], board.css('li.card').pluck('data-issue')
     assert_nil board.at_css("a[href='/issues/#{issue.id}/edit']")
     second.update!(:state => 'closed')
@@ -2225,22 +2229,22 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     limits = "#{base}/board/limits"
     target = "#{limits}/2"
     assert_save 422, 'PATCH', target, 'maximum_issues' => '10001'
-    token = agile_page(limits).at_css("form[action='#{target}'] input[name=revision]")['value']
+    token = issue_page(limits).at_css("form[action='#{target}'] input[name=revision]")['value']
     form = {'maximum_issues' => '1', '_method' => 'patch', 'revision' => token}
     assert_save 302, 'POST', target, form
     assert_save 409, 'POST', target, form
     limit = IssueBoardLimit.find_by!(:project => project, :issue_status_id => 2)
     assert_equal 1, limit.maximum_issues
-    list = agile_page(base)
+    list = issue_page(base)
     assert list.at_css("a[href='#{base}/board']")
     assert list.at_css("a[href='#{base}/backlog']")
     assert_nil list.at_css('form.batch')
-    board = agile_page("#{base}/board")
+    board = issue_page("#{base}/board")
     assert_nil board.at_css("li[data-issue='#{hidden.id}']")
     assert_includes board.at_css('.lane[data-status="2"]').text, 'Project WIP · 0 / 1'
     edit = "/issues/#{task.id}/edit"
     assert board.at_css("a[href='#{edit}']")
-    editor = agile_page(edit)
+    editor = issue_page(edit)
     assert_equal %w[1 2], editor.css('#issue_status_id option').pluck('value')
     lock = editor.at_css('#issue_lock_version')['value']
     assert_equal task.lock_version.to_s, lock
@@ -2258,7 +2262,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal 2, task.reload.status_id
     assert_equal lock.to_i + 1, task.lock_version
     assert task.journals.last.details.exists?(:property => 'attr', :prop_key => 'status_id', :value => '2')
-    assert agile_page("#{base}/board").at_css(".lane[data-status='2'] li[data-issue='#{task.id}']")
+    assert issue_page("#{base}/board").at_css(".lane[data-status='2'] li[data-issue='#{task.id}']")
     assert_save 302, 'PATCH', target, 'maximum_issues' => ''
     assert_not IssueBoardLimit.exists?(limit.id)
   ensure
@@ -2268,9 +2272,158 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct issue pages match Rails history and offer private exports' do
+    https!
+    log_user('jsmith', 'jsmith')
+    key = Token.create!(:user => User.find(2), :action => 'api')
+    @headers = {'X-Redmine-API-Key' => key.value}
+    Setting.text_formatting = 'none'
+    targets = %w[/issues/1 /issues/1.html /issues/1.atom /issues/1.pdf]
+    results = native(targets, @headers)
+    results.each_with_index do |result, index|
+      assert_equal 200, result['status'], targets[index]
+      assert_equal 'private, no-store', result['cache']
+    end
+    assert_equal [200, 200], native([targets.first, targets[2]], @headers, :method => 'HEAD').pluck('status')
+    get targets.first
+    assert_response :success
+    page = Nokogiri::HTML(results.first.fetch('listing'))
+    assert_equal Issue.find(1).subject, page.at_css('h1').text
+    assert_equal css_select('#history [id^="change-"]').pluck('id'), page.css('#history article').pluck('id')
+    assert_not_empty page.css('#history article')
+    assert_equal results.first['digest'], results[1]['digest']
+    assert page.at_css('a[href="/issues/1.atom"]')
+    assert page.at_css('a[href="/issues/1.pdf"]')
+    assert_nil page.at_css('a[href$="/edit"], a[href$="/copy"], a[href$="/new"]')
+    get targets[2]
+    assert_response :success
+    entries = [response.body, results[2].fetch('listing')].map do |body|
+      Nokogiri::XML(body).remove_namespaces!.xpath('/feed/entry').map do |item|
+        [item.at_xpath('title').text, item.at_xpath('author/name').text, URI.parse(item.at_xpath('link/@href').text).request_uri]
+      end
+    end
+    assert_not_empty entries.first
+    assert_equal entries.first, entries.last
+    assert_equal 'application/pdf', results.last.fetch('media').split(';').first
+    assert results.last.fetch('signature').start_with?('25504446')
+    targets.each do |path|
+      assert_save 400, 'GET', "#{path}?unexpected=yes"
+    end
+  ensure
+    https!(false)
+    key&.destroy!
+  end
+
+  test 'direct issue pages enforce private notes and subtask visibility' do
+    https!
+    Setting.text_formatting = 'none'
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues], :issues_visibility => 'default')
+    user = User.generate!(:language => 'en')
+    User.add_to_project(user, project, role)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    parent = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Project overview')
+    child = Issue.generate!(:project => project, :parent_issue_id => parent.id, :subject => 'Visible work')
+    hidden = Issue.generate!(:project => project, :parent_issue_id => parent.id, :subject => 'Hidden work', :is_private => true)
+    note = Journal.create!(:journalized => parent, :user => User.find(2), :notes => 'Visible update')
+    private_note = Journal.create!(:journalized => parent, :user => User.find(2), :notes => 'Restricted update',
+                                   :private_notes => true)
+    path = "/issues/#{parent.id}"
+    targets = [path, "#{path}.atom", "#{path}.pdf"]
+    html, atom, pdf = native(targets, @headers)
+    assert_equal [200, 200, 200], [html['status'], atom['status'], pdf['status']]
+    page = Nokogiri::HTML(html.fetch('listing'))
+    assert page.at_css("a[href='/issues/#{child.id}']")
+    assert page.at_css("#change-#{note.id}")
+    assert_nil page.at_css("#change-#{private_note.id}")
+    assert_not_includes page.text, hidden.subject
+    [html, atom, pdf].each do |result|
+      assert_includes result.fetch('listing'), note.notes
+      assert_not_includes result.fetch('listing'), private_note.notes
+    end
+    ['', '.html', '.atom', '.pdf'].each do |suffix|
+      assert_save 403, 'GET', "/issues/#{hidden.id}#{suffix}"
+    end
+    role.add_permission!(:view_private_notes)
+    native(targets, @headers).each do |result|
+      assert_includes result.fetch('listing'), private_note.notes
+      assert_not_includes result.fetch('listing'), hidden.subject
+    end
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct issue pages create subtasks and copy only current visible issues' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @issue_forms = true
+    Setting.notified_events = []
+    Setting.webhooks_enabled = '0'
+    Setting.text_formatting = 'none'
+    Setting.link_copied_issue = 'ask'
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues], :issues_visibility => 'default')
+    user = User.generate!(:language => 'en')
+    User.add_to_project(user, project, role)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    base = "/projects/#{project.id}/issues"
+    attrs = {:subject => 'New server issue', :tracker_id => '1'}
+    assert_save 403, 'GET', "#{base}/new"
+    assert_save 403, 'POST', base, :issue => attrs
+    assert_empty project.issues.reload
+    role.add_permission!(:add_issues)
+    role.add_permission!(:view_members)
+    role.add_permission!(:add_issue_watchers)
+    page = issue_page("#{base}/new")
+    assert page.at_css('#issue-form')
+    assert page.at_css('#issue_subject')
+    assert_save 200, 'POST', "/issues/preview?project_id=#{project.id}", :text => 'Preview'
+    assert_save 201, 'POST', base, :issue => attrs
+    source = project.issues.find_by!(:subject => attrs[:subject])
+    assert_equal user.id, source.author_id
+    detail = "/issues/#{source.id}"
+    assert issue_page(detail).at_css("a[href='#{base}/new']")
+    assert_nil issue_page(detail).at_css("a[href='#{base}/#{source.id}/copy']")
+    assert_save 403, 'GET', "#{base}/#{source.id}/copy"
+    role.add_permission!(:copy_issues)
+    role.add_permission!(:manage_subtasks)
+    child_form = issue_page("#{base}/new?issue%5Bparent_issue_id%5D=#{source.id}")
+    assert_equal source.id.to_s, child_form.at_css('#issue_parent_issue_id')['value']
+    child = attrs.merge(:subject => 'New child', :parent_issue_id => source.id.to_s, :project_id => project.id)
+    assert_save 201, 'POST', '/issues', :issue => child
+    assert_equal [child[:subject]], source.reload.children.pluck(:subject)
+    url = "#{base}/#{source.id}/copy"
+    assert issue_page(detail).at_css("a[href='#{url}']")
+    copy_form = issue_page(url)
+    assert_equal source.subject, copy_form.at_css('#issue_subject')['value']
+    lock = copy_form.at_css('#issue_lock_version')['value']
+    assert_equal source.lock_version.to_s, lock
+    copy = {:copy_from => source.id.to_s, :link_copy => '1', :issue => {:subject => 'Copied server issue', :lock_version => lock}}
+    source.update!(:subject => 'Changed before save', :is_private => true)
+    assert_save 409, 'POST', base, copy
+    assert_not project.issues.exists?(:subject => 'Copied server issue')
+    copy[:issue][:lock_version] = source.reload.lock_version.to_s
+    assert_save 201, 'POST', base, copy
+    target = project.issues.find_by!(:subject => 'Copied server issue')
+    assert target.is_private?
+    assert_equal [source.tracker_id, source.status_id, user.id], [target.tracker_id, target.status_id, target.author_id]
+    assert IssueRelation.exists?(:issue_from => source, :issue_to => target, :relation_type => 'copied_to')
+    hidden = Issue.generate!(:project => project, :is_private => true)
+    assert_save 404, 'GET', "#{base}/#{hidden.id}/copy"
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   private
 
-  def agile_page(path)
+  def issue_page(path)
     result = native([path], @headers).first
     assert_equal 200, result['status'], path
     assert_equal 'private, no-store', result['cache']
@@ -2374,6 +2527,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     if @remove
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
     end
+    if @issue_forms
+      settings['REDMINE_PYTHON_CORE_ISSUE_WRITE_MODE'] = 'oauth+api-key'
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
+    end
     if @agile
       settings['REDMINE_PYTHON_CORE_AGILE_WRITE_MODE'] = 'oauth+api-key'
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
@@ -2421,7 +2578,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
-    writing = method != 'GET' && !paths.first.to_s.end_with?('/status_by') && @agile != :plan
+    writing = !@issue_forms && !%w[GET HEAD].include?(method) && !paths.first.to_s.end_with?('/status_by') && @agile != :plan
     if writing || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
@@ -2448,6 +2605,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
       async def run():
           paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if any(re.fullmatch(r"/issues/[0-9]+[.]pdf", path) for path in paths):
+              import python_core_issue_pdf
+              from unittest.mock import Mock
+              render = Mock(wraps=python_core_issue_pdf._render)
+              python_core_issue_pdf._render = render
           if fail_event:
               from python_core_server import Writer
               execute = Writer.execute
@@ -2538,7 +2700,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                             "/projects/", "/queries", "/my/account",
                                             "/roles", "/workflows", "/trackers", "/issue_statuses"))
                           and not route.endswith((".json", ".xml", ".csv")))
-                  if form and payload is not None:
+                  if form and payload is not None and not re.fullmatch(r"/projects/[^/]+/issues(?:/new)?", route):
                       incoming = {"Origin": "https://www.example.com", **headers}
                       response = await client.request(method, path, headers=incoming, data=payload)
                   elif route.endswith(".xml") and isinstance(payload, str):
@@ -2560,13 +2722,17 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                       digest=hashlib.sha256(response.content).hexdigest()))
                   if response.status_code == 200 and re.fullmatch(
                           r"(?:/projects/[^/]+)?/(?:issues|time_entries)(?:/report(?:/[^/]+)?|/changes|/gantt|/calendar)?"
-                          r"(?:[.](?:html|atom|csv|pdf|png))?", route):
+                          r"(?:[.](?:html|atom|csv|pdf|png))?|/issues/[0-9]+(?:[.](?:html|atom|pdf))?", route):
                       if route.endswith((".pdf", ".png")):
                           results[-1]["signature"] = response.content[:8].hex()
+                          if re.fullmatch(r"/issues/[0-9]+[.]pdf", path):
+                              # Check the private notes passed to the real PDF renderer.
+                              results[-1]["listing"] = json.dumps(render.call_args.args[0])
                       else:
                           results[-1]["listing"] = response.text
                   if response.status_code == 200 and re.fullmatch(
-                          r"/projects/[^/]+/issues/(?:board(?:/limits)?|backlog|sprints/[^/]+)|/issues/(?:[0-9]+/edit|preview)",
+                          r"/projects/[^/]+/issues/(?:board(?:/limits)?|backlog|sprints/[^/]+)|/issues/(?:[0-9]+/edit|preview)"
+                          r"|(?:/projects/[^/]+)?/issues/(?:new|[0-9]+/copy)",
                           route):
                       results[-1]["listing"] = response.text
                   if form and response.status_code == 200:

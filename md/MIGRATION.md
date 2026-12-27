@@ -385,9 +385,32 @@ Changing public queries to private or role visibility clears affected
 project defaults. Reload the editor after a stale revision response (409).
 
 Server lists support GET and HEAD. Issue and time REST writes remain
-independent. Keep browser sessions, detail pages, bulk actions, imports
-and entry forms on Rails. Run the server integration suite with
+independent. Keep browser sessions, time entry forms, bulk actions and
+imports on Rails. Run the server integration suite with
 `-i /direct_queries/` to check both adapters with restricted accounts.
+
+### Direct issue pages and forms
+
+Use an exclusive, plugin-free [PostgreSQL or MySQL copy](#direct-postgresql-and-mysql-reads)
+and a trusted same-origin HTTPS gateway that supplies header credentials.
+Enable `REDMINE_PYTHON_CORE_ISSUE_MODE` for [issue reads](#authenticated-issue-reads).
+Open `/issues/:id` or `/issues/:id.html` from a list or board. Use
+`/issues/:id.atom` for journal entries and `/issues/:id.pdf` for a printable
+report. Each format applies issue visibility and private note permissions.
+File links require [bound storage and downloads](#direct-time-entries-and-file-transfers).
+
+For [new and copied issues](#new-and-copied-issues), enable
+`REDMINE_PYTHON_CORE_ISSUE_WRITE_MODE` for the same credential and configure
+the [dedicated writer and delivery queues](#direct-project-and-issue-writes).
+Use `CREATE_ISSUE` and, for copies, `COPY_ISSUE` grants. Project previews use
+`POST /issues/preview?project_id=:id`. POST JSON to `/issues` or
+`/projects/:key/issues` to save. Supply the source lock version for a copy.
+Reload on 409. Existing issue edits and previews require the separate
+[issue update switch](#direct-kanban-and-scrum).
+
+Run the server integration tests with `-i /direct_issue_pages/` on both
+adapters. Test the project list, private issues, journal visibility and
+stale copies before enabling form writes.
 
 ### Direct Kanban and Scrum
 
@@ -412,8 +435,8 @@ credentials. Set each required switch after `REDMINE_PYTHON_CORE_` to
   updates. Hidden issues count toward the project limit.
 
 The same credential must pass the read and applicable write checks.
-Keep browser sessions, new and copy forms, bulk actions and imports on
-Rails. Run the server suite with `-i /direct_agile/` on each adapter to
+Keep browser sessions, bulk actions and imports on Rails.
+Run the server suite with `-i /direct_agile/` on each adapter to
 compare card order, persisted history, stale writes and WIP enforcement.
 
 ## Direct role and workflow administration
@@ -2041,7 +2064,7 @@ Submit to `POST /issues` or `POST /projects/{key}/issues`. A successful form wri
 
 #### Issue editor and preview
 
-Enable both the authenticated issue reader and issue updates for the same HTTPS credential on a plugin-free SQLite copy. Use a trusted same-origin gateway that supplies the credential on the form, preview, upload and save requests. The page never embeds API keys or bearer tokens. Use the [renderer installer](#temporary-pillow-restriction) for rich previews.
+Enable both the authenticated issue reader and issue updates for the same HTTPS credential on a plugin-free SQLite or [server database copy](#direct-issue-pages-and-forms). Use a trusted same-origin gateway that supplies the credential on the form, preview, upload and save requests. The page never embeds API keys or bearer tokens. Use the [renderer installer](#temporary-pillow-restriction) for rich previews.
 
 - Open `/issues/{id}/edit` from a visible issue in an active project. Tracker and author grants control issue fields and notes independently. Workflow rules and derived parent values restrict the available controls. Membership lists require `view_members`. The issue author, current assignee and eligible current user can still appear.
 - Send a POST, PUT or PATCH to `/issues/preview?issue_id={id}` with `text` in JSON or a form. An optional `project_id` must match the issue. Preview accepts up to 48 KiB of text. Wiki and file downloads retain their own gates. An upload initiated for preview stays staged until a successful save.

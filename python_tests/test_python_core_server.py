@@ -416,11 +416,38 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         result = await client.request(method, path, headers=key,
                                                       data=None if method == "GET" else {"revision": "old"})
                         self.assertEqual(result.status_code, 404 if "off" in (read, edit) else 403, path)
-                    for path in ("/issues/new", "/issues/1/copy", base + "/new", base + "/preview"):
-                        self.assertEqual((await client.get(path, headers=key)).status_code, 404)
+                    self.assertEqual((await client.get(base + "/preview", headers=key)).status_code, 404)
                 connect.assert_not_called()
 
-    async def test_server_lists_are_read_only_even_with_rest_writes_enabled(self):
+    async def test_server_issue_forms_require_read_and_create_with_the_same_credential(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        for read, create in (("off", "oauth+api-key"), ("oauth+api-key", "off"), ("oauth+api-key", "oauth"),
+                             ("oauth", "oauth+api-key")):
+            app = PythonCore(config, "redmine.example", issue_mode=read, issue_write_mode=create,
+                             issue_update_mode="oauth", issue_delete_mode="oauth+api-key")
+            with self.subTest(read=read, create=create), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for base in ("/issues", "/projects/demo/issues"):
+                        for suffix in ("/new", "/1/copy"):
+                            result = await client.get(base + suffix, headers=key)
+                            self.assertEqual(result.status_code, 404 if "off" in (read, create) else 403)
+                        result = await client.post(base, headers=key, json={"issue": {"subject": "Create"}})
+                        self.assertEqual(result.status_code, 405 if "off" in (read, create) else 403)
+                        for suffix in ("", ".html", ".atom", ".csv", ".pdf"):
+                            result = await client.delete(base + suffix, headers=key)
+                            self.assertEqual(result.status_code, 405)
+                            methods = "GET, HEAD" if suffix or "off" in (read, create) else "GET, HEAD, POST"
+                            self.assertEqual(result.headers["allow"], methods)
+                    for path in ("/issues/1", "/issues/1.html", "/issues/1.atom", "/issues/1.pdf"):
+                        self.assertEqual((await client.get(path)).status_code, 404 if read == "off" else 401)
+                        for method in ("POST", "PUT", "PATCH", "DELETE"):
+                            result = await client.request(method, path, headers=key)
+                            self.assertEqual(result.status_code, 404 if read == "off" else 405)
+                connect.assert_not_called()
+
+    async def test_server_lists_do_not_accept_bulk_or_time_form_writes(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         key = {"X-Redmine-API-Key": "key"}
         for mode in ("off", "oauth"):
@@ -437,9 +464,12 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     for path in ("/issues", "/projects/demo/issues", "/time_entries", "/projects/demo/time_entries"):
                         for method in ("POST", "DELETE"):
                             result = await client.request(method, path, headers=key, data={"id": "1"})
-                            self.assertIn(result.status_code, (404, 405))
+                            if method == "POST" and path.endswith("/issues") and mode != "off":
+                                self.assertEqual(result.status_code, 403)
+                            else:
+                                self.assertIn(result.status_code, (404, 405))
                     for path in ("/time_entries/1/edit", "/time_entries/new", "/time_entries/context_menu",
-                                 "/issues/1/time_entries", "/issues/bulk_edit", "/issues/new"):
+                                 "/issues/1/time_entries", "/issues/bulk_edit"):
                         self.assertEqual((await client.get(path, headers=key)).status_code, 404)
                 connect.assert_not_called()
 

@@ -211,7 +211,7 @@ def values_for(db, project, access, attrs, tracker, status, rules, today, settin
     ):
         if copied and not child and tracker["private_by_default"]:
             private = True
-        private = flag_value(attrs.get("is_private", private))
+        private = attrs.get("is_private", private)
     elif not current and not copied:
         private = False
     priority = _optional(attrs.get("priority_id"))
@@ -231,7 +231,7 @@ def values_for(db, project, access, attrs, tracker, status, rules, today, settin
     hours = duration(attrs.get("estimated_hours"), invalid)
     if invalid or hours is not None and hours < 0:
         errors.append(FieldError("estimated_hours", "invalid"))
-    values = dict(subject=subject, description=description, is_private=private, priority_id=row and row[0],
+    values = dict(subject=subject, description=description, is_private=flag_value(private), priority_id=row and row[0],
                   done_ratio=int(ratio), estimated_hours=hours)
     values.update(_dates(attrs, settings, today, errors, current))
     values.update(_assignment(db, project, tracker["id"], access.uid, attrs, settings, errors, current))
