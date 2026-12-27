@@ -64,7 +64,7 @@ def watcher_choices(db, access, pid, source):
         rows = db.execute("""
             SELECT DISTINCT u.id FROM users u JOIN members m ON u.id=m.user_id
             WHERE m.project_id=? AND u.status=1 AND u.type IN ('User','Group')
-            ORDER BY u.lastname,u.firstname,u.id LIMIT 21
+            ORDER BY u.id LIMIT 21
         """, (pid,)).fetchall()
         if len(rows) <= 20:
             ids.update(row[0] for row in rows)
