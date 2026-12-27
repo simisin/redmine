@@ -187,7 +187,8 @@ class PythonCore:
             if browser_mode != "off":
                 raise ValueError("Server mode supports REST reads and selected writes and forms without browser sessions")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
-            writes = (project_write_mode, project_delete_mode, issue_write_mode, issue_update_mode,
+            writes = (project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
+                      roadmap_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
                       role_write_mode, workflow_write_mode,
                       user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
@@ -512,12 +513,14 @@ class PythonCore:
                     settings = None
             elif not settings["view"] and method not in ("POST", "PATCH", "PUT"):
                 settings = None
+        use_roadmap = use_projects and self.browser_roadmap_mode != "off"
+        roadmap = roadmap_route(path, scope.get("query_string", b"")) if use_roadmap or self.roadmap_mode != "off" else None
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         if server and not (project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
-                           or role_page or workflow_page or path in HEALTH or path in CATALOG or any(
+                           or role_page or workflow_page or roadmap or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
                 USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
@@ -545,7 +548,6 @@ class PythonCore:
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
             return await respond(404)
         wiki_edits = use_wiki and self.browser_wiki_mode.startswith("edit")
-        use_roadmap = use_projects and self.browser_roadmap_mode != "off"
         use_files = use_projects and self.browser_project_file_mode != "off"
         file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
         local_content = self.browser_content if use_projects else {}
@@ -563,7 +565,6 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) != b"tab=activities":
                 field_page = None
-        roadmap = roadmap_route(path, scope.get("query_string", b"")) if use_roadmap or self.roadmap_mode != "off" else None
         browser_roadmap = use_roadmap and roadmap
         browser_files = use_files and file_page
         if browser_roadmap and roadmap["view"] == "/status_by":
@@ -574,7 +575,7 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) <= 2048 and unquote_to_bytes(raw_tab) == b"tab=members":
                 settings = None
-            elif server and not settings:
+            elif server and not (settings or roadmap):
                 return await respond(404)
             elif settings or field_page or roadmap or forum or use_members:
                 member_page = None
@@ -957,7 +958,7 @@ class PythonCore:
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
-                      or role_page or workflow_page or settings
+                      or role_page or workflow_page or settings or category or version or roadmap
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
@@ -1076,6 +1077,9 @@ class PythonCore:
                 elif file_page:
                     mode = self.file_mode
                 elif roadmap:
+                    if (method not in ("GET", "HEAD") and roadmap["view"] != "/status_by"
+                            and not _accepts(self.roadmap_write_mode, header)):
+                        return await respond(403)
                     mode = self.roadmap_mode
                 elif field_page:
                     mode = self.field_admin_mode
@@ -1442,14 +1446,15 @@ class PythonCore:
                         if settings:
                             handler = partial(project_settings, self.database, settings, language=language,
                                               writable=_accepts(self.project_write_mode, header),
-                                              roadmap=not server and _accepts(self.roadmap_mode, header),
+                                              roadmap=_accepts(self.roadmap_mode, header),
                                               activities=not server and _accepts(self.field_admin_mode, header),
                                               members=_accepts(self.membership_mode, header))
                         elif roadmap:
                             downloads = self.files is not None and _accepts(self.download_mode, header)
                             content = ReleaseOptions(
                                 wiki=_accepts(self.wiki_mode, header), issues=_accepts(self.issue_mode, header),
-                                files=_accepts(self.file_mode, header), upload=file_writes, thumbnails=self.thumbnails,
+                                files=_accepts(self.file_mode, header), upload=file_writes and not server,
+                                thumbnails=self.thumbnails,
                                 downloads=downloads, wiki_downloads=downloads,
                             )
                             handler = partial(roadmap_admin, self.database, roadmap, language=language, files=storage,

@@ -73,7 +73,7 @@ def _attributes(db, pid, vid, attrs, caller, errors):
     name = values["name"]
     if not name or not name.strip():
         errors.append(FieldError("name", "blank"))
-    if db.execute("SELECT 1 FROM versions WHERE project_id=? AND name=? AND id IS NOT ?", (pid, name, vid)).fetchone():
+    if db.execute("SELECT 1 FROM versions WHERE project_id=? AND name=? AND id<>?", (pid, name, vid or 0)).fetchone():
         errors.append(FieldError("name", "taken"))
     for field, limit in (("name", 60), ("description", 255), ("wiki_page_title", 255)):
         if len(values[field] or "") > limit:
