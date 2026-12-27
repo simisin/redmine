@@ -99,7 +99,7 @@ def journal_scope(roles: dict, args: list, caller: Caller | None = None, *, incl
         private += " OR j.user_id=?"
         args.append(caller.user["id"])
     return ("FROM journals j WHERE j.journalized_type='Issue' AND j.journalized_id=i.id "
-            f"AND (j.private_notes=0{private})")
+            f"AND (j.private_notes=FALSE{private})")
 
 
 def _journal_user(name: str, operator: str, values: list[str], roles: dict, args: list, caller: Caller | None) -> str:
@@ -113,7 +113,7 @@ def _journal_user(name: str, operator: str, values: list[str], roles: dict, args
         args.append((caller.user["id"] if caller else 0) if value == "me" else int(value))
     if name == "last_updated_by":
         # The latest visible journal is determined by ID, not its edit timestamp.
-        condition = f"EXISTS (SELECT 1 FROM (SELECT j.user_id {scope} ORDER BY j.id DESC LIMIT 1) WHERE user_id IN ({marks}))"
+        condition = f"EXISTS (SELECT 1 FROM (SELECT j.user_id {scope} ORDER BY j.id DESC LIMIT 1) last_note WHERE user_id IN ({marks}))"
     else:
         condition = f"EXISTS (SELECT 1 {scope} AND j.user_id IN ({marks}))"
     return ("NOT " if operator == "!" else "") + condition

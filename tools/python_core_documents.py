@@ -7,7 +7,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, document
+from python_catalog import MAX_ROWS, MAX_VALUES, document
 from python_core_auth import Caller
 from python_core_attachments import add_attachments, attachment_metadata, author_resolver
 from python_core_projects import (
@@ -44,22 +44,46 @@ def _file_order(value: str) -> str:
         if field not in FILE_SORTS or (separator and direction not in ("asc", "desc")):
             raise InvalidProjectQuery
         order.append(FILE_SORTS[field] + (" DESC" if direction == "desc" else " ASC"))
-    return ", ".join([*order, "a.id"])
+    return ", ".join(order)
 
 
-def _files(db: sqlite3.Connection, project_id: int, order: str,
-           origin: str, thumbnails: str, language: bytes, caller: Caller | None) -> list[dict]:
-    # FilesController lists the project first, then its own versions in reverse
-    # Version#<=> order. The requested sort applies within each container.
-    rows = db.execute(f"""
+def _file_rows(db, project_id, order):
+    if getattr(db, "engine", None) in ("mysql", "postgresql"):
+        # Preserve the two ordered eager loads used by Rails. A single mixed
+        # join changes the server order of attachments with equal sort keys.
+        fields = """a.id,a.filename,a.filesize,a.content_type,a.description,
+                    a.author_id,a.created_on,a.digest,a.downloads"""
+        owned = db.execute(f"""
+            SELECT {fields}, NULL AS version_id FROM projects p LEFT JOIN attachments a
+            ON a.container_type='Project' AND a.container_id=p.id
+            WHERE p.id=? ORDER BY {order} LIMIT ?
+        """, (project_id, MAX_ROWS + 1)).fetchall()
+        versions = db.execute(f"""
+            SELECT {fields}, v.id AS version_id, v.name AS version_name, v.effective_date
+            FROM versions v LEFT JOIN attachments a ON a.container_type='Version' AND a.container_id=v.id
+            WHERE v.project_id=? ORDER BY {order} LIMIT ?
+        """, (project_id, MAX_VALUES + 1)).fetchall()
+        if len(versions) > MAX_VALUES:
+            raise ValueError("Too many version file rows")
+        versions.sort(key=lambda r: (r["effective_date"] is None, r["effective_date"] or "",
+                                     r["version_name"], r["version_id"]), reverse=True)
+        return [row for row in owned + versions if row["id"] is not None]
+    return db.execute(f"""
         SELECT a.id, a.filename, a.filesize, a.content_type, a.description, a.author_id,
                a.created_on, a.digest, a.downloads, v.id AS version_id, v.name AS version_name
         FROM attachments a LEFT JOIN versions v ON a.container_type='Version' AND v.id=a.container_id
         WHERE (a.container_type='Project' AND a.container_id=?)
            OR (a.container_type='Version' AND a.container_id IN (SELECT id FROM versions WHERE project_id=?))
         ORDER BY v.id IS NOT NULL, v.effective_date IS NULL DESC, v.effective_date DESC,
-                 v.name DESC, v.id DESC, {order} LIMIT ?
+                 v.name DESC, v.id DESC, {order}, a.id LIMIT ?
     """, (project_id, project_id, MAX_ROWS + 1)).fetchall()
+
+
+def _files(db: sqlite3.Connection, project_id: int, order: str,
+           origin: str, thumbnails: str, language: bytes, caller: Caller | None) -> list[dict]:
+    # FilesController lists the project first, then its own versions in reverse
+    # Version#<=> order. The requested sort applies within each container.
+    rows = _file_rows(db, project_id, order)
     if len(rows) > MAX_ROWS:
         raise ValueError("Too many project files")
     resolve = author_resolver(db, language, caller)

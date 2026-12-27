@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from python_core_server import ServerDatabase, server_snapshot
 from python_core_project_content import DIRECT, INDIRECT
 from python_project_route import _sqlite_file
 from python_tracker_xml_route import _escape_attribute, _escape_text, _text
@@ -52,7 +53,7 @@ class ApiDisabled(Exception):
 def _plugin_guard(db: sqlite3.Connection) -> None:
     if db.execute("SELECT 1 FROM schema_migrations WHERE version LIKE '%-%' LIMIT 1").fetchone():
         raise ValueError("Plugin migrations require the Rails runtime")
-    if db.execute("SELECT 1 FROM settings WHERE name GLOB 'plugin_*' LIMIT 1").fetchone():
+    if db.execute("SELECT 1 FROM settings WHERE substr(name,1,7)='plugin_' LIMIT 1").fetchone():
         raise ValueError("Plugin settings require the Rails runtime")
 
 
@@ -146,7 +147,7 @@ def _enumerations(db: sqlite3.Connection, model: str) -> list[dict]:
     field_type = model + "CustomField"
     fields = list(_ordered(db.execute(
         "SELECT id, name, position, multiple FROM custom_fields "
-        "WHERE type = ? AND visible = 1 ORDER BY position LIMIT ?", (field_type, MAX_ROWS + 1),
+        "WHERE type = ? AND visible=TRUE ORDER BY position LIMIT ?", (field_type, MAX_ROWS + 1),
     )))
     if not fields or not items:
         return items
@@ -158,7 +159,7 @@ def _enumerations(db: sqlite3.Connection, model: str) -> list[dict]:
         "SELECT v.customized_id, v.custom_field_id, v.value FROM custom_values v "
         "JOIN custom_fields f ON f.id = v.custom_field_id "
         "JOIN enumerations e ON e.id = v.customized_id "
-        "WHERE v.customized_type = 'Enumeration' AND f.type = ? AND f.visible = 1 "
+        "WHERE v.customized_type = 'Enumeration' AND f.type = ? AND f.visible=TRUE "
         "AND e.type = ? AND e.project_id IS NULL ORDER BY v.id LIMIT ?",
         (field_type, model, MAX_VALUES + 1),
     )
@@ -1013,6 +1014,14 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
               local: bool = False) -> Iterator[sqlite3.Connection]:
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
+    if isinstance(path, ServerDatabase):
+        if operation is not None or delivery or local:
+            raise ValueError("Server mode supports REST reads only")
+        with server_snapshot(path, record_token_use) as db:
+            _plugin_guard(db)
+            _api_access(db, anonymous=anonymous)
+            yield db
+        return
     if not _file_guard.acquire(timeout=READ_SECONDS):
         raise ValueError("Database is busy")
     try:

@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Check server REST isolation without requiring either optional database driver."""
+
+import os
+import sys
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import python_core_server as server
+from python_core import PythonCore, create_app
+
+ENV = {"REDMINE_PYTHON_CORE_" + k: v for k, v in {
+    "DB_ENGINE": "postgresql", "DB_NAME": "redmine", "DB_USER": "reader",
+    "DB_SOCKET": "/private/socket", "PUBLIC_HOST": "redmine.example", "CATALOG_MODE": "oauth+api-key",
+}.items()}
+
+
+class ServerTest(unittest.TestCase):
+    def test_configuration(self):
+        with patch.dict(os.environ, ENV, clear=True):
+            db = server.configured_database()
+            self.assertEqual(db, server.ServerDatabase("postgresql", Path("/private/socket"), "redmine", "reader"))
+            for key, value in (("SQLITE_DB", "/db"), ("DB_ENGINE", "sqlite"), ("DB_NAME", ""),
+                               ("DB_SOCKET", "relative"), ("DB_USER", "wrong name")):
+                with self.subTest(key=key), patch.dict(os.environ, {"REDMINE_PYTHON_CORE_" + key: value}):
+                    with self.assertRaises(ValueError):
+                        create_app()
+            for key in ("browser_mode", "download_mode"):
+                with self.assertRaisesRegex(ValueError, "REST reads only"):
+                    PythonCore(db, "redmine.example", **{key: "read"})
+
+    def test_binding_and_rows(self):
+        for engine in ("postgresql", "mysql"):
+            db = MagicMock()
+            cursor = db.cursor.return_value.__enter__.return_value
+            cursor.description = [(name,) for name in ("visible", "start", "created")]
+            cursor.__iter__.return_value = [(True, date(2026, 1, 1), datetime(2026, 1, 2, 3, 4, 5))]
+            value = "100%?雪"
+            result = server.Reader(db, engine, False).execute(
+                "SELECT visible,start,created FROM items WHERE name LIKE ? ESCAPE '\\'", (value,))
+            sql, args = cursor.execute.call_args.args
+            self.assertEqual(args, (value,))
+            self.assertIn(" ILIKE %s" if engine == "postgresql" else " LIKE %s ESCAPE '\\\\'", sql)
+            row = result.fetchone()
+            self.assertEqual(row[0], 1)
+            self.assertEqual(row["start"], "2026-01-01")
+            self.assertEqual(dict(row)["created"], "2026-01-02 03:04:05")
+            self.assertEqual(result.fetchall(), [])
+
+    def test_limits(self):
+        cursor = MagicMock()
+        cursor.description = [("label",)]
+        cursor.__iter__.return_value = [("雪",), ("雪",)]
+        for limit, cap in (("MAX_RESULT", 5), ("MAX_READ_ROWS", 1), ("MAX_VALUE", 2)):
+            with self.subTest(limit=limit), patch.object(server, limit, cap), self.assertRaises(ValueError):
+                server.Result(cursor)
+
+    def test_statement_policy(self):
+        db = MagicMock()
+        for account in (False, True):
+            reader = server.Reader(db, "mysql", account)
+            for sql in ("DELETE FROM tokens", "UPDATE tokens SET user_id=1", "SELECT 1; SELECT 2", "SELECT ?"):
+                with self.assertRaises(ValueError):
+                    reader.execute(sql)
+            reader.deadline = 0
+            with self.assertRaises(ValueError):
+                reader.execute("SELECT 1")
+        args = ("2026-01-01", 1, 3, "value")
+        with self.assertRaises(ValueError):
+            server.Reader(db, "mysql", False).execute(server.TOKEN_UPDATE, args)
+        db.cursor.assert_not_called()
+        server.Reader(db, "mysql", True).execute(server.TOKEN_UPDATE, args)
+        db.cursor.assert_called_once()
+
+    @patch.object(server, "_expected_migrations", return_value={1, 2})
+    def test_schema_guard(self, _):
+        for engine in ("mysql", "postgresql"):
+            reader = MagicMock(engine=engine)
+            for versions, invalid in ((["1"], None), (["1", "2-foo"], None), (["1", "2"], (1,))):
+                reader.execute.side_effect = [[(v,) for v in versions], MagicMock(fetchone=lambda: invalid)]
+                with self.assertRaises(ValueError):
+                    server._check_schema(reader)
+
+    @patch.object(server, "_check_schema")
+    def test_transaction_lifecycle(self, _):
+        config = server.ServerDatabase("mysql", Path("/private/socket"), "redmine", "reader")
+        for token, fail in ((False, False), (True, False), (True, True)):
+            db = MagicMock()
+            with patch.object(server, "_open", return_value=(db, OSError)):
+                if fail:
+                    with self.assertRaisesRegex(ValueError, "transaction unavailable"):
+                        with server.server_snapshot(config, token):
+                            raise OSError("driver error")
+                else:
+                    with server.server_snapshot(config, token) as reader:
+                        self.assertEqual(reader.token_use, token)
+            self.assertEqual(db.commit.call_count, int(token and not fail))
+            self.assertEqual(db.rollback.call_count, int(not token or fail))
+            db.close.assert_called_once()
+
+
+class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
+    async def test_unavailable_server_and_rejected_routes(self):
+        with patch.dict(os.environ, ENV, clear=True):
+            app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        with patch.object(server, "_open", side_effect=RuntimeError("private detail")) as connect, \
+                patch("sqlite3.connect") as sqlite:
+            async with httpx.AsyncClient(transport=transport, base_url="http://redmine.example") as client:
+                for path in ("/login", "/issues/1", "/attachments/download/4"):
+                    self.assertEqual((await client.get(path)).status_code, 404)
+                for method in ("POST", "PATCH", "PUT", "DELETE"):
+                    response = await client.request(method, "/issues.json")
+                    self.assertEqual(response.status_code, 405)
+                    self.assertEqual(response.headers["allow"], "GET, HEAD")
+                denied = await client.get("/trackers.json", headers={"X-Redmine-API-Key": "key"})
+                self.assertEqual(denied.status_code, 403)
+                connect.assert_not_called()
+                response = await client.get("/trackers.json")
+                self.assertEqual(response.status_code, 503)
+                self.assertFalse(response.content)
+                connect.assert_called_once()
+                sqlite.assert_not_called()

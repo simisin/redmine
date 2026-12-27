@@ -137,13 +137,13 @@ class ProjectQuery:
 
 def project_visibility(alias: str, caller: Caller | None, permission: str | None = "view_project") -> tuple[str, tuple[int, ...]]:
     if caller is None:
-        return f"{alias}.is_public=1", ()
+        return f"{alias}.is_public=TRUE", ()
     if caller.admin:
-        return "1", ()
+        return "TRUE", ()
     if permission and not caller.permits_scope(permission):
-        return "0", ()
+        return "FALSE", ()
     # Redmine materializes group and inherited grants on the user's membership.
-    return f"""({alias}.is_public=1 OR EXISTS (
+    return f"""({alias}.is_public=TRUE OR EXISTS (
         SELECT 1 FROM members m JOIN member_roles mr ON mr.member_id=m.id
         JOIN roles r ON r.id=mr.role_id AND r.builtin=0
         WHERE m.project_id={alias}.id AND m.user_id=?))""", (caller.user["id"],)
@@ -202,7 +202,7 @@ def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) 
     for name, operator, values in query.filters:
         marks = ",".join("?" for _ in values)
         where += f" AND p.{name} {operator} ({marks})"
-        args += values
+        args += tuple(map(bool, values)) if name == "is_public" else values
     metadata = {}
     if not query.nometa:
         total = db.execute("SELECT count(*) FROM projects p" + where, args).fetchone()[0]
@@ -312,7 +312,7 @@ def anonymous_roles(db: sqlite3.Connection, ids: list[int]) -> dict[int, list[sq
 
 def project_roles(db: sqlite3.Connection, ids: list[int], caller: Caller | None) -> dict[int, list[sqlite3.Row]]:
     """Prefer personal memberships over public group overrides and built-in defaults."""
-    if caller and caller.admin:
+    if not ids or (caller and caller.admin):
         return {pid: [] for pid in ids}
     code, group = (1, "GroupNonMember") if caller else (2, "GroupAnonymous")
     builtin = db.execute("SELECT id, builtin, permissions, settings FROM roles WHERE builtin=? LIMIT 2", (code,)).fetchall()
@@ -344,7 +344,7 @@ ISSUE_FIELD_SCOPE = """
     FROM issues i JOIN custom_fields f ON f.type='IssueCustomField'
     WHERE EXISTS (SELECT 1 FROM custom_fields_trackers ct
                   WHERE ct.tracker_id=i.tracker_id AND ct.custom_field_id=f.id)
-      AND (f.is_for_all=1 OR EXISTS (SELECT 1 FROM custom_fields_projects cp
+      AND (f.is_for_all=TRUE OR EXISTS (SELECT 1 FROM custom_fields_projects cp
                                     WHERE cp.project_id=i.project_id AND cp.custom_field_id=f.id))
 """
 
@@ -424,14 +424,14 @@ RELATED = {
     "time_entry_activities": (
         "SELECT p.id, e.id, e.name FROM projects p JOIN enumerations e "
         "ON e.project_id IS NULL OR e.project_id = p.id "
-        "WHERE p.id IN ({ids}) AND e.type = 'TimeEntryActivity' AND e.active = 1 "
+        "WHERE p.id IN ({ids}) AND e.type = 'TimeEntryActivity' AND e.active=TRUE "
         "AND NOT EXISTS (SELECT 1 FROM enumerations override "
         "WHERE override.type = 'TimeEntryActivity' AND override.project_id = p.id "
         "AND override.parent_id = e.id) ORDER BY e.id"
     ),
     "issue_custom_fields": (
         "SELECT p.id, f.id, f.name FROM projects p JOIN custom_fields f "
-        "ON f.is_for_all = 1 OR EXISTS (SELECT 1 FROM custom_fields_projects cf "
+        "ON f.is_for_all=TRUE OR EXISTS (SELECT 1 FROM custom_fields_projects cf "
         "WHERE cf.project_id = p.id AND cf.custom_field_id = f.id) "
         "WHERE p.id IN ({ids}) AND f.type = 'IssueCustomField' ORDER BY f.position"
     ),
@@ -505,7 +505,7 @@ def global_permission(db: sqlite3.Connection, caller: Caller | None, permission:
              WHERE p.status<>9 AND """
     roles = db.execute(sql + "m.user_id=? LIMIT ?", (caller.user["id"], MAX_VALUES + 1)).fetchall()
     if not roles:
-        roles = db.execute(sql + """p.is_public=1 AND m.user_id IN (
+        roles = db.execute(sql + """p.is_public=TRUE AND m.user_id IN (
             SELECT id FROM users WHERE type='GroupNonMember') LIMIT ?""", (MAX_VALUES + 1,)).fetchall()
     if len(roles) > MAX_VALUES:
         raise ValueError("Too many global roles")

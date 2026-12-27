@@ -52,7 +52,7 @@ def direct(pid, raw):
 
 def _membership(ids, exclude, args):
     if not ids:
-        return "1" if exclude else "0"
+        return "TRUE" if exclude else "FALSE"
     args.extend(ids)
     marks = ",".join("?" for _ in ids)
     return f"p.id {'NOT IN' if exclude else 'IN'} ({marks})"

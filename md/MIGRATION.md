@@ -57,8 +57,7 @@ Plugin compatibility requires independent verification.
 
 Use `tools/python_core_import.py` to convert a **trusted offline restore**
 to the standalone SQLite format. PostgreSQL 18 and MySQL 8.4 have been
-exercised with generated Rails fixtures. The running Python application
-still uses SQLite. No server database is updated by this command.
+exercised with generated Rails fixtures. This procedure creates a SQLite copy. No server database is updated by this command.
 
 1. Restore the backup on an isolated server with its matching attachment
    directory. Apply the Rails migrations from this checkout on the disposable
@@ -139,6 +138,62 @@ REDMINE_IMPORT_TEST_READER="$READER" \
 REDMINE_IMPORT_TEST_TEMPLATE="$TEMPLATE" \
 REDMINE_IMPORT_TEST_PYTHON="$VIRTUAL_ENV/bin/python" \
   bin/rails test test/integration/api_test/python_core_import_test.rb
+```
+
+## Direct PostgreSQL and MySQL reads
+
+The standalone core can serve the 39 [public REST paths](#standalone-python-core)
+directly from PostgreSQL 18 or MySQL 8.4. Each GET or HEAD opens a fresh
+repeatable-read transaction. Use this mode with a trusted, plugin-free test
+database at the migrations in this checkout. Keep browser sessions, file
+transfers and application writes on the existing service. A connection or
+schema failure returns 503 without switching to SQLite or Rails. The health
+endpoint only checks the process.
+
+Install the optional drivers alongside the core. Use a canonical absolute
+socket directory owned by the process user with mode 0700. PostgreSQL uses
+the directory on port 5432. For MySQL set the engine to `mysql` and supply
+the full socket filename in that directory. Use local authentication and
+a dedicated account with SELECT on the application tables. Use the public
+schema on PostgreSQL and InnoDB on MySQL. Match Rails and database sessions
+to UTC, including MySQL's `time_zone` setting.
+
+```sh
+python3 -m pip install -r requirements-python-front-controller.txt -r requirements-python-import.txt
+unset REDMINE_PYTHON_CORE_SQLITE_DB
+export REDMINE_PYTHON_CORE_DB_ENGINE=postgresql
+export REDMINE_PYTHON_CORE_DB_SOCKET=/private/redmine/socket
+export REDMINE_PYTHON_CORE_DB_NAME=redmine_test
+export REDMINE_PYTHON_CORE_DB_USER=redmine_reader
+export REDMINE_PYTHON_CORE_PUBLIC_HOST=redmine.example
+export REDMINE_PYTHON_CORE_FILES=/private/redmine/files
+umask 077
+python3 -m uvicorn --app-dir tools python_core:create_app --factory \
+  --uds "$(mktemp -d)/core.sock" --no-proxy-headers --no-access-log --ws none
+```
+
+Enable the REST API in Rails. Mount matching attachment storage read-only
+for attachment detail requests. For authenticated reads, enable each
+resource's credential mode separately and follow the [HTTPS requirements](#authenticated-account-reads).
+Only API key accounting requires an extra grant, UPDATE on the
+`updated_on` column of `tokens`. A valid key can record usage on a denied
+project request. Rendering errors roll the transaction back. Grant no other
+write privileges. Leave browser, download and write modes off.
+
+The adapter checks migration IDs, table types and plugin markers. It stops
+starting queries after five seconds and requests a two-second SELECT timeout.
+It rejects results over 4,096 rows or 8 MiB and text or binary values over
+64 KiB. Test large projects, collations and custom fields separately.
+
+To compare responses with Rails, run the following test alone on each
+disposable, migrated server database ending in `_test`. Configure Rails
+to use the matching local socket and an account that can load fixtures.
+The test commits fixture changes so Python can read them independently.
+The separate reader needs the timestamp grant for this test.
+
+```sh
+REDMINE_SERVER_TEST_PYTHON="$(command -v python3)" REDMINE_SERVER_TEST_READER=redmine_reader \
+  bundle exec rails test test/integration/api_test/python_core_server_test.rb
 ```
 
 ## Standalone Python core

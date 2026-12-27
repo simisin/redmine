@@ -188,8 +188,8 @@ def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict, *, tra
         JOIN issue_statuses s ON s.id IN (target.id, coalesce(?,i.status_id))
         WHERE w.type='WorkflowTransition' AND w.role_id IN ({','.join('?' for _ in role_ids)})
           AND w.tracker_id=coalesce(?,i.tracker_id) AND w.old_status_id=coalesce(?,i.status_id)
-          AND ((w.author=0 AND w.assignee=0) OR (w.author=1 AND i.author_id=actor.id)
-            OR (w.assignee=1 AND (i.assigned_to_id=actor.id OR EXISTS (
+          AND ((w.author=FALSE AND w.assignee=FALSE) OR (w.author=TRUE AND i.author_id=actor.id)
+            OR (w.assignee=TRUE AND (i.assigned_to_id=actor.id OR EXISTS (
                 SELECT 1 FROM groups_users g WHERE g.group_id=i.assigned_to_id AND g.user_id=actor.id))))
         ORDER BY s.position, s.id
     """, (item["id"], access.uid, initial, *role_ids, tracker, initial))
@@ -199,14 +199,14 @@ def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict, *, tra
     constraints = db.execute("""
         SELECT EXISTS (
             SELECT 1 FROM issues d JOIN issue_statuses s ON s.id=d.status_id
-            WHERE d.root_id=i.root_id AND d.lft>i.lft AND d.rgt<i.rgt AND s.is_closed=0
+            WHERE d.root_id=i.root_id AND d.lft>i.lft AND d.rgt<i.rgt AND s.is_closed=FALSE
         ) OR EXISTS (
             SELECT 1 FROM issue_relations r JOIN issues b ON b.id=r.issue_from_id
             JOIN issue_statuses s ON s.id=b.status_id
-            WHERE r.issue_to_id=i.id AND r.relation_type='blocks' AND s.is_closed=0
+            WHERE r.issue_to_id=i.id AND r.relation_type='blocks' AND s.is_closed=FALSE
         ) AS cannot_close, EXISTS (
             SELECT 1 FROM issues a JOIN issue_statuses s ON s.id=a.status_id
-            WHERE a.root_id=i.root_id AND a.lft<i.lft AND a.rgt>i.rgt AND s.is_closed=1
+            WHERE a.root_id=i.root_id AND a.lft<i.lft AND a.rgt>i.rgt AND s.is_closed=TRUE
         ) AS cannot_reopen FROM issues i WHERE i.id=?
     """, (item["id"],)).fetchone()
     for row in rows:
@@ -229,12 +229,12 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
         SELECT d.id, d.journal_id, d.property, d.prop_key, d.old_value, d.value
         FROM journal_details d WHERE d.journal_id IN ({','.join('?' for _ in journal_ids)})
           AND (d.property <> 'cf' OR EXISTS (
-            SELECT 1 FROM custom_fields f WHERE f.id=d.prop_key AND f.type='IssueCustomField'
-              AND (?=1 OR f.visible=1 OR EXISTS (
+            SELECT 1 FROM custom_fields f WHERE CAST(f.id AS CHAR(20))=d.prop_key AND f.type='IssueCustomField'
+              AND (? OR f.visible=TRUE OR EXISTS (
                 SELECT 1 FROM custom_fields_roles cr WHERE cr.custom_field_id=f.id
-                AND cr.role_id IN ({','.join('?' for _ in role_ids)})))))
+                AND cr.role_id IN ({','.join('?' for _ in role_ids) or 'NULL'})))))
           AND (d.property <> 'relation' OR EXISTS (
-            SELECT 1 FROM issues i WHERE i.id=coalesce(d.value,d.old_value) AND {visible}))
+            SELECT 1 FROM issues i WHERE CAST(i.id AS CHAR(20))=coalesce(d.value,d.old_value) AND {visible}))
         ORDER BY d.id
     """, (*journal_ids, access.admin, *role_ids, *args), MAX_VALUES)
     text_fields = set()
@@ -292,7 +292,7 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
         SELECT * FROM (
             SELECT id, user_id, notes, created_on, updated_on, updated_by_id, private_notes{number}
             FROM journals WHERE journalized_type='Issue' AND journalized_id=?
-        ) WHERE private_notes=0 OR ?=1 OR user_id=?
+        ) notes WHERE private_notes=FALSE OR ? OR user_id=?
         ORDER BY created_on, id
     """, (item["id"], can_read_private, access.uid))
     details = _journal_details(db, access, roles, journals, extended_prose=numbered, links=numbered)

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote_to_bytes, urlsplit
 
+from python_core_server import ServerDatabase, configured_database
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
 from python_core_browser import (
@@ -140,7 +141,7 @@ def _accepts(mode: str, header: bytes) -> bool:
 class PythonCore:
     """Serve native reads without a Rails application, private approvals or proxy requests."""
 
-    def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
+    def __init__(self, database: Path | ServerDatabase, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
                  account_write_mode: str = "off", account_email_mode: str = "off", browser_mode: str = "off",
@@ -182,7 +183,10 @@ class PythonCore:
                  project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off",
                  attachment_write_mode: str = "off", download_mode: str = "off", file_write_mode: str = "off",
                  document_attachment_mode: str = "off", news_comment_mode: str = "off"):
-        if not database.is_absolute():
+        if isinstance(database, ServerDatabase):
+            if browser_mode != "off" or download_mode != "off":
+                raise ValueError("Server mode supports REST reads only")
+        elif not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
             not char.isprintable() or char.isspace() or char in "/?#@,\\" for char in public_host
@@ -476,6 +480,15 @@ class PythonCore:
         if [v.lower() for k, v in headers if k == b"host"] != [self.host]:
             return await respond(400)
         path = scope["path"]
+        if isinstance(self.database, ServerDatabase):
+            if path not in HEALTH and path not in CATALOG and not any(pattern.fullmatch(path) for pattern in (
+                PROJECT_PATH, RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
+                USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
+                DOCUMENT_PATH, NEWS_PATH,
+            )):
+                return await respond(404)
+            if method not in ("GET", "HEAD"):
+                return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         binary = UPLOAD_PATH.fullmatch(path) if self.attachment_write_mode != "off" else None
         project = PROJECT_PATH.fullmatch(path)
         action = PROJECT_ACTION_PATH.fullmatch(path) if self.project_write_mode != "off" else None
@@ -1747,7 +1760,7 @@ def create_app() -> PythonCore:
     files = os.environ.get("REDMINE_PYTHON_CORE_FILES")
     key = os.environ.get("REDMINE_PYTHON_CORE_USER_IMPORT_KEY_FILE")
     return PythonCore(
-        database=Path(os.environ["REDMINE_PYTHON_CORE_SQLITE_DB"]),
+        database=configured_database(),
         files=Path(files) if files else None,
         public_host=os.environ["REDMINE_PYTHON_CORE_PUBLIC_HOST"],
         public_scheme=os.environ.get("REDMINE_PYTHON_CORE_PUBLIC_SCHEME"),
