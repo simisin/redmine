@@ -1596,6 +1596,50 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'offline data copy preserves Rails records and supports authenticated attachment downloads' do
+    previous = Attachment.storage_path
+    attachment = nil
+    user = User.generate!
+    role = Role.generate!(:permissions => [:view_files])
+    project = Project.generate!(:enabled_module_names => %w[files])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    Dir.mktmpdir do |directory|
+      root = Pathname.new(directory).realpath
+      input = root.join('input')
+      input.mkdir(0o700)
+      Attachment.storage_path = input.to_s
+      payload = (0...256).to_a.pack('C*')
+      file = mock_file_with_options(:original_filename => '移行.pdf', :size => payload.bytesize, :content => payload)
+      attachment = Attachment.create!(:author => user, :container => project, :file => file)
+      original = attachment.reload.downloads
+      data = run_data_copy(root, attachment, token)
+      assert_equal 1, data['files']
+      assert_equal 1, data['attachments']
+      assert_equal 256, data['bytes']
+      assert_equal attachment.digest, data['download']
+      assert_equal original, attachment.reload.downloads
+      Attachment.storage_path = root.join('copy', 'files').to_s
+      SQLite3::Database.open(root.join('copy', 'redmine.sqlite3').to_s, :readonly => true) do |db|
+        db.results_as_hash = true
+        record = db.get_first_row("SELECT * FROM attachments WHERE id=#{attachment.id}")
+        restored = Attachment.instantiate(record)
+        assert_equal original + 1, restored.downloads
+        assert_equal attachment.filename, restored.filename
+        assert_equal attachment.digest, Digest::SHA256.file(restored.diskfile).hexdigest
+      end
+    ensure
+      Attachment.storage_path = input.to_s
+      attachment&.destroy!
+    end
+  ensure
+    Attachment.storage_path = previous
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'attachment downloads match Rails bytes headers and download counters' do
     https!
     set_tmp_attachments_directory
@@ -9718,6 +9762,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       assert_equal mail.subject, result.fetch('subject')
       assert_equal mail.text_part.decoded.lines.map(&:strip).reject(&:empty?), result.fetch('notice')
     end
+  end
+
+  def run_data_copy(root, attachment, token)
+    database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
+    script = <<~PYTHON
+      import hashlib, json, sqlite3, sys
+      from contextlib import closing
+      from pathlib import Path
+      sys.path.insert(0, sys.argv[1])
+      from python_core_downloads import prepare_download
+      from python_core_migrate import DATABASE, migrate
+
+      root = Path(sys.argv[3])
+      source = root / "backup.sqlite3"
+      output = root / "copy"
+      key = sys.stdin.buffer.read()
+      with closing(sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True)) as live:
+          with closing(sqlite3.connect(source)) as offline:
+              live.backup(offline)
+              offline.execute("PRAGMA journal_mode=DELETE")
+              # The other fixture files do not belong to this temporary attachment directory.
+              offline.execute("DELETE FROM attachments WHERE id<>?", (int(sys.argv[4]),))
+              offline.commit()
+      stats = migrate(source, root / "input", output)
+      if migrate(source, root / "input", output, verify=True) != stats:
+          raise ValueError("Reverification failed")
+      result = prepare_download(output / DATABASE, output / "files", {"id": sys.argv[4], "filename": None},
+                                "GET", (b"x-redmine-api-key", key), [])
+      if result.status != 200:
+          raise ValueError("Download failed")
+      print(json.dumps(dict(stats, download=hashlib.sha256(b"".join(result.chunks)).hexdigest())))
+    PYTHON
+    output, error, status = Open3.capture3(
+      'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
+      root.to_s, attachment.id.to_s, :stdin_data => token.value
+    )
+    assert status.success?, error.lines.last
+    JSON.parse(output)
   end
 
   def assert_download_parity(headers, attachment, browser: false)

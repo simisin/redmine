@@ -6,6 +6,53 @@ The official Redmine 7.0.4 source and GPL-2.0-or-later license are the reference
 
 The final architecture has a Python ASGI application as the public core. A private Ruby/Rails compatibility process remains available for unchanged Ruby plugins, their routes, hooks, Active Record extensions, and views. Routes move to Python only after differential tests cover success, denial, side effects, and plugin extensions. The Ruby process cannot be removed while unchanged Ruby plugins are required. A Python route that cannot preserve plugin behavior remains on the Ruby path until its compatibility bridge passes the same tests.
 
+## Prepare and verify an offline SQLite copy
+
+Use a **trusted, stopped Rails backup** and its matching Redmine attachment
+directory. Keep an independent backup. On a disposable source copy, apply
+the Rails migrations from this checkout, close all writers and finish any
+SQLite checkpoint. Never remove a journal, WAL or shared memory file to
+make this check pass. The command rejects databases with any such sidecar.
+
+Use absolute canonical paths under the application account on POSIX.
+The database parent, attachment root and output parent must be private
+(mode 0700). Use a new output directory outside the web root and outside
+the source directories. Reserve space for the database, its journal and
+all referenced attachments. The output contains the original authentication
+records and private data. Keep it isolated from production and public source.
+
+```sh
+umask 077
+python3 tools/python_core_migrate.py copy "$SOURCE_DB" "$SOURCE_FILES" "$OUTPUT"
+python3 tools/python_core_migrate.py verify "$SOURCE_DB" "$SOURCE_FILES" "$OUTPUT"
+```
+
+Both commands must succeed before use. The output contains
+`redmine.sqlite3`, `files/` and a `READY` file with counts. A copy never
+overwrites an existing directory. Discard interrupted copies and start
+with a fresh path. Keep the output at its original location. Its file
+store is bound to the database path and filesystem identity.
+
+Verification compares the Rails catalog, indexes, constraints, triggers,
+migration versions, typed rows, row identities and sequences. It checks
+database integrity and foreign keys and rereads both sets of referenced
+attachments. Each shared disk file is copied once. A legacy MD5 digest
+is checked against the source bytes and replaced by SHA-256 only on the
+copy. The command adds the Python attachment storage binding and empty
+cleanup and file notification queues. It skips caches and unreferenced
+source files. The current file store requires standard Redmine disk
+names and files up to 64 MiB. Missing files, unsafe links, plugin markers,
+nonempty Active Storage tables and existing standalone tables stop migration.
+
+Run `verify` before the first API request or additional queue setup. Even
+a download can change the database. A successful comparison applies to
+that snapshot only. For an isolated trial, use `$OUTPUT/redmine.sqlite3`
+and `$OUTPUT/files` with the [standalone core](#standalone-python-core).
+Keep outgoing delivery disabled. To roll back the trial, stop Python
+and resume from the unchanged Rails backup. Reconcile any trial writes
+separately. This procedure does not convert PostgreSQL or MySQL databases
+or certify plugin behavior.
+
 ## Standalone Python core
 
 `tools/python_core.py` runs independently of Ruby, Puma and the compatibility front. It serves GET and HEAD for the following paths, each with an explicit `.json` or `.xml` suffix.
