@@ -315,6 +315,114 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct time forms create entries and review bulk changes before deletion' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @time = true
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    issue = Issue.generate!(:project => project, :tracker_id => 1)
+    path = "/issues/#{issue.id}/time_entries"
+    list = "/projects/#{project.identifier}/time_entries"
+    assert_save 200, 'GET', '/time_entries/new'
+    assert_save 200, 'HEAD', "#{list}/new"
+    assert issue_page("#{path}/new").at_css("form[action='#{path}']")
+    data = {'time_entry[activity_id]' => '9', 'time_entry[hours]' => '1:30', 'time_entry[spent_on]' => '2025-01-05'}
+    denied = native([path], @headers.merge('Origin' => 'https://example.org'), :method => 'POST', :payload => data)
+    assert_equal 403, denied.first['status']
+    assert_save 422, 'POST', path, data.merge('time_entry[hours]' => '-1')
+    assert_empty project.time_entries
+    assert_save 302, 'POST', path, data
+    assert_save 302, 'POST', list, data.merge('time_entry[hours]' => '45m')
+    entries = project.time_entries.order(:id)
+    assert_equal [[issue.id, 1.5], [nil, 0.75]], entries.pluck(:issue_id, :hours)
+    ids = entries.ids
+    page = issue_page(list)
+    assert page.at_css('a.open-menu')
+    assert page.at_css('a[href$="/time_entries/new"]')
+    assert_nil page.at_css('a[href*="/imports/"]')
+    selection = ids.to_query('ids')
+    menu = "/time_entries/context_menu?#{selection}"
+    edit = "/time_entries/bulk_edit?#{selection}"
+    revision = form_revision(menu)
+    assert_equal revision, form_revision(edit)
+    change = {'ids[]' => ids, 'revision' => revision, 'time_entry[hours]' => '1:15', 'time_entry[comments]' => 'Review'}
+    update = '/time_entries/bulk_update'
+    assert_save 422, 'POST', update, change.merge('time_entry[hours]' => '-2')
+    assert_equal [1.5, 0.75], entries.pluck(:hours)
+    with_settings(:timelog_max_hours_per_day => '24') do
+      partial = change.merge('time_entry[hours]' => '13')
+      result = native([update], @headers, :method => 'POST', :payload => partial).first
+      assert_equal 422, result['status']
+      assert_includes result['listing'], 'Saved 1 of 2 entries'
+      assert_equal [13.0, 0.75], entries.pluck(:hours)
+    end
+    change['revision'] = form_revision(edit)
+    assert_save 302, 'POST', update, change
+    assert_equal [[1.25, 'Review']] * 2, entries.pluck(:hours, :comments)
+    assert_save 409, 'POST', update, change.merge('time_entry[comments]' => 'Stale')
+    remove = '/time_entries/destroy'
+    confirm = {'ids[]' => ids, 'revision' => form_revision("#{remove}?#{selection}"), 'confirm' => '1'}
+    role = Role.generate!(:permissions => [:view_issues, :view_time_entries])
+    User.add_to_project(user, project, role)
+    user.update_column(:admin, false)
+    assert_save 403, 'POST', path, data
+    assert_save 403, 'POST', remove, confirm
+    assert_equal ['Review', 'Review'], entries.pluck(:comments)
+    user.update_column(:admin, true)
+    assert_save 409, 'POST', remove, confirm.merge('revision' => form_revision(edit))
+    assert_save 302, 'DELETE', remove, confirm
+    assert_empty project.time_entries.reload
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct time forms roll back invalid uploads and replace individual field files' do
+    enable_files
+    user = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    field = TimeEntryCustomField.generate!(:field_format => 'attachment')
+    key = "time_entry[custom_field_values][#{field.id}]"
+    path = '/time_entries'
+    data = {'time_entry[activity_id]' => '9', 'time_entry[project_id]' => project.id.to_s,
+            'time_entry[hours]' => '1', 'upload' => [key, 'receipt.txt', 'First receipt']}
+    before = Dir.glob(File.join(@files, '**', '*')).select {|file| File.file?(file)}
+    root, @files = @files, nil
+    assert_save 403, 'POST', path, data
+    @files = root
+    assert_save 422, 'POST', path, data.merge('time_entry[hours]' => '-1')
+    assert_equal before, Dir.glob(File.join(@files, '**', '*')).select {|file| File.file?(file)}
+    assert_not Attachment.exists?(:author => user)
+    assert_empty project.time_entries
+    assert_save 302, 'POST', path, data
+    entry = project.time_entries.reload.first
+    file = Attachment.find(entry.custom_field_value(field))
+    assert_equal 'First receipt', File.binread(stored_path(file))
+    edit = "/time_entries/#{entry.id}/edit"
+    assert_includes issue_page(edit).text, 'receipt.txt'
+    change = {'ids[]' => [entry.id], 'revision' => form_revision(edit), 'upload' => [key, 'new.txt', 'Updated']}
+    assert_save 302, 'POST', '/time_entries/bulk_update', change
+    assert_not File.exist?(stored_path(file))
+    replacement = Attachment.find(entry.reload.custom_field_value(field))
+    assert_equal 'Updated', File.binread(stored_path(replacement))
+    remove = '/time_entries/destroy'
+    assert_save 302, 'POST', remove, 'ids[]' => [entry.id], 'revision' => form_revision("#{remove}?ids[]=#{entry.id}"),
+                'confirm' => '1'
+    assert_not Attachment.exists?(replacement.id)
+    assert_not File.exist?(stored_path(replacement))
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    field&.destroy!
+    user&.destroy!
+  end
+
   test 'direct time entry attachments follow the saved custom value' do
     enable_files
     user = User.generate!(:language => 'en', :admin => true)
@@ -437,7 +545,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     page = issue_page("/issues/#{issue.id}")
     assert_equal 'create.txt', page.at_css("a[href*='/attachments/download/#{first.id}/']")&.text
     assert page.at_css("a[href='/issues/#{issue.id}/edit']")
-    assert_nil page.at_css("a[href='/issues/#{issue.id}/time_entries/new']")
+    assert page.at_css("a[href='/issues/#{issue.id}/time_entries/new']")
     second = stage_file(user, 'edit.txt', 'Added on update')
     target = "/issues/#{issue.id}.json"
     update = {:issue => {:uploads => [{:token => second.token}], :notes => 'Edited'}}
@@ -2959,10 +3067,16 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                           and not route.endswith((".json", ".xml", ".csv")))
                   selection = route in ("/issues/context_menu", "/issues/context_menu/watchers",
                                         "/issues/bulk_edit", "/issues/bulk_update", "/issues/bulk_delete")
-                  form = form or selection
+                  time_form = re.fullmatch(r"(?:/(?:projects|issues)/[^/]+)?/time_entries(?:/[^.]+)?", route)
+                  form = form or selection or time_form
                   if form and payload is not None and not re.fullmatch(r"/projects/[^/]+/issues(?:/new)?", route):
                       incoming = {"Origin": "https://www.example.com", **headers}
-                      response = await client.request(method, path, headers=incoming, data=payload)
+                      data, files = payload, None
+                      if time_form and "upload" in payload:
+                          data = payload.copy()
+                          field, name, content = data.pop("upload")
+                          files = {field: (name, content.encode(), "text/plain")}
+                      response = await client.request(method, path, headers=incoming, data=data, files=files)
                   elif route.endswith(".xml") and isinstance(payload, str):
                       incoming = {**headers, "Content-Type": "application/xml"}
                       response = await client.request(method, path, headers=incoming, content=payload.encode())
@@ -2995,7 +3109,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                           r"|(?:/projects/[^/]+)?/issues/(?:new|[0-9]+/copy)",
                           route):
                       results[-1]["listing"] = response.text
-                  if selection and response.status_code in (200, 422):
+                  if (selection or time_form) and response.status_code in (200, 422):
                       results[-1]["listing"] = response.text
                   if form and response.status_code == 200:
                       if "/roadmap" in route or route.startswith("/versions/"):

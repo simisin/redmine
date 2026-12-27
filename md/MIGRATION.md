@@ -385,7 +385,7 @@ Changing public queries to private or role visibility clears affected
 project defaults. Reload the editor after a stale revision response (409).
 
 Server lists support GET and HEAD. Issue and time REST writes remain
-independent. Keep browser sessions, time entry forms and imports on Rails. Run the server integration suite with
+independent. Keep browser sessions and imports on Rails. Run the server integration suite with
 `-i /direct_queries/` to check both adapters with restricted accounts.
 
 ### Direct issue pages and forms
@@ -703,6 +703,29 @@ For the disposable integration suite only, set `REDMINE_SERVER_TEST_WORKER`
 to a third account with the removal, cleanup, retry and project mail grants.
 The fixture owner needs permission to create and drop a test constraint
 table. Start with empty queues and a distinct bound root per database.
+
+## Direct time entry forms
+
+On PostgreSQL and MySQL, enable `REDMINE_PYTHON_CORE_TIME_ENTRY_MODE`
+and `REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE` for the same header
+credential. Use the [dedicated writer and file setup](#direct-time-entries-and-file-transfers)
+and forward the original HTTPS Origin. Read access alone keeps lists,
+reports and exports available without the action menu.
+
+Use [Log time](#time-entry-forms-and-reports) from an issue or spent time
+list. The [selection menu](#time-entry-list-and-context-menu) supports
+single and bulk edits, activity changes and confirmed deletion. Reload a
+stale selection after a 409. Check which rows failed after a 422 because
+valid bulk edits can commit separately from invalid rows. Deletion
+requires its own review token and checks permissions again at submission.
+
+For multipart forms, enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE`
+for the same credential and grant `CREATE_TIME_ENTRY_UPLOAD` and
+`UPDATE_TIME_ENTRY_UPLOAD` in addition to the relevant cleanup operations.
+Only individual entries accept uploads to visible attachment fields.
+Reselect files after a validation error. Keep imports and cookie sessions
+on Rails. Run the server suite with `-i /direct_time_forms/` to check both
+adapters against a private test directory.
 
 ## Direct time entries and file transfers
 
