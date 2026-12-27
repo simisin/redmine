@@ -158,7 +158,7 @@ def _work(db, access, pid, board, selected, page, page_size=PAGE_SIZE):
             source += " AND sp.id=?"
             args.append(int(selected))
     else:
-        source += " AND (st.is_closed=0 OR sp.id IS NOT NULL)"
+        source += " AND (st.is_closed=FALSE OR sp.id IS NOT NULL)"
         group = "sp.id"
     totals = wip if board and not selected else dict(db.execute(
         f"SELECT {group},count(*)" + source + f" GROUP BY {group}", args))

@@ -391,6 +391,35 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result.status_code, 404 if mode == "off" else 403)
                 connect.assert_not_called()
 
+    async def test_server_agile_and_issue_editors_check_independent_credentials(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader")
+        with self.assertRaisesRegex(ValueError, "dedicated writer"):
+            PythonCore(config, "redmine.example", agile_write_mode="oauth")
+        key = {"X-Redmine-API-Key": "key"}
+        base = "/projects/demo/issues"
+        for read, edit in (("off", "oauth"), ("oauth", "off"), ("oauth+api-key", "oauth")):
+            app = PythonCore(replace(config, writer="writer"), "redmine.example",
+                             issue_mode=read, issue_update_mode=edit, agile_write_mode=edit,
+                             issue_write_mode="oauth+api-key")
+            with self.subTest(read=read, edit=edit), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for suffix in ("/board", "/backlog.html", "/board/limits", "/sprints/1"):
+                        result = await client.get(base + suffix)
+                        self.assertEqual(result.status_code, 404 if read == "off" else 401)
+                        if read == "oauth":
+                            self.assertEqual((await client.get(base + suffix, headers=key)).status_code, 403)
+                    for method, path in (("GET", base + "/sprints/new"), ("GET", base + "/sprints/1/edit"),
+                                         ("POST", base + "/sprints"), ("PATCH", base + "/sprints/1/close"),
+                                         ("PATCH", base + "/board/limits/2"), ("PATCH", base + "/1/sprint"),
+                                         ("GET", "/issues/1/edit"), ("POST", "/issues/preview?issue_id=1")):
+                        result = await client.request(method, path, headers=key,
+                                                      data=None if method == "GET" else {"revision": "old"})
+                        self.assertEqual(result.status_code, 404 if "off" in (read, edit) else 403, path)
+                    for path in ("/issues/new", "/issues/1/copy", base + "/new", base + "/preview"):
+                        self.assertEqual((await client.get(path, headers=key)).status_code, 404)
+                connect.assert_not_called()
+
     async def test_server_lists_are_read_only_even_with_rest_writes_enabled(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         key = {"X-Redmine-API-Key": "key"}

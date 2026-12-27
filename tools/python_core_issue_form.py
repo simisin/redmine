@@ -77,7 +77,7 @@ def _assignees(db, access, issue, groups, *, lookup=False):
         SELECT DISTINCT u.id, r.settings FROM members m JOIN users u ON u.id=m.user_id
         JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
         WHERE m.project_id=? AND u.status=1 AND (u.type='User' OR (u.type='Group' AND ?))
-          AND r.assignable=1 AND (? OR u.id=?)
+          AND r.assignable=TRUE AND (? OR u.id=?)
     """, (pid, groups, members, access.uid))
     trackers = {settings: tracker_ids(settings) for settings in {row[1] for row in rows}}
     ids = {uid for uid, settings in rows
@@ -102,7 +102,7 @@ def _choices(db, access, issue, fields, settings, lookup):
         fields["status_id"] = {s["id"]: s["name"] for s in item["allowed_statuses"]}
     if "priority_id" in fields:
         fields["priority_id"] = _options(_rows(db, """
-            SELECT id,name FROM enumerations WHERE type='IssuePriority' AND active=1 ORDER BY position,id
+            SELECT id,name FROM enumerations WHERE type='IssuePriority' AND active=TRUE ORDER BY position,id
         """, ()))
     if "category_id" in fields:
         fields["category_id"] = _options(_rows(db, """
