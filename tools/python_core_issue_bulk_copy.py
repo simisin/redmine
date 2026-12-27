@@ -13,7 +13,6 @@ from python_core_issue_new import _issue, check_context, copy_options, creation_
 from python_core_issue_policy import workflow
 from python_core_issue_writes import Creation
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
-from python_core_storage import FileChanges
 from python_core_writes import WriteResponse, identifier, validation_messages
 
 
@@ -83,7 +82,7 @@ def _forest(db, sources, subtasks):
     return forest
 
 
-def bulk_copy(db, path, caller, sources, attrs, options, saving, language, *, session=None):
+def bulk_copy(db, storage, caller, sources, attrs, options, saving, language, *, session=None):
     if "private_notes" in attrs or "status_id" in attrs:
         raise InvalidProjectQuery
     projects, trackers, access = destination_choices(db, caller)
@@ -110,22 +109,21 @@ def bulk_copy(db, path, caller, sources, attrs, options, saving, language, *, se
             destinations[pid], _ = _authorize(db, caller, str(pid), "issue_tracking", "add_issues")
     errors, saved = {}, {}
     now = datetime.now(UTC)
-    with FileChanges(path, None) as storage:
-        for tree in forest:
-            source = tree[0]
-            pid = identifier(attrs.get("project_id", source["project_id"]))
-            params = {key: "1" for key in enabled & copying.OPTIONS}
-            if "copy_watchers" in enabled:
-                params["project_id"] = str(pid)
-            creation = Creation(db, storage, destinations[pid], access, access.roles[pid], settings, params,
-                                now, editor=True)
-            invalid = []
-            created = creation.save_tree(tree, attrs.copy(), invalid, notes=notes)
-            if invalid:
-                errors[source["id"]] = validation_messages(db, access.uid, language, invalid)
-                continue
-            creation.notify(created)
-            saved[created[0].id] = pid
+    for tree in forest:
+        source = tree[0]
+        pid = identifier(attrs.get("project_id", source["project_id"]))
+        params = {key: "1" for key in enabled & copying.OPTIONS}
+        if "copy_watchers" in enabled:
+            params["project_id"] = str(pid)
+        creation = Creation(db, storage, destinations[pid], access, access.roles[pid], settings, params,
+                            now, editor=True)
+        invalid = []
+        created = creation.save_tree(tree, attrs.copy(), invalid, notes=notes)
+        if invalid:
+            errors[source["id"]] = validation_messages(db, access.uid, language, invalid)
+            continue
+        creation.notify(created)
+        saved[created[0].id] = pid
     if errors:
         return failures(len(forest), errors, copying=True)
     if "follow" in enabled and len(saved) == 1:

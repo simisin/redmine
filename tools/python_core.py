@@ -190,7 +190,7 @@ class PythonCore:
             writes = (project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
-                      role_write_mode, workflow_write_mode, query_write_mode, agile_write_mode,
+                      role_write_mode, workflow_write_mode, query_write_mode, agile_write_mode, watcher_mode,
                       user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
@@ -537,6 +537,24 @@ class PythonCore:
                     creating = not collection_post or method == "POST"
                 if creating:
                     issue_form = candidate
+        watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
+        bulk = None
+        journal_diff = JOURNAL_DIFF.fullmatch(path) if session_issues else None
+        quote_form = QUOTE_FORM.fullmatch(path) if session_issues and can_update else None
+        use_actions = session_issues and "menu" in self.browser_actions
+        if use_actions:
+            delete_form = "delete" in self.browser_actions and path == "/issues/bulk_delete"
+            menu_watch = "watch" in self.browser_actions and path == "/issues/context_menu/watchers"
+            if can_update or can_create:
+                bulk = BULK_PATH.fullmatch(path)
+        else:
+            delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
+                           and (path == "/issues/bulk_delete" or not server and path == "/issues" and method == "DELETE"))
+            menu_watch = path == "/issues/context_menu/watchers" and self.watcher_mode != "off"
+            if self.issue_mode != "off" and (self.issue_update_mode != "off" or self.issue_write_mode != "off"):
+                bulk = BULK_PATH.fullmatch(path)
+        menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
+        browser_actions = use_actions and bool(menu or delete_form or bulk)
         use_gantt_preferences = self.browser_gantt_preferences and not header_auth
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if use_gantt_preferences or "off" not in (self.issue_mode, self.preference_write_mode) else None)
@@ -552,6 +570,7 @@ class PythonCore:
         if server and not (project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
+                           or watcher or menu or delete_form or bulk
                            or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
@@ -669,7 +688,6 @@ class PythonCore:
         browser = browser_account or browser_page or home
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
-        watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
         imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
         wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
         browser_time = use_time_session and time_page is not None
@@ -686,23 +704,6 @@ class PythonCore:
             if wiki_edits and editor and editor["format"] and "off" in (self.wiki_mode, self.wiki_write_mode):
                 return await respond(404)
         browser_query = use_query_session and query_form is not None
-        bulk = None
-        journal_diff = JOURNAL_DIFF.fullmatch(path) if session_issues else None
-        quote_form = QUOTE_FORM.fullmatch(path) if session_issues and can_update else None
-        use_actions = session_issues and "menu" in self.browser_actions
-        if use_actions:
-            delete_form = "delete" in self.browser_actions and path == "/issues/bulk_delete"
-            menu_watch = "watch" in self.browser_actions and path == "/issues/context_menu/watchers"
-            if can_update or can_create:
-                bulk = BULK_PATH.fullmatch(path)
-        else:
-            delete_form = (not server and "off" not in (self.issue_mode, self.issue_delete_mode)
-                           and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
-            menu_watch = path == "/issues/context_menu/watchers" and self.watcher_mode != "off"
-            if self.issue_mode != "off" and (self.issue_update_mode != "off" or self.issue_write_mode != "off"):
-                bulk = BULK_PATH.fullmatch(path)
-        menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
-        browser_actions = use_actions and bool(menu or delete_form or bulk)
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
         wiki_admin = WIKI_ADMIN_PATH.fullmatch(path) if use_wiki and self.browser_wiki_admin else None
@@ -966,7 +967,8 @@ class PythonCore:
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
-                      or query_form or agile or issue_form or collection_post or (linked and reader is read_issues)
+                      or query_form or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
+                      or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")
@@ -1539,7 +1541,8 @@ class PythonCore:
                             handler = partial(bulk_delete, self.database, files=storage, session=session)
                         elif bulk:
                             handler = partial(bulk_editor, self.database, bulk, language=language,
-                                              allow_copy=allow_copy, allow_edit=allow_edit, session=session)
+                                              files=storage if server else None, allow_copy=allow_copy,
+                                              allow_edit=allow_edit, session=session)
                         else:
                             if browser_query:
                                 credential = None
@@ -1722,16 +1725,14 @@ class PythonCore:
                                                  bulk_enabled=_accepts(self.issue_update_mode, header),
                                                  delete_enabled=_accepts(self.issue_delete_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),
-                                                 creation_enabled=_accepts(self.issue_write_mode, header),
-                                                 actions_enabled=not server)
+                                                 creation_enabled=_accepts(self.issue_write_mode, header))
                             elif reader is read_calendar:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
-                                                 roadmap_enabled=_accepts(self.roadmap_mode, header), actions_enabled=not server,
+                                                 roadmap_enabled=_accepts(self.roadmap_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header))
                             elif reader is read_gantt:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),
-                                                 actions_enabled=not server,
                                                  preferences_enabled=_accepts(self.preference_write_mode, header))
                             elif reader is read_issue_view:
                                 reader = partial(reader, files=self.files if _accepts(self.download_mode, header) else None,

@@ -1833,7 +1833,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     chart, calendar, global_chart, global_calendar = results.first(4).map do |result|
       assert_equal 'private, no-store', result['cache']
       html = result.fetch('listing')
-      assert_not_includes html, '/issues/context_menu'
+      assert_includes html, '/issues/context_menu'
       assert_not html.include?(hidden.subject)
       Nokogiri::HTML(html)
     end
@@ -1961,7 +1961,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         assert result['signature'].start_with?('25504446')
       else
         page = Nokogiri::HTML(result['listing'])
-        assert_nil page.at_css('a.open-menu, form.batch, button[formaction$="/queries/new"]'), path
+        assert_nil page.at_css('button[formaction$="/queries/new"], button[formaction$="/issues/bulk_edit"]'), path
+        if path.include?('/time_entries')
+          assert_nil page.at_css('a.open-menu, form.batch'), path
+        elsif page.at_css('tr.ticket')
+          assert page.at_css('a.open-menu'), path
+        end
       end
     end
     assert_includes results[-2]['listing'], 'class="group"'
@@ -2238,7 +2243,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     list = issue_page(base)
     assert list.at_css("a[href='#{base}/board']")
     assert list.at_css("a[href='#{base}/backlog']")
-    assert_nil list.at_css('form.batch')
+    assert list.at_css('form.batch[action="/issues/context_menu"]')
     board = issue_page("#{base}/board")
     assert_nil board.at_css("li[data-issue='#{hidden.id}']")
     assert_includes board.at_css('.lane[data-status="2"]').text, 'Project WIP · 0 / 1'
@@ -2421,7 +2426,254 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct selection compares review fields with Rails and separates edit and copy grants' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    log_user('jsmith', 'jsmith')
+    key = Token.create!(:user => User.find(2), :action => 'api')
+    @headers = {'X-Redmine-API-Key' => key.value}
+    query = 'ids[]=2&ids[]=1'
+    path = "/issues/bulk_edit?#{query}"
+    menu = "/issues/context_menu?#{query}&back_url=/issues"
+    @selection_modes = []
+    actions = issue_page(menu)
+    assert actions.at_css('#issue-actions')
+    assert_nil actions.at_css('#issue-actions form, a.delete, a[href*="bulk_edit"]')
+    assert_save 404, 'GET', path
+    assert_save 404, 'GET', "/issues/bulk_delete?#{query}"
+    assert_save 400, 'GET', '/issues/context_menu?ids[]=1&ids[]=1'
+    @selection_modes = %w[ISSUE_UPDATE]
+    assert_save 403, 'GET', "#{path}&copy=1"
+    review = issue_page(path)
+    get path
+    assert_response :success
+    %w[priority_id status_id].each do |field|
+      selector = "select[name='issue[#{field}]'] option"
+      expected = css_select(selector).pluck('value').compact_blank.sort
+      assert_not_empty expected
+      assert_equal expected, review.css(selector).pluck('value').compact_blank.sort
+    end
+    assert issue_page(menu).at_css('a[href^="/issues/bulk_edit"]')
+    @selection_modes = %w[ISSUE_WRITE]
+    assert_save 403, 'GET', path
+    assert_save 200, 'GET', "#{path}&copy=1"
+    assert_save 405, 'GET', '/issues/bulk_update'
+  ensure
+    https!(false)
+    key&.destroy!
+  end
+
+  test 'direct selection rechecks permissions and locks before applying the remaining board capacity' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @selection_modes = %w[ISSUE_UPDATE ISSUE_DELETE]
+    Setting.notified_events = []
+    Setting.webhooks_enabled = '0'
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :add_issue_notes], :issues_visibility => 'default')
+    WorkflowTransition.create!(:role => role, :tracker_id => 1, :old_status_id => 1, :new_status_id => 2)
+    user = User.generate!
+    User.add_to_project(user, project, role)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    first, second = Array.new(2) {Issue.generate!(:project => project, :tracker_id => 1, :status_id => 1)}
+    hidden = Issue.generate!(:project => project, :tracker_id => 1, :status_id => 2, :is_private => true)
+    IssueBoardLimit.create!(:project => project, :issue_status_id => 2, :maximum_issues => 2)
+    query = "ids[]=#{second.id}&ids[]=#{first.id}"
+    path = '/issues/bulk_update'
+    review = "/issues/bulk_edit?#{query}"
+    actions = issue_page("/issues/context_menu?#{query}&back_url=/issues")
+    assert_nil actions.at_css('a.delete')
+    assert actions.at_css("form[action='#{path}'] button[name='issue[status_id]'][value='2']")
+    assert_save 403, 'GET', "/issues/bulk_delete?#{query}"
+    assert_save 403, 'GET', "#{review}&ids[]=#{hidden.id}"
+    assert_save 200, 'POST', '/issues/context_menu', 'ids[]' => [first.id, second.id], 'back_url' => '/issues'
+    assert_save 403, 'GET', "/issues/context_menu?#{query}&ids[]=#{hidden.id}"
+    attrs = selection_fields(issue_page(review)).merge('issue[status_id]' => '2', 'notes' => 'Review complete')
+    assert_save 400, 'POST', path, attrs.except("lock_versions[#{first.id}]")
+    assert_save 409, 'PATCH', path, attrs.merge("lock_versions[#{second.id}]" => '9999')
+    with_busy_writer {assert_save 503, 'POST', path, attrs}
+    role.remove_permission!(:edit_issues)
+    assert_save 403, 'POST', path, attrs
+    assert_equal [1, 1], [first.reload.status_id, second.reload.status_id]
+    role.add_permission!(:edit_issues)
+    result = native([path], @headers, :method => 'POST', :payload => attrs).first
+    assert_equal 422, result['status']
+    assert_includes result.fetch('listing'), 'Saved 1 of 2 issues'
+    assert_equal [2, 1], [first.reload.status_id, second.reload.status_id]
+    assert_equal 'Review complete', first.journals.last.notes
+    assert first.journals.last.details.exists?(:prop_key => 'status_id', :value => '2')
+    assert_not second.journals.exists?(:notes => 'Review complete')
+    assert_save 409, 'POST', path, attrs
+    update = selection_fields(issue_page(review)).merge('issue[priority_id]' => '7')
+    assert_save 302, 'PATCH', path, update
+    assert_equal [7, 7], [first.reload.priority_id, second.reload.priority_id]
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct selection applies watcher permissions to each issue and keeps REST changes idempotent' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @selection_modes = %w[WATCHER]
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :view_members], :issues_visibility => 'default')
+    user, other = Array.new(2) {User.generate!}
+    [user, other].each {|member| User.add_to_project(member, project, role)}
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    tasks = Array.new(2) {Issue.generate!(:project => project, :tracker_id => 1)}
+    ids = tasks.map(&:id)
+    hidden = Issue.generate!(:project => project, :tracker_id => 1, :is_private => true)
+    watchers = Watcher.where(:watchable_type => 'Issue', :watchable_id => ids)
+    path = '/issues/context_menu/watchers'
+    menu = "/issues/context_menu?ids[]=#{ids.first}&ids[]=#{ids.last}"
+    review = issue_page(menu)
+    assert review.at_css("form[action='#{path}'] button[value='watch']")
+    assert_nil review.at_css("button[value='add']")
+    watch = {'ids[]' => ids, 'action' => 'watch'}
+    assert_save 403, 'POST', path, watch.merge('ids[]' => ids + [hidden.id])
+    assert_not watchers.exists?(:user_id => user.id)
+    2.times {assert_save 303, 'POST', path, watch}
+    assert_equal ids, watchers.where(:user => user).order(:watchable_id).pluck(:watchable_id)
+    assert issue_page(menu).at_css("button[value='unwatch']")
+    assert_save 303, 'POST', path, watch.merge('action' => 'unwatch')
+    assert_not watchers.exists?(:user_id => user.id)
+    add = watch.merge('action' => 'add', 'user_id' => other.id)
+    assert_save 403, 'POST', path, add
+    rest = "/issues/#{ids.first}/watchers"
+    assert_save 403, 'POST', "#{rest}.json", :user_id => other.id
+    role.add_permission!(:add_issue_watchers)
+    assert_save 303, 'POST', path, add
+    assert_save 204, 'POST', "#{rest}.json", :user_id => other.id
+    assert_equal 2, watchers.where(:user => other).count
+    remove = "#{rest}/#{other.id}.xml"
+    assert_save 403, 'DELETE', remove
+    role.add_permission!(:delete_issue_watchers)
+    assert_save 204, 'DELETE', remove
+    assert_equal [ids.last], watchers.where(:user => other).pluck(:watchable_id)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    other&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct selection keeps valid copies when one source uses a locked version' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @selection_modes = %w[ISSUE_WRITE]
+    Setting.notified_events = []
+    Setting.webhooks_enabled = '0'
+    user = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    version = Version.create!(:project => project, :name => 'Previous milestone')
+    first = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Available')
+    second = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Locked', :fixed_version => version)
+    version.update!(:status => 'locked')
+    review = "/issues/bulk_edit?ids[]=#{first.id}&ids[]=#{second.id}&copy=1"
+    attrs = selection_fields(issue_page(review)).merge('copy' => '1')
+    path = '/issues/bulk_update'
+    stale = attrs.merge("lock_versions[#{second.id}]" => '9999')
+    assert_save 409, 'POST', path, stale
+    assert_equal 2, project.issues.count
+    result = native([path], @headers, :method => 'POST', :payload => attrs).first
+    assert_equal 422, result['status']
+    assert_includes result.fetch('listing'), "ids%5B%5D=#{second.id}&amp;copy=1"
+    assert_equal [first.subject], project.issues.where.not(:id => [first.id, second.id]).pluck(:subject)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct selection copies a tree once and deletes shared files only after the final review' do
+    enable_files
+    @selection_modes = %w[ISSUE_WRITE ISSUE_UPDATE ISSUE_DELETE]
+    Setting.webhooks_enabled = '0'
+    Setting.copy_attachments_on_issue_copy = 'ask'
+    Setting.link_copied_issue = 'ask'
+    user = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    parent = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Root task')
+    child = Issue.generate!(:project => project, :tracker_id => 1, :parent_issue_id => parent.id, :subject => 'Nested work')
+    file = stage_file(user, 'shared.txt', 'Shared document')
+    assert_save 204, 'PATCH', "/issues/#{parent.id}.json", :issue => {:uploads => [{:token => file.token}]}
+    shared = stored_path(file.reload)
+    query = "ids[]=#{child.id}&ids[]=#{parent.id}"
+    page = issue_page("/projects/#{project.id}/issues")
+    assert_equal %w[menu edit copy delete], page.css('form.batch button[data-action]').pluck('data-action')
+    actions = issue_page("/issues/context_menu?ids[]=#{child.id}&back_url=/issues")
+    assert actions.at_css("a.delete[href^='/issues/bulk_delete']")
+    assert actions.at_css("form[action='/issues/#{child.id}/time_entries.json']")
+    edit = "/issues/bulk_edit?#{query}&copy=1"
+    attrs = selection_fields(issue_page(edit)).merge(
+      'copy' => '1', 'copy_subtasks' => '1', 'copy_attachments' => '1', 'link_copy' => '1', 'follow' => '1'
+    )
+    path = '/issues/bulk_update'
+    @files = nil
+    assert_save 503, 'POST', path, attrs
+    assert_equal 2, project.issues.count
+    @files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    result = native([path], @headers, :method => 'POST', :payload => attrs).first
+    assert_equal 302, result['status']
+    assert_equal 4, project.issues.count
+    duplicate = project.issues.where.not(:id => parent.id).find_by!(:subject => parent.subject)
+    assert_equal "/issues/#{duplicate.id}", result['location']
+    assert_equal [child.subject], duplicate.children.pluck(:subject)
+    assert_equal file.disk_filename, duplicate.attachments.first.disk_filename
+    assert IssueRelation.exists?(:issue_from => parent, :issue_to => duplicate, :relation_type => 'copied_to')
+    delete = '/issues/bulk_delete'
+    review = "#{delete}?#{query}"
+    confirm = {'ids[]' => [child.id, parent.id], 'todo' => 'destroy', 'confirm' => '1'}
+    assert_save 409, 'POST', delete, confirm
+    confirm['revision'] = form_revision(review)
+    assert_save 400, 'POST', delete, confirm.except('confirm')
+    time = TimeEntry.generate!(:issue => child, :project => project, :hours => 2)
+    assert_save 409, 'POST', delete, confirm
+    assert_equal 4, project.issues.count
+    transfer = confirm.merge('todo' => 'reassign', 'revision' => form_revision(review), 'reassign_to_id' => child.id)
+    assert_save 422, 'POST', delete, transfer
+    assert_equal child.id, time.reload.issue_id
+    transfer['reassign_to_id'] = duplicate.id
+    @files = nil
+    assert_save 503, 'POST', delete, transfer
+    assert_equal child.id, time.reload.issue_id
+    assert Attachment.exists?(file.id)
+    @files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    assert_save 302, 'POST', delete, transfer
+    assert_equal duplicate.id, time.reload.issue_id
+    assert_equal 2, project.issues.count
+    assert_not Attachment.exists?(file.id)
+    assert_equal 'Shared document', File.binread(shared)
+    revision = form_revision("#{delete}?ids[]=#{duplicate.id}")
+    assert_save 302, 'POST', delete, confirm.merge('revision' => revision, 'ids[]' => [duplicate.id])
+    assert_empty project.issues.reload
+    assert_not TimeEntry.exists?(time.id)
+    assert_not File.exist?(shared)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
   private
+
+  def selection_fields(page)
+    locks = page.css('form[action="/issues/bulk_update"] input[name^="lock_versions"]').to_h do |input|
+      [input['name'], input['value']]
+    end
+    assert_not_empty locks
+    locks.merge('ids[]' => page.css('form[action="/issues/bulk_update"] input[name="ids[]"]').pluck('value'))
+  end
 
   def issue_page(path)
     result = native([path], @headers).first
@@ -2578,7 +2830,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
-    writing = !@issue_forms && !%w[GET HEAD].include?(method) && !paths.first.to_s.end_with?('/status_by') && @agile != :plan
+    if @selection_modes
+      @selection_modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER') if @selection_modes.any?
+    end
+    writing = !@issue_forms && !@selection_modes && !%w[GET HEAD].include?(method) &&
+              !paths.first.to_s.end_with?('/status_by') && @agile != :plan
     if writing || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
@@ -2700,6 +2957,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                             "/projects/", "/queries", "/my/account",
                                             "/roles", "/workflows", "/trackers", "/issue_statuses"))
                           and not route.endswith((".json", ".xml", ".csv")))
+                  selection = route in ("/issues/context_menu", "/issues/context_menu/watchers",
+                                        "/issues/bulk_edit", "/issues/bulk_update", "/issues/bulk_delete")
+                  form = form or selection
                   if form and payload is not None and not re.fullmatch(r"/projects/[^/]+/issues(?:/new)?", route):
                       incoming = {"Origin": "https://www.example.com", **headers}
                       response = await client.request(method, path, headers=incoming, data=payload)
@@ -2734,6 +2994,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                           r"/projects/[^/]+/issues/(?:board(?:/limits)?|backlog|sprints/[^/]+)|/issues/(?:[0-9]+/edit|preview)"
                           r"|(?:/projects/[^/]+)?/issues/(?:new|[0-9]+/copy)",
                           route):
+                      results[-1]["listing"] = response.text
+                  if selection and response.status_code in (200, 422):
                       results[-1]["listing"] = response.text
                   if form and response.status_code == 200:
                       if "/roadmap" in route or route.startswith("/versions/"):

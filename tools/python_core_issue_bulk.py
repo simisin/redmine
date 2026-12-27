@@ -105,7 +105,7 @@ def _parse(raw, saving, session):
 
 
 def bulk_editor(path, route, method, credential, query, headers, body, *, host, language, allow_copy, allow_edit,
-                session=None):
+                files=None, session=None):
     saving = bool(route["save"])
     submit = method in ("POST", "PATCH")
     if submit:
@@ -117,7 +117,8 @@ def bulk_editor(path, route, method, credential, query, headers, body, *, host, 
     if not (allow_copy if copying else allow_edit):
         raise ProjectUnavailable
     operation = WriteOperation.COPY_ISSUE if copying else WriteOperation.UPDATE_ISSUE
-    with editor_snapshot(path, credential, session, operation if saving else None) as (db, caller):
+    with (FileChanges(path, files) as storage,
+          editor_snapshot(path, credential, session, operation if saving else None) as (db, caller)):
         sources = [issue_source(db, caller, iid, copying=copying) for iid in ids]
         if not copying and not all(editable(access, issue) for _, access, issue in sources):
             raise ProjectUnavailable
@@ -125,7 +126,7 @@ def bulk_editor(path, route, method, credential, query, headers, body, *, host, 
             return WriteResponse(409)
         sources.sort(key=lambda s: (s[2]["root_id"] or 0, s[2]["lft"] or 0, s[2]["id"]))
         if copying:
-            return bulk_copy(db, path, caller, sources, attrs, options, saving, language, session=session)
+            return bulk_copy(db, storage, caller, sources, attrs, options, saving, language, session=session)
         if not saving or not attrs:
             return form(db, sources, attrs, empty=saving, session=session)
 
@@ -133,20 +134,19 @@ def bulk_editor(path, route, method, credential, query, headers, body, *, host, 
         # parent rollups, duplicate closures and remaining board capacity in later edits.
         errors = {}
         projects = set()
-        with FileChanges(path, None) as storage:
-            for _, _, original in sources:
-                iid = original["id"]
-                project, access, issue = issue_source(db, caller, iid)
-                if not editable(access, issue):
-                    raise ProjectUnavailable
-                changes = dict(attrs, lock_version=issue["lock_version"])
-                result = apply_update(db, storage, caller, project, access, issue, changes,
-                                      language, "json", editor=True, bulk=True)
-                if result.status == 422:
-                    errors[iid] = json.loads(result.body)["errors"]
-                elif result.status != 204:
-                    raise ValueError("Unexpected bulk update result")
-                projects.add(project["id"])
+        for _, _, original in sources:
+            iid = original["id"]
+            project, access, issue = issue_source(db, caller, iid)
+            if not editable(access, issue):
+                raise ProjectUnavailable
+            changes = dict(attrs, lock_version=issue["lock_version"])
+            result = apply_update(db, storage, caller, project, access, issue, changes,
+                                  language, "json", editor=True, bulk=True)
+            if result.status == 422:
+                errors[iid] = json.loads(result.body)["errors"]
+            elif result.status != 204:
+                raise ValueError("Unexpected bulk update result")
+            projects.add(project["id"])
         if errors:
             return failures(len(ids), errors)
         destination = f"/projects/{projects.pop()}/issues" if len(projects) == 1 else "/issues"
