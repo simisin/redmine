@@ -2062,7 +2062,220 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct agile boards and backlogs match Rails card order and sprint filters' do
+    https!
+    log_user('jsmith', 'jsmith')
+    sprint = ProjectSprint.create!(:project_id => 1, :name => 'Server sprint',
+                                   :starts_on => Date.current, :ends_on => Date.current + 7)
+    IssueSprintAssignment.create!(:issue_id => 1, :project_sprint => sprint)
+    key = Token.create!(:user => User.find(2), :action => 'api')
+    base = '/projects/ecookbook/issues'
+    paths = ['board', 'board?sprint=unassigned', "board?sprint=#{sprint.id}", 'backlog'].map {|part| "#{base}/#{part}"}
+    results = native(paths, {'X-Redmine-API-Key' => key.value})
+    paths.zip(results).each do |path, result|
+      get path
+      assert_response :success
+      assert_equal 200, result['status'], path
+      assert_equal 'private, no-store', result['cache']
+      page = Nokogiri::HTML(result.fetch('listing'))
+      assert_nil page.at_css('form[method="post"], a[href$="/edit"]')
+      if path.end_with?('/backlog')
+        links = css_select('a.scrum-backlog-issue-link')
+      else
+        links = css_select('.issue-board-card a')
+        columns = css_select('.issue-board-column').map {|node| node['aria-labelledby'].split('-').last}
+        assert_equal columns, page.css('.lane').pluck('data-status')
+      end
+      assert_equal links.map {|a| a['href'].split('/').last}, page.css('li[data-issue]').pluck('data-issue'), path
+    end
+  ensure
+    https!(false)
+    sprint&.destroy!
+    key&.destroy!
+  end
+
+  test 'direct agile sprint lifecycle protects revisions and records atomic history' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @agile = :plan
+    user = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    base = "/projects/#{project.id}/issues"
+    path = "#{base}/sprints"
+    fields = {'project_sprint[name]' => 'Release plan', 'project_sprint[starts_on]' => '2027-01-02',
+              'project_sprint[ends_on]' => '2027-01-09'}
+    assert_save 200, 'GET', "#{path}/new"
+    assert_save 422, 'POST', path, fields.merge('project_sprint[ends_on]' => '2027-01-01')
+    with_busy_writer {assert_save 503, 'POST', path, fields}
+    assert_not ProjectSprint.exists?(:project => project)
+    assert_save 302, 'POST', path, fields
+    assert_save 422, 'POST', path, fields.merge('project_sprint[name]' => 'RELEASE PLAN')
+    sprint = ProjectSprint.find_by!(:project => project)
+    assert_equal 'planned', sprint.state
+    assert_equal Date.new(2027, 1, 9), sprint.ends_on
+    url = "#{path}/#{sprint.id}"
+    stale = form_revision("#{url}/edit")
+    edit = fields.merge('_method' => 'patch', 'revision' => stale, 'project_sprint[name]' => 'Revised plan')
+    assert_save 302, 'POST', url, edit
+    assert_save 409, 'POST', url, edit
+    assert_equal 'Revised plan', sprint.reload.name
+    revision = form_revision(url)
+    params = {'_method' => 'patch', 'revision' => revision}
+    failed = native(["#{url}/start"], @headers, :method => 'POST', :payload => params, :fail_event => true)
+    assert_equal 503, failed.first['status']
+    assert_equal 'planned', sprint.reload.state
+    assert_equal revision, form_revision(url)
+    assert_save 302, 'POST', "#{url}/start", params
+    assert_save 409, 'PATCH', "#{url}/start", 'revision' => form_revision(url)
+    assert_equal 'active', sprint.reload.state
+    assert_save 302, 'PATCH', "#{url}/close", 'revision' => form_revision(url)
+    assert_equal 'closed', sprint.reload.state
+    assert_save 403, 'GET', "#{url}/edit"
+    assert_save 302, 'PATCH', "#{url}/reopen", 'revision' => form_revision(url)
+    assert_equal 'active', sprint.reload.state
+    events = sprint.project_sprint_events.order(:id).to_a
+    assert_equal %w[created edited started closed reopened], events.map(&:event_type)
+    assert events.all? {|event| event.actor_id == user.id && event.actor_login == user.login}
+    assert_equal ['Release plan', 'Revised plan'], events[1].recorded_changes['name']
+    assert_equal ['closed', 'active'], events.last.recorded_changes['state']
+    history = Nokogiri::HTML(native([url], @headers).first.fetch('listing'))
+    assert_equal events.reverse.map {|event| event.event_type.capitalize}, history.css('ol h3').map(&:text)
+    assert_includes history.text, 'Release plan → Revised plan'
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct agile assignments enforce membership and sprint scope and reject stale changes' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @agile = :plan
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues], :issues_visibility => 'default')
+    user = User.generate!
+    User.add_to_project(user, project, role)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    issue = Issue.generate!(:project => project, :subject => 'Public card')
+    hidden = Issue.generate!(:project => project, :subject => 'Private card', :is_private => true)
+    states = %w[planned active closed planned]
+    first, second, closed, foreign = [project, project, project, Project.find(1)].each_with_index.map do |owner, index|
+      ProjectSprint.create!(:project => owner, :name => "Delivery #{index}", :starts_on => Date.current,
+                            :ends_on => Date.current + 7, :state => states[index])
+    end
+    base = "/projects/#{project.id}/issues"
+    path = "#{base}/#{issue.id}/sprint"
+    attrs = {'project_sprint_id' => first.id.to_s}
+    assert_save 403, 'PATCH', path, attrs
+    role.add_permission!(:edit_issues)
+    assert_save 403, 'GET', "#{base}/board/limits"
+    assert_save 403, 'GET', "#{base}/sprints/#{first.id}"
+    assert_save 404, 'PATCH', "#{base}/#{hidden.id}/sprint", attrs
+    assert_save 404, 'PATCH', path, 'project_sprint_id' => foreign.id.to_s
+    assert_save 403, 'PATCH', path, 'project_sprint_id' => closed.id.to_s
+    assert_save 404, 'GET', "#{base}/board?sprint=#{foreign.id}"
+    assert_save 404, 'GET', "/issues/#{issue.id}/edit"
+    backlog = agile_page("#{base}/backlog")
+    assert_nil backlog.at_css("li[data-issue='#{hidden.id}']")
+    assert_nil backlog.at_css("option[value='#{closed.id}']")
+    token = backlog.at_css("form[action='#{path}'] input[name=revision]")['value']
+    form = attrs.merge('_method' => 'patch', 'revision' => token)
+    assert_save 302, 'POST', path, form
+    assert_save 409, 'POST', path, form
+    assignment = IssueSprintAssignment.find_by!(:issue => issue)
+    assert_equal first.id, assignment.project_sprint_id
+    assert_save 302, 'PATCH', path, 'project_sprint_id' => second.id.to_s
+    assert_equal second.id, assignment.reload.project_sprint_id
+    board = agile_page("#{base}/board?sprint=#{second.id}")
+    assert_equal [issue.id.to_s], board.css('li.card').pluck('data-issue')
+    assert_nil board.at_css("a[href='/issues/#{issue.id}/edit']")
+    second.update!(:state => 'closed')
+    assert_save 403, 'PATCH', path, 'project_sprint_id' => ''
+    second.update!(:state => 'active')
+    assert_save 302, 'PATCH', path, 'project_sprint_id' => ''
+    assert_not IssueSprintAssignment.exists?(:issue => issue)
+  ensure
+    https!(false)
+    foreign&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct agile WIP includes hidden work across card edits and ordinary REST updates' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @agile = :edit
+    Setting.notified_events = []
+    Setting.webhooks_enabled = '0'
+    Setting.text_formatting = 'none'
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :edit_project], :issues_visibility => 'default')
+    WorkflowTransition.create!(:role => role, :tracker_id => 1, :old_status_id => 1, :new_status_id => 2)
+    user = User.generate!
+    User.add_to_project(user, project, role)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    task = Issue.generate!(:project => project, :status_id => 1, :tracker_id => 1, :subject => 'Board task')
+    hidden = Issue.generate!(:project => project, :status_id => 2, :is_private => true, :subject => 'Hidden item')
+    base = "/projects/#{project.id}/issues"
+    limits = "#{base}/board/limits"
+    target = "#{limits}/2"
+    assert_save 422, 'PATCH', target, 'maximum_issues' => '10001'
+    token = agile_page(limits).at_css("form[action='#{target}'] input[name=revision]")['value']
+    form = {'maximum_issues' => '1', '_method' => 'patch', 'revision' => token}
+    assert_save 302, 'POST', target, form
+    assert_save 409, 'POST', target, form
+    limit = IssueBoardLimit.find_by!(:project => project, :issue_status_id => 2)
+    assert_equal 1, limit.maximum_issues
+    list = agile_page(base)
+    assert list.at_css("a[href='#{base}/board']")
+    assert list.at_css("a[href='#{base}/backlog']")
+    assert_nil list.at_css('form.batch')
+    board = agile_page("#{base}/board")
+    assert_nil board.at_css("li[data-issue='#{hidden.id}']")
+    assert_includes board.at_css('.lane[data-status="2"]').text, 'Project WIP · 0 / 1'
+    edit = "/issues/#{task.id}/edit"
+    assert board.at_css("a[href='#{edit}']")
+    editor = agile_page(edit)
+    assert_equal %w[1 2], editor.css('#issue_status_id option').pluck('value')
+    lock = editor.at_css('#issue_lock_version')['value']
+    assert_equal task.lock_version.to_s, lock
+    assert_save 200, 'POST', "/issues/preview?issue_id=#{task.id}", :text => 'Preview this change'
+    assert_save 403, 'POST', edit, :issue => {:status_id => 5, :lock_version => lock}
+    attrs = {:issue => {:status_id => 2, :lock_version => lock}}
+    assert_save 422, 'POST', edit, attrs
+    assert_save 422, 'PATCH', "/issues/#{task.id}.json", attrs
+    assert_equal 1, task.reload.status_id
+    assert_equal lock, task.lock_version.to_s
+    assert_save 302, 'PATCH', target, 'maximum_issues' => '2'
+    assert_equal 2, limit.reload.maximum_issues
+    assert_save 204, 'POST', edit, attrs
+    assert_save 409, 'POST', edit, attrs
+    assert_equal 2, task.reload.status_id
+    assert_equal lock.to_i + 1, task.lock_version
+    assert task.journals.last.details.exists?(:property => 'attr', :prop_key => 'status_id', :value => '2')
+    assert agile_page("#{base}/board").at_css(".lane[data-status='2'] li[data-issue='#{task.id}']")
+    assert_save 302, 'PATCH', target, 'maximum_issues' => ''
+    assert_not IssueBoardLimit.exists?(limit.id)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   private
+
+  def agile_page(path)
+    result = native([path], @headers).first
+    assert_equal 200, result['status'], path
+    assert_equal 'private, no-store', result['cache']
+    Nokogiri::HTML(result.fetch('listing'))
+  end
 
   def form_revision(path)
     result = native([path], @headers).first
@@ -2137,7 +2350,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_empty errors, errors.join("\n")
   end
 
-  def native(paths, headers={}, fail_render: false, method: 'GET', payload: nil)
+  def native(paths, headers={}, fail_render: false, fail_event: false, method: 'GET', payload: nil)
     options = @config.configuration_hash
     postgres = @config.adapter == 'postgresql'
     settings = {
@@ -2160,6 +2373,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
     if @remove
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+    end
+    if @agile
+      settings['REDMINE_PYTHON_CORE_AGILE_WRITE_MODE'] = 'oauth+api-key'
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
+      settings['REDMINE_PYTHON_CORE_ISSUE_UPDATE_MODE'] = 'oauth+api-key' if @agile == :edit
     end
     if @queries
       modes = %w[QUERY TIME_ENTRY]
@@ -2203,7 +2421,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
-    writing = method != 'GET' && !paths.first.to_s.end_with?('/status_by')
+    writing = method != 'GET' && !paths.first.to_s.end_with?('/status_by') && @agile != :plan
     if writing || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
@@ -2215,7 +2433,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
     output, error, status = Open3.capture3(
       settings, ENV.fetch('REDMINE_SERVER_TEST_PYTHON'), '-I', '-B', '-c', script, Rails.root.join('tools').to_s,
-      :stdin_data => JSON.generate([paths, headers, fail_render, method, payload])
+      :stdin_data => JSON.generate([paths, headers, fail_render, fail_event, method, payload])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)
@@ -2229,7 +2447,17 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       from python_core import create_app
 
       async def run():
-          paths, headers, fail_render, method, payload = json.load(sys.stdin)
+          paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if fail_event:
+              from python_core_server import Writer
+              execute = Writer.execute
+
+              def interrupt(self, sql, args=()):
+                  if sql.startswith("INSERT INTO project_sprint_events"):
+                      raise ValueError("Simulated event write failure")
+                  return execute(self, sql, args)
+
+              Writer.execute = interrupt
           if fail_render:
               import python_catalog
               python_catalog.MAX_BODY = 1
@@ -2337,6 +2565,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                           results[-1]["signature"] = response.content[:8].hex()
                       else:
                           results[-1]["listing"] = response.text
+                  if response.status_code == 200 and re.fullmatch(
+                          r"/projects/[^/]+/issues/(?:board(?:/limits)?|backlog|sprints/[^/]+)|/issues/(?:[0-9]+/edit|preview)",
+                          route):
+                      results[-1]["listing"] = response.text
                   if form and response.status_code == 200:
                       if "/roadmap" in route or route.startswith("/versions/"):
                           spent = re.search(r"<p>([0-9.]+) h spent</p>", response.text)

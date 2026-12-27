@@ -222,7 +222,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     for changes, caption in ((False, "Issues Atom"), (True, "Changes Atom")):
         url = atom.feed_path(pid, params, changes)
         parts.append(f'<a href="{escape(url)}" type="application/atom+xml">{caption}</a>')
-    if pid and actions_enabled and (not session or session.agile):
+    if pid and (not session or session.agile):
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     schedules = session.schedules if session else "author_id" not in params
     if schedules and not report_filters and ("query_id" not in params or queries_enabled):

@@ -389,6 +389,33 @@ independent. Keep browser sessions, detail pages, bulk actions, imports
 and entry forms on Rails. Run the server integration suite with
 `-i /direct_queries/` to check both adapters with restricted accounts.
 
+### Direct Kanban and Scrum
+
+On an exclusive, plugin-free PostgreSQL or MySQL copy, use the
+[server connection](#direct-postgresql-and-mysql-reads) with HTTPS header
+credentials. Set each required switch after `REDMINE_PYTHON_CORE_` to
+`oauth` or `oauth+api-key`. All default to `off`.
+
+- Enable `ISSUE_MODE` for [boards and backlogs](#standalone-kanban-and-scrum).
+  Project editors can also read sprint history and WIP limits.
+- Add `AGILE_WRITE_MODE` for sprint planning, assignments and limits.
+  Grant the [dedicated writer](#direct-project-and-issue-writes) the operations
+  `CREATE_SPRINT`, `EDIT_SPRINT`, `TRANSITION_SPRINT`, `ASSIGN_SPRINT` and
+  `SET_BOARD_LIMIT`. Include PostgreSQL sequence usage for inserted rows.
+  Send URL-encoded forms with the original HTTPS Origin. POST new sprints.
+  For existing records, POST with `_method=patch` and the form revision,
+  or PATCH directly. Include the revision on PATCH to reject stale changes.
+- Enable `ISSUE_UPDATE_MODE` independently for card edits. GET
+  `/issues/:id/edit` and POST changes with the displayed `lock_version`.
+  Use `POST /issues/preview?issue_id=:id` for previews. Apply the same
+  workflow permissions, writer grants and delivery queues as REST issue
+  updates. Hidden issues count toward the project limit.
+
+The same credential must pass the read and applicable write checks.
+Keep browser sessions, new and copy forms, bulk actions and imports on
+Rails. Run the server suite with `-i /direct_agile/` on each adapter to
+compare card order, persisted history, stale writes and WIP enforcement.
+
 ## Direct role and workflow administration
 
 Use the [dedicated writer setup](#direct-project-and-issue-writes) on an
@@ -2908,7 +2935,7 @@ Gantt query control rule: keep each collapsible Filters and Options legend's nat
 
 ### Standalone Kanban and Scrum
 
-With the standalone SQLite issue reader enabled, open `/projects/:project_id/issues/board` or
+With authenticated issue reads enabled, open `/projects/:project_id/issues/board` or
 `/projects/:project_id/issues/backlog`. Both pages apply issue visibility before counting
 or paging (up to 100 cards per page, fewer for large sprint menus). Filter the board by
 sprint or unassigned work. WIP counts

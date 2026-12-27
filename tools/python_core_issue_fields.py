@@ -52,7 +52,7 @@ def field_choices(db, access, pid, field):
 
 def _definitions(db, pid, tid):
     return _rows(db, f"""
-        SELECT id,name,field_format,visible,is_required,multiple,default_value,regexp,format_store,possible_values
+        SELECT id,name,field_format,visible,is_required,multiple,default_value,custom_fields.regexp,format_store,possible_values
         FROM custom_fields WHERE type='IssueCustomField' {ISSUE_CUSTOM_SCOPE} ORDER BY position,id
     """, (pid, tid))
 
@@ -70,7 +70,7 @@ def custom_controls(db, access, issue, source_access, source, rules, *, creating
     grants = defaultdict(set)
     for fid, role in _rows(db, """
         SELECT r.custom_field_id,r.role_id FROM custom_fields_roles r JOIN custom_fields f ON f.id=r.custom_field_id
-        WHERE f.visible=0 AND f.type='IssueCustomField'
+        WHERE f.visible=FALSE AND f.type='IssueCustomField'
     """, (), MAX_VALUES):
         grants[fid].add(role)
     stored = defaultdict(list)

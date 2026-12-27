@@ -190,7 +190,7 @@ class PythonCore:
             writes = (project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
-                      role_write_mode, workflow_write_mode, query_write_mode,
+                      role_write_mode, workflow_write_mode, query_write_mode, agile_write_mode,
                       user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
@@ -518,6 +518,11 @@ class PythonCore:
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
+        use_session = not header_auth and self.browser_agile_mode != "off"
+        agile = AGILE.fullmatch(path) if use_session or self.issue_mode != "off" else None
+        session_issues = self.browser_issues and not header_auth
+        can_update = "update" in self.browser_writes if session_issues else self.issue_update_mode != "off"
+        issue_form = ISSUE_EDITOR_PATH.fullmatch(path) if can_update and (session_issues or self.issue_mode != "off") else None
         use_gantt_preferences = self.browser_gantt_preferences and not header_auth
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if use_gantt_preferences or "off" not in (self.issue_mode, self.preference_write_mode) else None)
@@ -532,7 +537,7 @@ class PythonCore:
             return await respond(404)
         if server and not (project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
-                           or role_page or workflow_page or roadmap or gantt_save or query_form or time_page
+                           or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
                            or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
@@ -637,8 +642,6 @@ class PythonCore:
         browser_settings = use_settings and settings
         browser_members = use_members and member_page
         browser_gantt_save = gantt_save if use_gantt_preferences else None
-        use_session = not header_auth and self.browser_agile_mode != "off"
-        agile = AGILE.fullmatch(path) if use_session or self.issue_mode != "off" else None
         browser_agile = agile if use_session else None
         admin_page = (settings or deletion or management or directory or overview or activity or personal or gantt_save or agile
                       or forum or content or file_page or roadmap
@@ -669,10 +672,8 @@ class PythonCore:
             if wiki_edits and editor and editor["format"] and "off" in (self.wiki_mode, self.wiki_write_mode):
                 return await respond(404)
         browser_query = use_query_session and query_form is not None
-        issue_form = bulk = None
+        bulk = None
         creating = False
-        session_issues = self.browser_issues and not header_auth
-        can_update = "update" in self.browser_writes if session_issues else self.issue_update_mode != "off"
         journal_diff = JOURNAL_DIFF.fullmatch(path) if session_issues else None
         quote_form = QUOTE_FORM.fullmatch(path) if session_issues and can_update else None
         can_create = "create" in self.browser_writes if session_issues else self.issue_write_mode != "off"
@@ -692,9 +693,7 @@ class PythonCore:
         browser_actions = use_actions and bool(menu or delete_form or bulk)
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
-        if session_issues or self.issue_mode != "off":
-            if can_update:
-                issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
+        if not server and (session_issues or self.issue_mode != "off"):
             if not delete_form and can_create and (not issue_form or issue_form["preview"]):
                 candidate = ISSUE_NEW_PATH.fullmatch(path)
                 if candidate and (not candidate["preview"] or
@@ -966,7 +965,7 @@ class PythonCore:
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
-                      or query_form or (linked and reader is read_issues)
+                      or query_form or agile or issue_form or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")
@@ -1060,7 +1059,8 @@ class PythonCore:
                 elif directory:
                     mode = self.directory_mode
                 elif agile:
-                    if method not in ("GET", "HEAD") and not _accepts(self.agile_write_mode, header):
+                    requires_write = method not in ("GET", "HEAD") or agile["new"] or agile["action"] == "edit"
+                    if requires_write and not _accepts(self.agile_write_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
                 elif gantt_save:
