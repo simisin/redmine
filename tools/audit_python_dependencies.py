@@ -46,6 +46,7 @@ def inventory(report):
 def main():
     command = [sys.executable, "-m", "pip_audit", "--strict", "--format", "json",
                "--requirement", "requirements-python-front-controller.txt",
+               "--requirement", "requirements-python-import.txt",
                "--requirement", "requirements-python-wiki.txt"]
     previous = None
     for _ in range(2):

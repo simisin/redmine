@@ -50,8 +50,96 @@ that snapshot only. For an isolated trial, use `$OUTPUT/redmine.sqlite3`
 and `$OUTPUT/files` with the [standalone core](#standalone-python-core).
 Keep outgoing delivery disabled. To roll back the trial, stop Python
 and resume from the unchanged Rails backup. Reconcile any trial writes
-separately. This procedure does not convert PostgreSQL or MySQL databases
-or certify plugin behavior.
+separately. Use the separate importer below for PostgreSQL and MySQL.
+Plugin compatibility requires independent verification.
+
+## Import PostgreSQL and MySQL backups
+
+Use `tools/python_core_import.py` to convert a **trusted offline restore**
+to the standalone SQLite format. PostgreSQL 18 and MySQL 8.4 have been
+exercised with generated Rails fixtures. The running Python application
+still uses SQLite. No server database is updated by this command.
+
+1. Restore the backup on an isolated server with its matching attachment
+   directory. Apply the Rails migrations from this checkout on the disposable
+   restore. Freeze all writers, jobs, sequence users and schema changes until
+   verification finishes. Keep an independent backup. Use a dedicated
+   application database with no plugins. Keep the original server offline.
+2. Create a fresh, private SQLite template with the same checkout using
+   `bin/rails db:migrate` in a separate disposable environment configured
+   for SQLite. Start without a schema dump from another adapter. Close
+   the database and checkpoint it. The importer uses the template's schema,
+   indexes and triggers. No template rows or server-specific SQL objects
+   are copied. Review custom constraints, indexes, collations and triggers
+   separately before attempting any cutover.
+3. Follow the [private path and attachment rules](#prepare-and-verify-an-offline-sqlite-copy).
+   Allow space for both a temporary conversion database and a complete
+   output copy. Use the same application account for the private socket
+   directory and the import. Use a local server with no other clients.
+   PostgreSQL uses the socket **directory** on port 5432 and the public
+   schema. MySQL uses the socket **file** and requires InnoDB with a
+   unit auto-increment step and offset.
+4. Install the optional drivers using
+   `python3 -m pip install -r requirements-python-import.txt`.
+   Psycopg requires a local libpq installation. Grant the reader visibility
+   of the entire schema and read access to every table and PostgreSQL
+   sequence. Clear unrelated database connection environment overrides.
+   Use local socket authentication or supply a single password line through
+   standard input with `--password-stdin`. Never put a password in arguments.
+
+For PostgreSQL, run both commands with the same restored source.
+
+```sh
+umask 077
+for action in copy verify
+do
+  python3 tools/python_core_import.py "$action" postgresql \
+    "$TEMPLATE" "$SOURCE_FILES" "$OUTPUT" --socket "$PG_SOCKET_DIR" \
+    --database "$DATABASE" --user "$READER" || exit 1
+done
+```
+
+For MySQL, use a fresh output path and the local socket file.
+
+```sh
+umask 077
+for action in copy verify
+do
+  python3 tools/python_core_import.py "$action" mysql \
+    "$TEMPLATE" "$SOURCE_FILES" "$OUTPUT" --socket "$MYSQL_SOCKET" \
+    --database "$DATABASE" --user "$READER" || exit 1
+done
+```
+
+Each invocation reads a new repeatable, read-only snapshot. It checks
+table and column names, compatible types, primary keys, Rails migrations,
+constraints on the SQLite copy and sequence positions. It reads each server
+row twice to check converted values, including duplicate join rows, binary
+Wiki history, dates, UTC timestamps and booleans. Source sequence counters
+must be valid and cannot lag behind the highest ID. PostgreSQL requires
+standard noncycling unit-step sequences with a cache of one. Server
+sequences are outside transactional snapshot guarantees, so a running
+source is unsafe even with repeatable reads.
+
+The final SQLite copy uses the same independent row and file checks as
+the offline SQLite procedure. Its table and row counts include SQLite's
+sequence table. Verify before starting the application. Keep delivery
+disabled during trials. To roll back, stop the trial application and
+resume from the original server backup after reconciling any trial writes.
+
+For a local regression test, prepare a **disposable** Rails test database
+ending in `_test` on each server with socket authentication. Use the matching
+test configuration and an isolated SQLite template. This test loads fixtures,
+replaces test attachment records with a generated binary attachment, imports
+the committed rows, downloads the file with an API key and checks that
+verification detects the resulting write. Run this test alone.
+
+```sh
+REDMINE_IMPORT_TEST_READER="$READER" \
+REDMINE_IMPORT_TEST_TEMPLATE="$TEMPLATE" \
+REDMINE_IMPORT_TEST_PYTHON="$VIRTUAL_ENV/bin/python" \
+  bin/rails test test/integration/api_test/python_core_import_test.rb
+```
 
 ## Standalone Python core
 

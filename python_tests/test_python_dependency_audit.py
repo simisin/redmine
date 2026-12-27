@@ -53,6 +53,7 @@ class DependencyAuditTest(unittest.TestCase):
             self.assertEqual(len(reports), run.call_count)
             for call in run.call_args_list:
                 self.assertIn("--strict", call.args[0])
+                self.assertIn("requirements-python-import.txt", call.args[0])
                 self.assertNotIn("--ignore-vuln", call.args[0])
             return result
 
