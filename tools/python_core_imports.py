@@ -18,6 +18,7 @@ from python_core_issue_form import destination_choices
 from python_core_issue_import import IssueChoices, import_issues
 from python_core_issue_rows import IssueRows
 from python_core_issues import project_access
+from python_core_server import Writer
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
 from python_core_time_form import log_projects
 from python_core_time_html import _hidden, _home, _select, page
@@ -131,14 +132,21 @@ def _encode(settings):
 
 def cancel_staged(db, uid, now, *, kind=None):
     """Retire only standalone uploads. Rails stores files under 32-character names."""
+    # Match the standalone marker and lowercase token exactly on every collation.
+    engine = db.engine if isinstance(db, Writer) else "sqlite"
+    model_column = "CAST(type AS BINARY)" if engine == "mysql" else "type"
+    match = {
+        "sqlite": "instr(settings, ?)=1 AND filename NOT GLOB '*[^0-9a-f]*'",
+        "postgresql": "strpos(settings, ?)=1 AND filename !~ '[^0-9a-f]'",
+        "mysql": "instr(CAST(settings AS BINARY), ?)=1 AND NOT REGEXP_LIKE(filename, '[^0-9a-f]', 'c')",
+    }[engine]
     for length, model in KINDS.items():
         if kind is not None and kind != model:
             continue
         marker = MARKERS[model]
-        db.execute("""
-            UPDATE imports SET settings=?,finished=1,updated_at=?
-            WHERE user_id=? AND type=? AND finished=0 AND length(filename)=?
-              AND instr(settings, ?)=1 AND filename NOT GLOB '*[^0-9a-f]*'
+        db.execute(f"""
+            UPDATE imports SET settings=?,finished=TRUE,updated_at=?
+            WHERE user_id=? AND {model_column}=? AND finished=FALSE AND length(filename)=? AND {match}
         """, (_encode({marker: 1, "cancelled": True}), now, uid, model, length, _prefix(marker)))
 
 

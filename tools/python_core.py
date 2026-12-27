@@ -188,7 +188,8 @@ class PythonCore:
                 raise ValueError("Server mode supports REST reads and selected REST writes only")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (project_write_mode, project_delete_mode, issue_write_mode, issue_update_mode,
-                      issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode, *transfers)
+                      issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
+                      user_write_mode, user_delete_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
             if files is None and any(mode != "off" for mode in transfers):
@@ -942,7 +943,7 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (project or binary or time_entry or time_issue or group or group_users or membership
+            elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):

@@ -8,6 +8,7 @@ from python_core_auth import authenticated_snapshot, revoke_login_tokens
 from python_core_group_writes import _required
 from python_core_imports import cancel_staged
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
+from python_core_server import Writer
 from python_core_storage import FileChanges
 from python_core_user_mail import enqueue
 from python_core_write_fields import delete_fields, prepare_fields, save_fields
@@ -40,7 +41,7 @@ def _can_remove_self(db, uid):
     if settings and (len(settings) != 1 or settings[0][0] != "1"):
         return False
     return db.execute("""
-        SELECT 1 FROM users WHERE type='User' AND admin=1 AND status=1 AND id<>? LIMIT 1
+        SELECT 1 FROM users WHERE type='User' AND admin=TRUE AND status=1 AND id<>? LIMIT 1
     """, (uid,)).fetchone() is not None
 
 
@@ -50,7 +51,7 @@ def _memberships(db, uid):
         SELECT 1 FROM members m JOIN member_roles r ON r.member_id=m.id
         JOIN member_roles child ON child.inherited_from=r.id
         LEFT JOIN members target ON target.id=child.member_id
-        WHERE m.user_id=? AND target.user_id IS NOT ? LIMIT 1
+        WHERE m.user_id=? AND (target.user_id IS NULL OR target.user_id<>?) LIMIT 1
     """, (uid, uid)).fetchone():
         raise ValueError("Inconsistent user role inheritance")
     db.execute("DELETE FROM member_roles WHERE member_id IN (SELECT id FROM members WHERE user_id=?)", (uid,))
@@ -72,10 +73,14 @@ def _custom_values(db, uid, storage):
     """, (str(uid),))
 
 
-def _history(db, uid, substitute):
+def _history(db, uid, substitute, storage):
     db.execute("DELETE FROM queries WHERE user_id=? AND visibility=0", (uid,))
     # User#remove_references_before_destroy preserves time_entries.author_id.
     for table, column in USER_HISTORY:
+        if table == "attachments" and isinstance(db, Writer):
+            if not db.execute("SELECT 1 FROM attachments WHERE author_id=? LIMIT 1", (uid,)).fetchone():
+                continue
+            storage.check(db)
         db.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (substitute, uid))
     db.execute("UPDATE issues SET assigned_to_id=NULL WHERE assigned_to_id=?", (uid,))
     db.execute("UPDATE changesets SET user_id=NULL WHERE user_id=?", (uid,))
@@ -89,14 +94,15 @@ def _history(db, uid, substitute):
 
 def _remove(db, uid, storage, stamp):
     substitute = anonymous_id(db)
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='python_project_deletions'").fetchone():
+    server = isinstance(db, Writer)
+    if server or db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='python_project_deletions'").fetchone():
         if db.execute("""
             SELECT 1 FROM python_project_deletions WHERE user_id=? AND completed_on IS NULL LIMIT 1
         """, (uid,)).fetchone():
             raise ValueError("Finish pending project deletions before removing their owner")
     _memberships(db, uid)
     _custom_values(db, uid, storage)
-    _history(db, uid, substitute)
+    _history(db, uid, substitute, storage)
     cancel_staged(db, uid, stamp)
     db.execute("DELETE FROM projects_webhooks WHERE webhook_id IN (SELECT id FROM webhooks WHERE user_id=?)", (uid,))
     db.execute("DELETE FROM oauth_access_grants WHERE resource_owner_id=?", (uid,))

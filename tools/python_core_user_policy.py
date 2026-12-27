@@ -113,6 +113,6 @@ def insert_user(db, now, login, first, last, email, admin, status, language, sou
           source, must_change, salt, digest, changed,
           notification, stamp, stamp)).lastrowid
     db.execute("""
-        INSERT INTO email_addresses(user_id,address,is_default,notify,created_on,updated_on) VALUES(?,?,1,1,?,?)
+        INSERT INTO email_addresses(user_id,address,is_default,notify,created_on,updated_on) VALUES(?,?,TRUE,TRUE,?,?)
     """, (uid, email, stamp, stamp))
     return uid
