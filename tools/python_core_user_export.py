@@ -121,10 +121,10 @@ def _custom_values(db, rows, custom, locale, day):
     columns, joins = "v.customized_id,v.custom_field_id,v.value", ""
     if "enumeration" in fields.values():
         columns += ",e.name"
-        joins += " LEFT JOIN custom_field_enumerations e ON e.custom_field_id=v.custom_field_id AND e.id=v.value"
+        joins += " LEFT JOIN custom_field_enumerations e ON e.custom_field_id=v.custom_field_id AND CAST(e.id AS CHAR(20))=v.value"
     if "attachment" in fields.values():
         columns += ",a.filename"
-        joins += " LEFT JOIN attachments a ON a.container_type='CustomValue' AND a.container_id=v.id AND a.id=v.value"
+        joins += " LEFT JOIN attachments a ON a.container_type='CustomValue' AND a.container_id=v.id AND CAST(a.id AS CHAR(20))=v.value"
     records = _bounded(db, f"""
         SELECT {columns} FROM custom_values v {joins}
         WHERE v.customized_type='Principal' AND v.customized_id IN ({','.join('?' for _ in ids)})
@@ -180,8 +180,8 @@ def user_export(db, caller, query, language):
         SELECT u.id,u.login,u.firstname,u.lastname,u.admin,u.created_on,u.updated_on,u.last_login_on,
                u.passwd_changed_on,u.status,u.twofa_scheme,
                (SELECT name FROM auth_sources WHERE id=u.auth_source_id) AS "auth_source.name",
-               (SELECT address FROM email_addresses WHERE user_id=u.id AND is_default=1) AS mail,
-               (SELECT count(*) FROM email_addresses WHERE user_id=u.id AND is_default=1) AS addresses
+               (SELECT address FROM email_addresses WHERE user_id=u.id AND is_default=TRUE) AS mail,
+               (SELECT count(*) FROM email_addresses WHERE user_id=u.id AND is_default=TRUE) AS addresses
     """ + where + f" ORDER BY {order},u.id", args)
     if any(row["addresses"] > 1 for row in rows):
         raise ValueError("Ambiguous primary email")
