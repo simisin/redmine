@@ -40,7 +40,7 @@ class ServerTest(unittest.TestCase):
                     PythonCore(db, "redmine.example", account_mode="oauth+api-key", **{key: "api-key"})
             transfers = ("download_mode", "file_write_mode", "attachment_write_mode")
             for key in (*transfers, "time_entry_write_mode", "membership_write_mode", "group_write_mode",
-                        "user_write_mode", "user_delete_mode", "role_write_mode", "workflow_write_mode"):
+                        "user_write_mode", "user_delete_mode", "role_write_mode", "workflow_write_mode", "watcher_mode"):
                 with self.assertRaisesRegex(ValueError, "dedicated writer"):
                     PythonCore(db, "redmine.example", **{key: "oauth"})
                 if key in transfers:
@@ -447,7 +447,31 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(result.status_code, 404 if read == "off" else 405)
                 connect.assert_not_called()
 
-    async def test_server_lists_do_not_accept_bulk_or_time_form_writes(self):
+    async def test_server_issue_actions_apply_credential_and_method_checks_before_connecting(self):
+        db = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        for read, write in (("off", "oauth"), ("oauth+api-key", "off"), ("oauth+api-key", "oauth"),
+                            ("oauth", "oauth+api-key")):
+            app = PythonCore(db, "redmine.example", issue_mode=read, issue_write_mode=write,
+                             issue_update_mode=write, issue_delete_mode=write, watcher_mode=write)
+            with self.subTest(read=read, write=write), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    menu = "/issues/context_menu"
+                    result = await client.get(menu)
+                    self.assertEqual(result.status_code, 404 if read == "off" else 401)
+                    for suffix in ("bulk_edit", "bulk_update", "bulk_delete", "context_menu/watchers"):
+                        path = "/issues/" + suffix
+                        result = await client.post(path, headers=key, data={"ids[]": "1"})
+                        enabled = "off" not in (read, write)
+                        self.assertEqual(result.status_code, 403 if enabled else 404)
+                        self.assertEqual((await client.delete(path, headers=key)).status_code, 405 if enabled else 404)
+                    if write != "oauth+api-key":
+                        result = await client.post("/issues/1/watchers.json", headers=key, json={"user_id": 2})
+                        self.assertEqual(result.status_code, 404 if write == "off" else 403)
+                connect.assert_not_called()
+
+    async def test_server_lists_keep_time_forms_disabled_and_protect_issue_writes(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         key = {"X-Redmine-API-Key": "key"}
         for mode in ("off", "oauth"):
@@ -469,7 +493,7 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                             else:
                                 self.assertIn(result.status_code, (404, 405))
                     for path in ("/time_entries/1/edit", "/time_entries/new", "/time_entries/context_menu",
-                                 "/issues/1/time_entries", "/issues/bulk_edit"):
+                                 "/issues/1/time_entries"):
                         self.assertEqual((await client.get(path, headers=key)).status_code, 404)
                 connect.assert_not_called()
 
@@ -514,7 +538,8 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result.status_code, 405 if edit == "off" else 403)
                     result = await client.post("/issues/gantt/preferences", headers=key, data={"view": "x"})
                     self.assertEqual(result.status_code, 404 if "off" in (read, edit) else 403)
-                    self.assertEqual((await client.get("/issues/context_menu", headers=key)).status_code, 404)
+                    menu = await client.get("/issues/context_menu", headers=key)
+                    self.assertEqual(menu.status_code, 404 if read == "off" else 403)
                 connect.assert_not_called()
 
     async def test_server_release_writes_need_their_own_modes_and_writer(self):

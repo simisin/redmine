@@ -356,8 +356,8 @@ A precedence link can reschedule successors and update journals. Check
 working days, dates, locks and queued deliveries before accepting a copy.
 Reload the chart after a stale preference response (409).
 
-Keep browser sessions and ordinary issue navigation on Rails. Direct charts
-omit issue action menus. To edit queries, enable the [query editor](#direct-lists-reports-and-saved-queries).
+Use [issue actions](#direct-issue-actions) on the Gantt chart and calendar.
+Keep browser sessions on Rails. To edit queries, enable the [query editor](#direct-lists-reports-and-saved-queries).
 To exercise both adapters, run
 the server integration suite above with its reader and writer accounts and
 the filter `-i /direct_schedule/`.
@@ -385,8 +385,7 @@ Changing public queries to private or role visibility clears affected
 project defaults. Reload the editor after a stale revision response (409).
 
 Server lists support GET and HEAD. Issue and time REST writes remain
-independent. Keep browser sessions, time entry forms, bulk actions and
-imports on Rails. Run the server integration suite with
+independent. Keep browser sessions, time entry forms and imports on Rails. Run the server integration suite with
 `-i /direct_queries/` to check both adapters with restricted accounts.
 
 ### Direct issue pages and forms
@@ -412,6 +411,39 @@ Run the server integration tests with `-i /direct_issue_pages/` on both
 adapters. Test the project list, private issues, journal visibility and
 stale copies before enabling form writes.
 
+### Direct issue actions
+
+Enable `REDMINE_PYTHON_CORE_ISSUE_MODE` on an exclusive, plugin-free
+[server database copy](#direct-postgresql-and-mysql-reads). Select up to
+100 visible issues on a list, Gantt chart or calendar. The [context
+menu](#issue-context-menu) checks every selected issue. Each mutation
+also requires the same HTTPS header credential to pass its own switch,
+project permissions and OAuth scopes where applicable.
+
+Use the [dedicated writer and queues](#direct-project-and-issue-writes).
+The switches below use the prefix `REDMINE_PYTHON_CORE_`, default to
+`off` and accept `oauth` or `oauth+api-key`.
+
+| Action | Switch | Writer operations |
+| --- | --- | --- |
+| Quick change or [bulk edit](#bulk-issue-editing) | `ISSUE_UPDATE_MODE` | `UPDATE_ISSUE` |
+| [Bulk copy](#bulk-issue-copying) | `ISSUE_WRITE_MODE` | `COPY_ISSUE` |
+| [Review and delete](#bulk-issue-deletion) | `ISSUE_DELETE_MODE` | `DELETE_ISSUE` |
+| [Watchers](#issue-watcher-writes) | `WATCHER_MODE` | `ADD_WATCHER`, `REMOVE_WATCHER` |
+
+Forward the original HTTPS Origin for URL-encoded form submissions.
+Include PostgreSQL sequence usage for inserts. Review the lock versions
+again after a 409. A 422 can mean some edits or copies succeeded. Retry
+only the issues linked in the result. For attachments, configure
+[verified storage](#direct-time-entries-and-file-transfers) and attachment
+writes. Copies share the original bytes. Removing the last reference
+schedules physical cleanup after commit.
+
+Confirm deletion with POST to `/issues/bulk_delete`. Check the affected
+subtasks and logged time before confirming. The separate JSON and XML
+DELETE endpoints remove records immediately. Run the server suite with
+`-i /direct_selection/` on each adapter.
+
 ### Direct Kanban and Scrum
 
 On an exclusive, plugin-free PostgreSQL or MySQL copy, use the
@@ -435,7 +467,7 @@ credentials. Set each required switch after `REDMINE_PYTHON_CORE_` to
   updates. Hidden issues count toward the project limit.
 
 The same credential must pass the read and applicable write checks.
-Keep browser sessions, bulk actions and imports on Rails.
+Keep browser sessions and imports on Rails.
 Run the server suite with `-i /direct_agile/` on each adapter to
 compare card order, persisted history, stale writes and WIP enforcement.
 
@@ -2171,13 +2203,13 @@ Keep larger operations on Rails. Limits include 256 issues per deletion, 2,048 n
 
 Enable issue reading and deletion for the same credential. Choose **Delete selected issues** from an issue list. Review the total number of issues and attachments, including subtasks in other projects. The review lists only the selected subjects. It counts issue field attachments with ordinary issue files and shows time entry attachments separately. With positive total hours, choose whether to delete time, retain it on the projects or move it to another issue. Reassignment requires a single source project across the explicit selection and a surviving target in that project. The site setting for required issue links controls whether you can retain project time.
 
-GET or HEAD `/issues/bulk_delete` accepts repeated `ids[]`. The confirmation posts to that path. DELETE `/issues` also accepts the same URL-encoded confirmation. Forward the original HTTPS Origin. Submit the reviewed IDs, `revision`, `confirm=1`, `todo` and any replacement ID. If the selection, subtree locks, time entries or attachment membership change, review again after a 409. Invalid time choices return a 422 form.
+GET or HEAD `/issues/bulk_delete` accepts repeated `ids[]`. The confirmation posts to that path. On SQLite, DELETE `/issues` also accepts the same URL-encoded confirmation. Forward the original HTTPS Origin. Submit the reviewed IDs, `revision`, `confirm=1`, `todo` and any replacement ID. If the selection, subtree locks, time entries or attachment membership change, review again after a 409. Invalid time choices return a 422 form.
 
 **API requests delete immediately.** Send DELETE to `/issues.json` or `/issues.xml` with repeated `ids[]` in the query or form, or a top-level JSON `ids` array. The [single issue time options](#issue-deletion) apply to the aggregate hours of the entire selection. The default deletes time entries. Require visibility and delete permission on each explicitly selected issue, including selected descendants. Submit up to 100 distinct IDs. The subtree and callback limits apply across the whole request. Overlapping branches are removed once. Permission, validation and callback failures roll back the entire operation. File cleanup follows commit.
 
 ### Issue watcher writes
 
-Set `REDMINE_PYTHON_CORE_WATCHER_MODE` to `oauth` or `oauth+api-key` independently of the read switches. The default is `off`. Apply the [account transport rules](#authenticated-account-reads) and use a writable, plugin-free SQLite database. Both modes require checkpoint control for WAL writes. These routes require one valid credential and never fall back to anonymous access.
+Set `REDMINE_PYTHON_CORE_WATCHER_MODE` to `oauth` or `oauth+api-key` independently of the read switches. The default is `off`. Apply the [account transport rules](#authenticated-account-reads) and use a writable, plugin-free SQLite database or a [dedicated server writer](#direct-issue-actions). SQLite requires checkpoint control for WAL writes. These routes require one valid credential and never fall back to anonymous access.
 
 - POST to `/issues/{id}/watchers.json` or `.xml` with `{"user_id":3}` or `{"watcher":{"user_ids":[3,4]}}`. A nested single `user_id`, a URL-encoded form or a `<watcher>` XML document also works. Send one explicit Content-Length, UTF-8 and up to 100 positive IDs in 8 KiB. Keep query strings, chunked uploads and other parameter shapes on Rails.
 - DELETE `/issues/{id}/watchers/{user_id}.json` or `.xml` with an empty body. An unknown principal returns 404. Removing an absent subscription for an existing principal succeeds.
