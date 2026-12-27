@@ -167,7 +167,7 @@ class Reader:
 # dispatch, including for batched link and journal updates.
 GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
                  "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses",
-                 "issue_categories", "versions", "issue_relations"}
+                 "issue_categories", "versions", "issue_relations", "queries"}
 SERVER_OPERATIONS = {
     "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
     "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
@@ -177,6 +177,7 @@ SERVER_OPERATIONS = {
     "CREATE_ROLE", "UPDATE_ROLE", "UPDATE_PERMISSIONS", "DELETE_ROLE", "EDIT_WORKFLOWS",
     "CREATE_TRACKER", "UPDATE_TRACKER", "DELETE_TRACKER", "EDIT_TRACKER_FIELDS",
     "CREATE_ISSUE_STATUS", "UPDATE_ISSUE_STATUS", "DELETE_ISSUE_STATUS", "APPLY_DONE_RATIOS",
+    "CREATE_QUERY", "UPDATE_QUERY", "UPDATE_GANTT_QUERY", "DELETE_QUERY",
     "CREATE_RELATION", "DELETE_RELATION", "SAVE_PROJECT_PREFERENCES",
     "CREATE_CATEGORY", "UPDATE_CATEGORY", "DELETE_CATEGORY",
     "CREATE_VERSION", "UPDATE_VERSION", "DELETE_VERSION", "CLOSE_VERSIONS",

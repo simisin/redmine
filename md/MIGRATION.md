@@ -357,9 +357,37 @@ working days, dates, locks and queued deliveries before accepting a copy.
 Reload the chart after a stale preference response (409).
 
 Keep browser sessions and ordinary issue navigation on Rails. Direct charts
-omit issue action menus and query editing. To exercise both adapters, run
+omit issue action menus. To edit queries, enable the [query editor](#direct-lists-reports-and-saved-queries).
+To exercise both adapters, run
 the server integration suite above with its reader and writer accounts and
 the filter `-i /direct_schedule/`.
+
+### Direct lists, reports and saved queries
+
+Use the [server connection](#direct-postgresql-and-mysql-reads) on an
+exclusive plugin-free database. The following switches use the prefix
+`REDMINE_PYTHON_CORE_`, default to `off` and accept `oauth` or
+`oauth+api-key` over HTTPS.
+
+| Switch | Access |
+| --- | --- |
+| `ISSUE_MODE` | [Global and project issue lists](#authenticated-issue-reads), CSV, PDF, issue and change feeds, [project reports](#project-issue-reports) and their CSV detail exports |
+| `TIME_ENTRY_MODE` | [Global and project time lists](#time-list-exports-and-saved-queries), CSV, Atom and [time reports](#time-entry-forms-and-reports) |
+| `QUERY_MODE` | Saved query menus and REST indexes |
+| `QUERY_WRITE_MODE` | Query forms for an enabled domain, including Gantt and calendar filters |
+
+A saved list uses its domain's read permissions. The editor requires the same
+credential to pass the domain, query read and query write checks. Forward
+the original HTTPS Origin on form writes. Use the [dedicated writer](#direct-project-and-issue-writes)
+with the grants for `CREATE_QUERY`, `UPDATE_QUERY`, `UPDATE_GANTT_QUERY`
+and `DELETE_QUERY`. Include PostgreSQL sequence usage for `queries`.
+Changing public queries to private or role visibility clears affected
+project defaults. Reload the editor after a stale revision response (409).
+
+Server lists support GET and HEAD. Issue and time REST writes remain
+independent. Keep browser sessions, detail pages, bulk actions, imports
+and entry forms on Rails. Run the server integration suite with
+`-i /direct_queries/` to check both adapters with restricted accounts.
 
 ## Direct role and workflow administration
 

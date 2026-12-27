@@ -1784,7 +1784,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal %w[2026-12-23 2026-12-24], [b, c].map {|issue| issue.reload.due_date.to_s}
     result = native(["/projects/#{project.id}/issues/gantt?year=2026&month=12"], @headers).first
     assert_equal 200, result['status']
-    chart = Nokogiri::HTML(result['schedule_html'])
+    chart = Nokogiri::HTML(result['listing'])
     assert chart.at_css("tr#issue-#{a.id} a[data-relation='precedes'][href='#issue-#{b.id}']")
     assert_includes chart.at_css("tr#issue-#{c.id}").text, '2026-12-24'
     assert_save 204, 'DELETE', "/relations/#{relation.id}.xml"
@@ -1828,7 +1828,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal [200] * paths.size, results.pluck('status')
     chart, calendar, global_chart, global_calendar = results.first(4).map do |result|
       assert_equal 'private, no-store', result['cache']
-      html = result.fetch('schedule_html')
+      html = result.fetch('listing')
       assert_not_includes html, '/issues/context_menu'
       assert_not html.include?(hidden.subject)
       Nokogiri::HTML(html)
@@ -1854,16 +1854,212 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     filtered = paths.first(2).map {|path| "#{path}&start_date_min=2026-12-19"}
     readonly, *narrow = native([paths.first] + filtered, @headers)
     assert_equal 200, readonly['status']
-    assert_nil Nokogiri::HTML(readonly['schedule_html']).at_css('form.defaults')
+    assert_nil Nokogiri::HTML(readonly['listing']).at_css('form.defaults')
     narrow.each do |result|
       assert_equal 200, result['status']
-      assert_not result.fetch('schedule_html').include?(visible.subject)
+      assert_not result.fetch('listing').include?(visible.subject)
     end
   ensure
     https!(false)
     project&.reload&.destroy!
     user&.destroy!
     role&.destroy!
+  end
+
+  test 'direct queries persist issue filters and roles and detach obsolete project defaults' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @queries = :edit
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking gantt calendar], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :save_queries], :issues_visibility => 'default')
+    member = User.generate!
+    User.add_to_project(member, project, role)
+    member_headers = {'X-Redmine-API-Key' => Token.create!(:user => member, :action => 'api').value}
+    visible = Issue.generate!(:project => project, :subject => 'Matching item')
+    hidden = Issue.generate!(:project => project, :subject => 'Matching secret', :is_private => true)
+    Issue.generate!(:project => project, :subject => 'Other item')
+    scope = "/projects/#{project.identifier}"
+    path = "#{scope}/queries"
+    attrs = {'query[name]' => 'Matching tasks', 'query[visibility]' => '1', 'query[role_ids][]' => [role.id.to_s],
+             'q' => 'Matching', 'status_id' => 'open', 'sort' => 'id:desc', 'c[]' => %w(subject priority)}
+    assert_save 200, 'GET', "#{path}/new"
+    with_busy_writer {assert_save 503, 'POST', path, attrs}
+    assert_not IssueQuery.exists?(:project => project)
+    assert_save 302, 'POST', path, attrs
+    saved = IssueQuery.find_by!(:project => project)
+    assert saved.valid?, saved.errors.full_messages.join(', ')
+    assert_equal [role.id], saved.role_ids
+    assert_equal %w(subject priority), saved.column_names.map(&:to_s)
+    assert_equal ['Matching'], saved.filters.fetch('subject')[:values]
+    list = "#{scope}/issues?query_id=#{saved.id}"
+    edit = "/queries/#{saved.id}"
+    results = native([list, "#{edit}/edit", "#{scope}/issues", "#{scope}/issues.csv?query_id=#{saved.id}&encoding=UTF-8"],
+                     member_headers)
+    assert_equal [200, 403, 200, 200], results.pluck('status')
+    page = Nokogiri::HTML(results.first.fetch('listing'))
+    assert_equal ["issue-#{visible.id}"], page.css('tr.ticket').pluck('id')
+    assert_nil page.at_css("a[href='#{edit}/edit']")
+    assert_includes results[2]['listing'], saved.name
+    assert_includes results.last['listing'], visible.subject
+    assert_not_includes results.last['listing'], hidden.subject
+    revision = form_revision("#{edit}/edit")
+    update = attrs.except('query[role_ids][]').merge('revision' => revision, 'query[visibility]' => '2')
+    assert_save 302, 'PATCH', edit, update
+    assert_empty saved.reload.role_ids
+    project.update_column(:default_issue_query_id, saved.id)
+    assert_save 409, 'DELETE', edit, 'revision' => revision
+    assert_equal saved.id, project.reload.default_issue_query_id
+    default_page = native(["#{scope}/issues"], member_headers).first
+    assert_equal 200, default_page['status']
+    assert_equal ["issue-#{visible.id}"], Nokogiri::HTML(default_page.fetch('listing')).css('tr.ticket').pluck('id')
+    update['revision'] = form_revision("#{edit}/edit")
+    update['query[visibility]'] = '0'
+    assert_save 302, 'PUT', edit, update
+    assert_nil project.reload.default_issue_query_id
+    denied = native([list, "#{scope}/issues"], member_headers)
+    assert_equal [403, 200], denied.pluck('status')
+    assert_not_includes denied.last['listing'], saved.name
+    assert_save 302, 'DELETE', edit, 'revision' => form_revision("#{edit}/edit")
+    assert_not IssueQuery.exists?(saved.id)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    admin&.destroy!
+    member&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct queries expose global and project reports and exports without mutation controls' do
+    https!
+    @queries = :read
+    user = User.generate!(:admin => true, :language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    base = '/projects/ecookbook'
+    paths = %w[/issues /issues.html /issues.pdf /issues.atom /issues/changes.atom /issues.csv?encoding=UTF-8
+               /time_entries /time_entries.html /time_entries.csv?encoding=UTF-8 /time_entries.atom
+               /time_entries/report?criteria[]=activity /time_entries/report.csv?criteria[]=activity&encoding=UTF-8]
+    paths += %w[/issues /issues/report /issues/report/priority.csv /time_entries?group_by=user&limit=1
+                /time_entries?from=2080-01-01].map {|suffix| base + suffix}
+    results = native(paths, @headers)
+    paths.zip(results).each do |path, result|
+      assert_equal 200, result['status'], path
+      assert_equal 'private, no-store', result['cache'], path
+      if path.end_with?('.atom')
+        feed = Nokogiri::XML(result['listing']) {|config| config.strict.nonet}
+        assert_equal 'feed', feed.root.name
+        assert_not_empty feed.css('entry')
+      elsif path.include?('.csv')
+        assert_operator result['listing'].lines.size, :>, 1, path
+      elsif path.end_with?('.pdf')
+        assert result['signature'].start_with?('25504446')
+      else
+        page = Nokogiri::HTML(result['listing'])
+        assert_nil page.at_css('a.open-menu, form.batch, button[formaction$="/queries/new"]'), path
+      end
+    end
+    assert_includes results[-2]['listing'], 'class="group"'
+    assert_includes results.last['listing'], 'No time entries'
+    assert_save 404, 'GET', '/queries/new'
+  ensure
+    https!(false)
+    user&.destroy!
+  end
+
+  test 'direct queries restore Gantt options and calendar filters through Rails' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @queries = :edit
+    user = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking gantt calendar], :tracker_ids => [1])
+    task = Issue.generate!(:project => project, :start_date => '2026-12-18', :due_date => '2026-12-21')
+    other = Issue.generate!(:project => project, :start_date => '2026-12-11', :due_date => '2026-12-12')
+    path = "/projects/#{project.id}/queries"
+    %w[gantt calendar].each do |view|
+      attrs = {'query[name]' => "Selected #{view}", view => '1', 'status_id' => '*', 'start_date_min' => '2026-12-15'}
+      if view == 'gantt'
+        attrs.merge!('draw_relations' => '0', 'draw_progress_line' => '1', 'draw_selected_columns' => '1',
+                     'c[]' => %w(status priority))
+      end
+      assert_save 200, 'GET', "#{path}/new?#{view}=1"
+      response = native([path], @headers, :method => 'POST', :payload => attrs).first
+      assert_equal 302, response['status']
+      query = IssueQuery.find_by!(:project => project, :name => attrs['query[name]'])
+      assert query.valid?, query.errors.full_messages.join(', ')
+      assert_equal ['2026-12-15'], query.filters.fetch('start_date')[:values]
+      url = "/projects/#{project.id}/issues/#{view}?query_id=#{query.id}"
+      assert_equal url, response['location']
+      result = native(["#{url}&year=2026&month=12"], @headers).first
+      assert_equal 200, result['status']
+      page = Nokogiri::HTML(result.fetch('listing'))
+      link = "/queries/#{query.id}/edit?#{view}=1"
+      assert page.at_css("a[href='#{link}']")
+      if view == 'gantt'
+        assert_not query.draw_relations
+        assert query.draw_progress_line
+        assert_equal %w(status priority), page.css("#issue-#{task.id} td[data-column]").pluck('data-column')
+        assert_nil page.at_css("#issue-#{other.id}")
+        update = attrs.merge('revision' => form_revision(link), 'sort' => 'id:desc', 'draw_relations' => '1')
+        assert_save 302, 'POST', "/queries/#{query.id}", update
+        assert query.reload.draw_relations
+      else
+        assert page.at_css("article[data-issue='#{task.id}']")
+        assert_nil page.at_css("article[data-issue='#{other.id}']")
+      end
+    end
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct queries round trip global spent time filters and grouped totals' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @queries = :edit
+    user = User.generate!(:admin => true, :language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    issue = Issue.generate!(:project => project)
+    entries = [1.5, 2.25].map do |hours|
+      TimeEntry.generate!(:issue => issue, :hours => hours, :spent_on => '2026-12-18')
+    end
+    TimeEntry.generate!(:issue => issue, :hours => 5, :spent_on => '2026-12-19')
+    attrs = {'query[name]' => 'Daily effort', 'type' => 'TimeEntryQuery', 'issue_id' => issue.id.to_s,
+             'from' => '2026-12-18', 'to' => '2026-12-18', 'sort' => 'hours:desc',
+             'group_by' => 'issue', 'c[]' => %w(issue hours comments)}
+    assert_save 200, 'GET', '/queries/new?type=TimeEntryQuery'
+    assert_save 302, 'POST', '/queries', attrs
+    saved = TimeEntryQuery.find_by!(:user => user, :name => 'Daily effort')
+    assert saved.valid?, saved.errors.full_messages.join(', ')
+    assert_nil saved.project_id
+    assert_equal 'issue', saved.group_by
+    assert_equal %w(issue hours comments), saved.column_names.map(&:to_s)
+    Setting.timespan_format = 'minutes'
+    filter = "query_id=#{saved.id}"
+    paths = ["/time_entries?#{filter}", "/time_entries/report.csv?criteria[]=issue&#{filter}&encoding=UTF-8",
+             "/time_entries.csv?#{filter}&encoding=UTF-8", "/time_entries.atom?#{filter}"]
+    results = native(paths, @headers)
+    assert_equal [200] * paths.size, results.pluck('status')
+    page = Nokogiri::HTML(results.first.fetch('listing'))
+    assert_equal entries.reverse.map {|entry| "time-entry-#{entry.id}"}, page.css('tr.time-entry').pluck('id')
+    assert_includes page.at_css('tr.group').text, '3:45'
+    assert_includes results[1]['listing'], '3.75'
+    assert_equal 3, results[2]['listing'].lines.size
+    assert_equal 2, Nokogiri::XML(results[3]['listing']).css('entry').size
+    path = "/queries/#{saved.id}"
+    assert_save 302, 'POST', path, '_method' => 'delete', 'revision' => form_revision("#{path}/edit")
+    assert_not TimeEntryQuery.exists?(saved.id)
+  ensure
+    https!(false)
+    saved.destroy! if saved && TimeEntryQuery.exists?(saved.id)
+    project&.reload&.destroy!
+    user&.destroy!
   end
 
   private
@@ -1964,6 +2160,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
     if @remove
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+    end
+    if @queries
+      modes = %w[QUERY TIME_ENTRY]
+      modes << 'QUERY_WRITE' if @queries == :edit
+      modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER') if @queries == :edit
     end
     if @schedule
       modes = %w[RELATION]
@@ -2105,7 +2307,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               for path in paths:
                   route = path.partition("?")[0]
                   form = (route.startswith(("/versions/", "/issue_categories/", "/users", "/groups", "/memberships",
-                                            "/projects/", "/my/account",
+                                            "/projects/", "/queries", "/my/account",
                                             "/roles", "/workflows", "/trackers", "/issue_statuses"))
                           and not route.endswith((".json", ".xml", ".csv")))
                   if form and payload is not None:
@@ -2126,13 +2328,15 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       check = await client.get(path, headers={"If-None-Match": response.headers["etag"]})
                       assert check.status_code == 304 and not check.content
                   results.append(dict(status=response.status_code, media=response.headers.get("content-type"),
-                                      cache=response.headers.get("cache-control"),
+                                      cache=response.headers.get("cache-control"), location=response.headers.get("location"),
                                       digest=hashlib.sha256(response.content).hexdigest()))
-                  if response.status_code == 200 and ("/issues/gantt" in route or "/issues/calendar" in route):
+                  if response.status_code == 200 and re.fullmatch(
+                          r"(?:/projects/[^/]+)?/(?:issues|time_entries)(?:/report(?:/[^/]+)?|/changes|/gantt|/calendar)?"
+                          r"(?:[.](?:html|atom|csv|pdf|png))?", route):
                       if route.endswith((".pdf", ".png")):
                           results[-1]["signature"] = response.content[:8].hex()
                       else:
-                          results[-1]["schedule_html"] = response.text
+                          results[-1]["listing"] = response.text
                   if form and response.status_code == 200:
                       if "/roadmap" in route or route.startswith("/versions/"):
                           spent = re.search(r"<p>([0-9.]+) h spent</p>", response.text)

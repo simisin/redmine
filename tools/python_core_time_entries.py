@@ -273,7 +273,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
             return report(db, access, project_id, params, settings, predicate, args)
         where = BASE + predicate
         if not (detail or nometa or params.get("nometa", "").strip()):
-            columns = "count(*), total(t.hours)" if render_list else "count(*)"
+            columns = "count(*), coalesce(sum(t.hours),0.0)" if render_list else "count(*)"
             totals = db.execute("SELECT " + columns + where, args).fetchone()
             metadata = {"total_count": totals[0], "offset": offset, "limit": limit}
             if render_list:
