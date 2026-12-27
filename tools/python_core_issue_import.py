@@ -182,7 +182,7 @@ def import_issues(db, access, record, settings, data, saved, now, language, choi
             db.execute("ROLLBACK TO issue_row")
             if errors:
                 message = "\n".join(validation_messages(db, access.uid, language, errors))[:2048]
-        db.execute("RELEASE issue_row")
+        db.execute("RELEASE SAVEPOINT issue_row")
         db.execute("INSERT INTO import_items(import_id,position,unique_id,obj_id,message) VALUES(?,?,?,?,?)",
                    (record["id"], pos, data.cell(pos, "unique_id").strip() or None, saved[pos], message))
         settings["processed"] += 1

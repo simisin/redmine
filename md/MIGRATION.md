@@ -385,7 +385,7 @@ Changing public queries to private or role visibility clears affected
 project defaults. Reload the editor after a stale revision response (409).
 
 Server lists support GET and HEAD. Issue and time REST writes remain
-independent. Keep browser sessions and imports on Rails. Run the server integration suite with
+independent. Keep browser sessions on Rails. Run the server integration suite with
 `-i /direct_queries/` to check both adapters with restricted accounts.
 
 ### Direct issue pages and forms
@@ -467,7 +467,7 @@ credentials. Set each required switch after `REDMINE_PYTHON_CORE_` to
   updates. Hidden issues count toward the project limit.
 
 The same credential must pass the read and applicable write checks.
-Keep browser sessions and imports on Rails.
+Keep browser sessions on Rails.
 Run the server suite with `-i /direct_agile/` on each adapter to
 compare card order, persisted history, stale writes and WIP enforcement.
 
@@ -590,7 +590,7 @@ uncertain delivery automatically. Treat the queue as private account data.
 On these server copies, `USER_INDEX_MODE` now also enables the administrator
 directory at `/users` and CSV export at `/users.csv`. Restrict access to
 trusted HTTPS clients that supply the same authorized credential on each
-request. Browser sessions and user imports stay on Rails.
+request. Keep browser sessions on Rails. See [direct CSV imports](#direct-csv-imports) for user uploads.
 
 - For [account forms](#administrator-user-forms), add `USER_WRITE_MODE` and
   the `CREATE_USER_FORM` and `UPDATE_USER_FORM` grants. These operations
@@ -704,6 +704,43 @@ to a third account with the removal, cleanup, retry and project mail grants.
 The fixture owner needs permission to create and drop a test constraint
 table. Start with empty queues and a distinct bound root per database.
 
+## Direct CSV imports
+
+On an exclusive, plugin-free PostgreSQL or MySQL copy, configure the
+[dedicated writer](#direct-project-and-issue-writes) and the server queues.
+Use the same HTTPS header credential throughout the import. Preserve the
+original Origin on each POST. The switches below use the
+`REDMINE_PYTHON_CORE_` prefix. Grant `STAGE_IMPORT` and the applicable
+batch operations, including PostgreSQL sequence usage for inserted rows.
+
+| Upload form | Required modes | Batch operation |
+| --- | --- | --- |
+| [Issues](#issue-csv-imports) at `/issues/imports/new` | `ISSUE_MODE` and `ISSUE_WRITE_MODE` | `RUN_ISSUE_IMPORT` |
+| [Time entries](#time-feeds-and-csv-imports) at `/time_entries/imports/new` | `TIME_ENTRY_MODE` and `TIME_ENTRY_WRITE_MODE` | `RUN_TIME_IMPORT` |
+| [Users](#user-csv-imports) at `/users/imports/new` | `USER_INDEX_MODE` and `USER_IMPORT_MODE` | `RUN_USER_IMPORT` |
+
+Issue links and automatic category or version creation also require
+`RELATION_WRITE_MODE`, `CATEGORY_WRITE_MODE` or `VERSION_WRITE_MODE`
+respectively and the corresponding project permissions. User imports
+require an active administrator and a private [encryption key](#user-csv-imports).
+Use the [server mail worker](#direct-user-administration) for queued
+account notices. Do not run the SQLite queue initializer on server databases.
+
+Upload a CSV with headers, verify the format and mapping, then confirm up
+to five rows at a time. A failed issue row rolls back its new category and
+version. Valid rows can still succeed. A failed batch transaction rolls
+back its records and progress together. Reopen the import URL as the
+original owner to check progress after an interruption or a 409. Review
+the final row counts and errors before starting another upload.
+
+Protect the database, backups and logs. Unfinished issue and time imports
+store reversible Base64 data in `imports.settings`. User uploads are encrypted.
+Completing, cancelling or replacing an upload removes the staged data from
+the current record. Previously committed rows remain. Finish or cancel
+imports before switching back to Rails or rotating the key. Run the
+server suite with `-i /direct_CSV_imports/` on each adapter to verify
+authorization, recovery, row errors and persisted data.
+
 ## Direct time entry forms
 
 On PostgreSQL and MySQL, enable `REDMINE_PYTHON_CORE_TIME_ENTRY_MODE`
@@ -723,8 +760,8 @@ For multipart forms, enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE`
 for the same credential and grant `CREATE_TIME_ENTRY_UPLOAD` and
 `UPDATE_TIME_ENTRY_UPLOAD` in addition to the relevant cleanup operations.
 Only individual entries accept uploads to visible attachment fields.
-Reselect files after a validation error. Keep imports and cookie sessions
-on Rails. Run the server suite with `-i /direct_time_forms/` to check both
+Reselect files after a validation error. Keep cookie sessions on Rails.
+Run the server suite with `-i /direct_time_forms/` to check both
 adapters against a private test directory.
 
 ## Direct time entries and file transfers
@@ -2520,7 +2557,7 @@ Finish pending standalone project deletions owned by the user first. User custom
 
 ### User CSV imports
 
-Only active administrators can use `/users/imports/new`. For OAuth, grant the `admin` scope. Enable both `REDMINE_PYTHON_CORE_USER_INDEX_MODE` and `REDMINE_PYTHON_CORE_USER_IMPORT_MODE` for the same credential (`oauth` or `oauth+api-key`). User imports default to off. Install the Python front controller requirements and initialize the notification table on the private standalone SQLite copy.
+Only active administrators can use `/users/imports/new`. For OAuth, grant the `admin` scope. Enable both `REDMINE_PYTHON_CORE_USER_INDEX_MODE` and `REDMINE_PYTHON_CORE_USER_IMPORT_MODE` for the same credential (`oauth` or `oauth+api-key`). User imports default to off. Install the Python front controller requirements. For PostgreSQL or MySQL, follow the [direct CSV setup](#direct-csv-imports). Only on a private standalone SQLite copy, initialize the notification table as follows.
 
 ```sh
 python3 tools/python_core_user_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"

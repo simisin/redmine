@@ -69,7 +69,7 @@ class UserChoices:
         if not caller.admin:
             raise ProjectUnavailable
         fields = db.execute("""
-            SELECT id,name,field_format,multiple,format_store,possible_values,regexp
+            SELECT id,name,field_format,multiple,format_store,possible_values,custom_fields.regexp
             FROM custom_fields WHERE type='UserCustomField' ORDER BY position,id LIMIT 257
         """).fetchall()
         if len(fields) > 256:
@@ -118,9 +118,9 @@ def _create(db, actor, choices, policy, settings, row, now, language):
     if not 1 <= len(first) <= 30 or not 1 <= len(last) <= 255 or any(c in first + last for c in "\r\n"):
         raise InvalidUser("Check first and last names.")
     email = normalize_email(cell("mail"), policy)
-    if db.execute("SELECT 1 FROM users WHERE login=? COLLATE NOCASE", (login,)).fetchone():
+    if db.execute("SELECT 1 FROM users WHERE lower(login)=lower(?)", (login,)).fetchone():
         raise InvalidUser("Login has already been taken.")
-    if db.execute("SELECT 1 FROM email_addresses WHERE address=? COLLATE NOCASE", (email,)).fetchone():
+    if db.execute("SELECT 1 FROM email_addresses WHERE lower(address)=lower(?)", (email,)).fetchone():
         raise InvalidUser("Email address has already been taken.")
     locale = LOCALES.get(cell("language").lower())
     status = STATUS.get(cell("status").strip().lower() or "active")

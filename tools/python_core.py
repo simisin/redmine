@@ -191,7 +191,7 @@ class PythonCore:
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
                       role_write_mode, workflow_write_mode, query_write_mode, agile_write_mode, watcher_mode,
-                      user_write_mode, user_delete_mode, account_write_mode, account_email_mode, *transfers)
+                      user_write_mode, user_delete_mode, user_import_mode, account_write_mode, account_email_mode, *transfers)
             if not database.writer and any(mode != "off" for mode in writes):
                 raise ValueError("Server writes require a dedicated writer")
             if files is None and any(mode != "off" for mode in transfers):
@@ -564,7 +564,9 @@ class PythonCore:
         query_form = QUERY_FORM_PATH.fullmatch(path) if use_query_session or header_queries else None
         use_time_session = not header_auth and self.browser_time_mode != "off"
         time_page = TIME_FORM.fullmatch(path) if use_time_session or self.time_entry_mode != "off" else None
-        if server and not (project or action or binary or time_issue or download or group_users
+        imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
+        wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
+        if server and not (wizard or project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
                            or watcher or menu or delete_form or bulk
@@ -685,8 +687,6 @@ class PythonCore:
         browser = browser_account or browser_page or home
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
-        imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
-        wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
         browser_time = use_time_session and time_page is not None
         time_upload = time_multipart(time_page, method, headers)
         streaming = streaming or time_upload
@@ -964,7 +964,7 @@ class PythonCore:
             elif not (project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
-                      or query_form or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
+                      or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
@@ -1506,7 +1506,7 @@ class PythonCore:
                                               projects=_accepts(self.membership_mode, header),
                                               grants=_accepts(self.membership_write_mode, header),
                                               groups=_accepts(self.group_write_mode, header),
-                                              imports=not server and _accepts(self.user_import_mode, header),
+                                              imports=_accepts(self.user_import_mode, header),
                                               files=storage)
                         elif wizard:
                             handler = partial(import_page, self.database, wizard, language=language,
@@ -1523,7 +1523,7 @@ class PythonCore:
                             else:
                                 time_writable = _accepts(self.time_entry_write_mode, header)
                             handler = partial(time_form, self.database, time_page, language=language, files=storage,
-                                              writable=time_writable, session=session, imports=not server,
+                                              writable=time_writable, session=session,
                                               actions_enabled=not server or time_writable,
                                               queries=browser_time or _accepts(self.query_mode, header),
                                               query_writes=session.query_writes if browser_time else

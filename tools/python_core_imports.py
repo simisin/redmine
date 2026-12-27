@@ -162,7 +162,7 @@ def _create(wizard, db, uid, pid, data, now):
     cancel_staged(db, uid, now, kind=wizard.kind)
     db.execute("""
         INSERT INTO imports(user_id,type,filename,settings,created_at,updated_at,finished)
-        VALUES(?,?,?,?,?,?,0)
+        VALUES(?,?,?,?,?,?,FALSE)
     """, (uid, wizard.kind, token, _encode(settings), now, now))
     return _redirect(token, "settings")
 
@@ -389,11 +389,12 @@ def import_page(path, route, method, credential, query, headers, body, *, host, 
             return _new(wizard, projects, pid)
         token = route["token"]
         records = db.execute("""
-            SELECT id,filename,settings,total_items,finished FROM imports
+            SELECT id,type,filename,settings,total_items,finished FROM imports
             WHERE user_id=? AND filename=? AND type=? LIMIT 2
         """, (access.uid, token, wizard.kind)).fetchall()
-        if (len(records) != 1 or not records[0]["settings"]
-                or not records[0]["settings"].startswith(_prefix(wizard.marker))):
+        # A case-insensitive or space-padded database match is insufficient.
+        if (len(records) != 1 or records[0]["filename"] != token or records[0]["type"] != wizard.kind
+                or not records[0]["settings"] or not records[0]["settings"].startswith(_prefix(wizard.marker))):
             raise ProjectNotFound
         record = records[0]
         settings = json.loads(record["settings"])
