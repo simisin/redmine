@@ -37,7 +37,7 @@ def _order(sort: str) -> tuple[str, str]:
     if "auth_source.name" in terms:
         joins += " LEFT JOIN auth_sources a ON a.id=u.auth_source_id"
     if "mail" in terms:
-        joins += " LEFT JOIN email_addresses e ON e.user_id=u.id AND e.is_default=1"
+        joins += " LEFT JOIN email_addresses e ON e.user_id=u.id AND e.is_default=TRUE"
     return joins, ", ".join(terms.values())
 
 
@@ -84,7 +84,7 @@ def _valid_id(value: str) -> bool:
 def _string_filter(field: str, op: str, values: list[str], args: list) -> str:
     if field == "name":
         if op in ("*", "!*") and values == [""]:
-            return "1" if op == "*" else "0"
+            return "TRUE" if op == "*" else "FALSE"
         if op not in ("~", "!~", "*~", "^", "$"):
             raise ValueError("Unsupported combined name operator")
         matches = [text_match("u." + key, op, values, args) for key in ("login", "firstname", "lastname")]

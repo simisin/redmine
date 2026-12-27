@@ -10,7 +10,6 @@ from python_core_auth import authenticated_snapshot, revoke_login_tokens
 from python_core_field_forms import StaleField, revision
 from python_core_issue_bulk_form import page
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
-from python_core_server import Reader
 from python_core_time_html import _hidden
 from python_core_user_editor import STYLE
 from python_core_user_mail import enqueue_address
@@ -66,7 +65,7 @@ def _render(base, back, primary, rows, limit, token, messages=(), submitted="", 
         return (_hidden("authenticity_token", form_token(path, operation)) +
                 '<label>Current password<input type="password" name="password" autocomplete="current-password" required></label>')
 
-    link = f'<a href="{back}">Back to account</a>' if back else ""
+    link = f'<a href="{back}">Back to account</a>'
     parts = [_start("Email addresses", PAGE_STYLE), link,
              '<h1>Email addresses</h1>', f'<h2>Primary email</h2><p>{escape(primary)}</p>',
              '<p>Removing an address signs this user out of existing sessions.</p>']
@@ -116,8 +115,6 @@ def address_page(db, caller, uid, aid, operation, fields, language, *, admin_ena
     if user["status"] == 0 or primary is None:
         raise ProjectNotFound
     back = "/my/account" if own else f"/users/{uid}/edit"
-    if not own and isinstance(db, Reader):
-        back = None
     limit, policy = _limit(db), user_policy(db)
     rows = db.execute("""
         SELECT id,address,notify,updated_on FROM email_addresses

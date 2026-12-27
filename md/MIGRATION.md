@@ -334,6 +334,27 @@ REDMINE_PYTHON_CORE_DB_WRITER=redmine_mail python3 tools/python_core_server_queu
 Check the relay before recovering a job left in `sending`. Never replay an
 uncertain delivery automatically. Treat the queue as private account data.
 
+### Direct user directory and forms
+
+On these server copies, `USER_INDEX_MODE` now also enables the administrator
+directory at `/users` and CSV export at `/users.csv`. Restrict access to
+trusted HTTPS clients that supply the same authorized credential on each
+request. Browser sessions, the group directory and user imports stay on Rails.
+
+- For [account forms](#administrator-user-forms), add `USER_WRITE_MODE` and
+  the `CREATE_USER_FORM` and `UPDATE_USER_FORM` grants. These operations
+  include preference updates. Use the mail worker above for queued notices.
+- To view the Projects tab, enable `MEMBERSHIP_MODE`. Changing roles also
+  requires `USER_WRITE_MODE`, `MEMBERSHIP_WRITE_MODE` and the membership grants.
+- For [bulk actions](#administrator-user-selection-and-bulk-actions), add
+  `USER_BULK_MODE`. Lock and unlock require `USER_WRITE_MODE` and the
+  `LOCK_USER` grants. Removal requires `USER_DELETE_MODE`, `DELETE_USER`
+  and a separate confirmation. The acting administrator is excluded.
+
+Use the same credential for every required switch. Submit the matching HTTPS
+Origin and the revision supplied by the form when present. Review changed
+data again after HTTP 409. A failed deletion rolls back the entire selection.
+
 ## Direct personal account edits
 
 On an exclusive, plugin-free PostgreSQL or MySQL test copy, configure

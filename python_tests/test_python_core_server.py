@@ -324,6 +324,29 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual((await client.post(path, headers=key, data={"x": "y"})).status_code, 403)
                 connect.assert_not_called()
 
+    async def test_user_directory_checks_each_mode_before_opening_a_server(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        for mode in ("off", "oauth", "oauth+api-key"):
+            app = PythonCore(config, "redmine.example", user_index_mode=mode, user_write_mode="oauth",
+                             membership_mode="oauth", group_mode="oauth+api-key")
+            with self.subTest(mode=mode), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for path in ("/groups", "/users/imports/new"):
+                        self.assertEqual((await client.get(path, headers=key)).status_code, 404)
+                    for path in ("/users", "/users.csv", "/users/new"):
+                        self.assertEqual((await client.get(path)).status_code, 404 if mode == "off" else 401)
+                    for path in ("/users/new", "/users/2/edit", "/users/2/edit?tab=memberships"):
+                        self.assertEqual((await client.get(path, headers=key)).status_code, 404 if mode == "off" else 403)
+                    if mode != "off":
+                        for path in ("/users", "/users/bulk_lock", "/users/bulk_destroy", "/users/2/memberships"):
+                            result = await client.post(path, headers=key, data={"ids[]": "2"})
+                            self.assertEqual(result.status_code, 403)
+                        result = await client.post("/users", headers={"Authorization": "Bearer token"}, data={"x": "y"})
+                        self.assertEqual(result.status_code, 403)
+                connect.assert_not_called()
+
     async def test_user_write_and_delete_modes_are_independent(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         for write, delete in (("oauth", "off"), ("off", "oauth")):

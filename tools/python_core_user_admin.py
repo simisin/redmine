@@ -33,7 +33,7 @@ SORTS = {"login": "Login", "lastname,firstname": "Last name", "created_on:desc":
          "last_login_on:desc": "Last sign-in", "status,login": "Status"}
 COLUMNS = """
     SELECT u.id,u.login,u.firstname,u.lastname,u.status,u.admin,u.created_on,u.updated_on,u.last_login_on,
-           (SELECT address FROM email_addresses WHERE user_id=u.id AND is_default=1) AS address
+           (SELECT address FROM email_addresses WHERE user_id=u.id AND is_default=TRUE) AS address
 """
 STYLE = TIME_STYLE + """
 header,.toolbar,.pages{display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap}

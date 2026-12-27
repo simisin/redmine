@@ -497,8 +497,9 @@ class PythonCore:
         address_route = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits or self.browser_attempts else None
         emails = address_route if self.email_edits else None
         account_form = self.account_edits and path == "/my/account"
+        user_page = USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None
         if server and not (project or action or binary or time_issue or download or group_users
-                           or account_form or emails
+                           or account_form or emails or user_page
                            or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
@@ -618,7 +619,7 @@ class PythonCore:
         admin_page = (settings or deletion or management or directory or overview or activity or personal or gantt_save or agile
                       or forum or content or file_page or roadmap
                       or field_page or workflow_page or role_page or member_page or group_page
-                      or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
+                      or user_page)
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
@@ -945,7 +946,7 @@ class PythonCore:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (project or binary or time_entry or time_issue or group or group_users or membership or user
-                      or account or account_form or emails
+                      or account or account_form or emails or user_page
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
@@ -1472,11 +1473,11 @@ class PythonCore:
                                               emails=self.email_edits and header == b"x-redmine-api-key",
                                               status=can_change_status, remove=can_remove_users,
                                               writable=_accepts(self.user_write_mode, header),
-                                              directory=_accepts(self.group_mode, header),
+                                              directory=not server and _accepts(self.group_mode, header),
                                               projects=_accepts(self.membership_mode, header),
                                               grants=_accepts(self.membership_write_mode, header),
                                               groups=_accepts(self.group_write_mode, header),
-                                              imports=_accepts(self.user_import_mode, header),
+                                              imports=not server and _accepts(self.user_import_mode, header),
                                               files=storage)
                         elif wizard:
                             handler = partial(import_page, self.database, wizard, language=language,

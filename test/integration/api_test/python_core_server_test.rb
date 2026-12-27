@@ -981,6 +981,129 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct directory filters and exports respect administrator access' do
+    https!
+    @accounts = true
+    user = User.generate!
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    paths = %w[/users /users.csv /users/new]
+    assert_equal [403, 403, 403], native(paths, @headers).pluck('status')
+    admin = User.find(1)
+    token = Token.create!(:user => admin, :action => 'api')
+    @headers = {'X-Redmine-API-Key' => token.value}
+    log_user('admin', 'admin')
+    assert_save 200, 'GET', '/users?status=*&name=smith&sort=mail'
+    field = UserCustomField.create!(:name => 'Region', :field_format => 'enumeration')
+    choice = field.enumerations.create!(:name => 'East')
+    CustomValue.create!(:customized => user, :custom_field => field, :value => choice.id.to_s)
+    paths = %w[/users.csv?name=smith&sort=mail&c[]=login&c[]=mail&c[]=cf_4 /users.csv?admin=1&c[]=login]
+    paths << "/users.csv?c[]=login&c[]=cf_#{field.id}"
+    paths.zip(native(paths, @headers)).each do |path, result|
+      assert_equal 200, result['status'], path
+      get path
+      assert_response :success
+      assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    field&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct directory account and project forms reject stale or unauthorized edits' do
+    https!
+    @accounts = true
+    admin = User.generate!(:admin => true, :language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    fields = {'user[login]' => 'formuser', 'user[firstname]' => 'Form', 'user[lastname]' => 'Example',
+              'user[mail]' => 'formuser@example.net', 'user[language]' => 'en', 'user[generate_password]' => '1',
+              'user[custom_field_values][4]' => '123', 'pref[hide_mail]' => '0', 'pref[time_zone]' => 'Tokyo'}
+    assert_save 302, 'POST', '/users', fields.merge('revision' => account_revision('/users/new'))
+    user = User.find_by!(:login => 'formuser')
+    assert_equal 'Tokyo', user.pref.time_zone
+    assert_equal '123', user.custom_field_value(4)
+    base = "/users/#{user.id}"
+    assert_save 403, 'GET', "#{base}/edit?tab=memberships"
+    @grants = true
+    group = Group.generate!
+    update = {'revision' => account_revision("#{base}/edit"), 'user[lastname]' => 'Changed',
+              'user[group_ids][]' => [group.id], 'pref[comments_sorting]' => 'desc'}
+    assert_save 302, 'PUT', base, update
+    assert_equal 'Changed', user.reload.lastname
+    assert_equal 'desc', user.pref.comments_sorting
+    assert_equal [group.id], user.group_ids
+    assert_save 409, 'PUT', base, update
+    project = Project.generate!
+    path = "#{base}/memberships"
+    grant = {'revision' => account_revision("#{path}/new"), 'membership[project_ids][]' => [project.id],
+             'membership[role_ids][]' => ['2']}
+    assert_save 302, 'POST', path, grant
+    member = Member.find_by!(:user => user, :project => project)
+    assert_equal [2], member.role_ids
+    assert_save 200, 'GET', "#{base}/edit?tab=memberships"
+    path = "#{path}/#{member.id}"
+    assert_save 302, 'PUT', path, 'revision' => account_revision("#{path}/edit"), 'membership[role_ids][]' => ['3']
+    assert_equal [3], member.reload.role_ids
+    assert_save 302, 'DELETE', path, 'revision' => account_revision("#{path}/edit"), 'confirm' => '1'
+    assert_not Member.exists?(member.id)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    group&.destroy!
+    user&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct directory bulk actions protect the caller and roll back the whole selection' do
+    enable_files
+    @accounts = true
+    db = ActiveRecord::Base.connection
+    admin = User.generate!(:admin => true, :language => 'en')
+    first = User.generate!
+    second = User.generate!
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    ids = {'ids[]' => [admin.id, first.id, second.id]}
+    assert_save 403, 'POST', '/users/bulk_lock', ids
+    @bulk = true
+    assert_save 302, 'POST', '/users/bulk_lock', ids
+    assert admin.reload.active?
+    assert first.reload.locked?
+    assert second.reload.locked?
+    assert_save 302, 'POST', '/users/bulk_unlock', ids
+    assert first.reload.active?
+    assert second.reload.active?
+    path = '/users/bulk_destroy'
+    review = ids.merge('_method' => 'delete')
+    revision = lambda do
+      result = native([path], @headers, :method => 'POST', :payload => review).first
+      assert_equal 200, result['status']
+      result.fetch('revision')
+    end
+    confirmed = review.merge('confirm' => 'Yes', 'revision' => revision.call)
+    first.update_column(:lastname, 'Changed')
+    assert_save 409, 'POST', path, confirmed
+    confirmed['revision'] = revision.call
+    project = Project.generate!
+    db.execute(<<~SQL)
+      INSERT INTO python_project_deletions(project_id,user_id,as_admin,tree_json,created_on,content_digest)
+      VALUES(#{project.id},#{second.id},FALSE,'[]',CURRENT_TIMESTAMP,'#{'0' * 64}')
+    SQL
+    assert_save 503, 'POST', path, confirmed
+    assert User.exists?(first.id)
+    assert User.exists?(second.id)
+    db.execute("DELETE FROM python_project_deletions WHERE user_id=#{second.id}")
+    assert_save 302, 'POST', path, confirmed
+    assert admin.reload.active?
+    assert_not User.exists?(first.id)
+    assert_not User.exists?(second.id)
+  ensure
+    https!(false)
+    db.execute("DELETE FROM python_project_deletions WHERE user_id=#{second.id}") if second
+    project&.reload&.destroy!
+    [first, second, admin].compact.each {|user| user.destroy! if User.exists?(user.id)}
+  end
+
   private
 
   def account_revision(path)
@@ -1085,6 +1208,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
+    settings['REDMINE_PYTHON_CORE_USER_BULK_MODE'] = 'oauth+api-key' if @bulk
     if @accounts
       %w[USER_WRITE USER_DELETE ACCOUNT PROFILE USER_INDEX].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
@@ -1196,7 +1320,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
           async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                        base_url=("https" if headers else "http") + "://www.example.com") as client:
               for path in paths:
-                  form = path == "/my/account" or "/email_addresses" in path
+                  route = path.partition("?")[0]
+                  form = (route == "/my/account" or route.startswith("/users")
+                          and not route.endswith((".json", ".xml", ".csv")))
                   if form and payload is not None:
                       incoming = {"Origin": "https://www.example.com", **headers}
                       response = await client.request(method, path, headers=incoming, data=payload)
