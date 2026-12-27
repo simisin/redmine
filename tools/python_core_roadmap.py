@@ -103,7 +103,7 @@ def _close_state(db, pid, caller, today, token):
     rows = bounded_rows(db, """
         SELECT v.id,v.status,v.effective_date,v.updated_on,
           NOT EXISTS (SELECT 1 FROM issues i LEFT JOIN issue_statuses s ON s.id=i.status_id
-                      WHERE i.fixed_version_id=v.id AND coalesce(s.is_closed,0)=0) AS done
+                      WHERE i.fixed_version_id=v.id AND coalesce(s.is_closed,FALSE)=FALSE) AS done
         FROM versions v WHERE v.project_id=? AND v.status IN ('open','locked') ORDER BY v.id
     """, (pid,), MAX_ROWS)
     digest = revision(token, "close", caller.uid, pid, today, related(rows))

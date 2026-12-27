@@ -166,7 +166,8 @@ class Reader:
 # Enforce the same per-operation permissions as the SQLite authorizer before
 # dispatch, including for batched link and journal updates.
 GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
-                 "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses"}
+                 "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses",
+                 "issue_categories", "versions"}
 SERVER_OPERATIONS = {
     "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
     "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
@@ -176,6 +177,8 @@ SERVER_OPERATIONS = {
     "CREATE_ROLE", "UPDATE_ROLE", "UPDATE_PERMISSIONS", "DELETE_ROLE", "EDIT_WORKFLOWS",
     "CREATE_TRACKER", "UPDATE_TRACKER", "DELETE_TRACKER", "EDIT_TRACKER_FIELDS",
     "CREATE_ISSUE_STATUS", "UPDATE_ISSUE_STATUS", "DELETE_ISSUE_STATUS", "APPLY_DONE_RATIOS",
+    "CREATE_CATEGORY", "UPDATE_CATEGORY", "DELETE_CATEGORY",
+    "CREATE_VERSION", "UPDATE_VERSION", "DELETE_VERSION", "CLOSE_VERSIONS",
     "CREATE_PROJECT", "UPDATE_PROJECT", "PROJECT_STATUS", "CREATE_ISSUE", "UPDATE_ISSUE",
     "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "UPDATE_ISSUE_WITH_TIME",
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",

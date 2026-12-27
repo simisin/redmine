@@ -158,7 +158,10 @@ the directory on port 5432. For MySQL set the engine to `mysql` and supply
 the full socket filename in that directory. Use local authentication and
 a dedicated account with SELECT on the application tables. Use the public
 schema on PostgreSQL and InnoDB on MySQL. Match Rails and database sessions
-to UTC, including MySQL's `time_zone` setting.
+to UTC, including MySQL's `time_zone` setting. Set `TZ=UTC` for the Rails
+test process. If the MySQL server uses local time, add
+`variables: { time_zone: "+00:00" }` to the Rails test connection before
+loading fixtures. The Python adapter sets UTC on its own session.
 
 ```sh
 python3 -m pip install -r requirements-python-front-controller.txt -r requirements-python-import.txt
@@ -292,7 +295,44 @@ required switch.
 - Removing inherited roles can revoke access immediately. A nonadministrator
   with permission to disable inheritance must confirm the change. The
   [Members tab](#direct-group-and-member-forms) has separate switches.
-  Keep other tabs and unsupported custom field formats on Rails.
+  [Versions and categories](#direct-roadmaps-and-release-management) use
+  the roadmap switches. Keep other tabs and unsupported fields on Rails.
+
+### Direct roadmaps and release management
+
+Use the [server connection](#direct-postgresql-and-mysql-reads) on an
+exclusive plugin-free copy. Keep browser sessions on Rails. All switches
+below use the prefix `REDMINE_PYTHON_CORE_`, default to `off` and accept
+`oauth` or `oauth+api-key` over HTTPS.
+
+| Switch | Access |
+| --- | --- |
+| `CATEGORY_WRITE_MODE` | [Issue category API](#issue-category-writes) including reassignment on deletion |
+| `VERSION_WRITE_MODE` | [Version API](#project-version-writes) including sharing, custom fields and project defaults |
+| `ROADMAP_MODE` | [Roadmap and version pages](#roadmaps-versions-and-issue-categories), text exports, grouping and authorized project settings |
+| `ROADMAP_WRITE_MODE` | HTML editing and closing completed versions with a credential accepted by both roadmap switches |
+
+The project must have issue tracking enabled. Check `manage_categories`
+and `manage_versions` separately on the active project. JSON and XML
+reads retain their own `CATEGORY_MODE` and `VERSION_MODE` controls.
+The settings tabs accept `/projects/{key}/settings/versions` and
+`/projects/{key}/settings/categories`, or the corresponding `tab` parameter.
+Submit same-origin forms with a fresh revision. Reload after a conflict.
+Use the [file API](#direct-time-entries-and-file-transfers) for uploads.
+
+Configure a [dedicated writer](#direct-project-and-issue-writes) before
+enabling writes. Grant the tables and columns for the corresponding
+`WriteOperation` entries in `tools/python_catalog.py`. Category writes use
+`CREATE_CATEGORY`, `UPDATE_CATEGORY` and `DELETE_CATEGORY`. Version writes
+use `CREATE_VERSION`, `UPDATE_VERSION` and `DELETE_VERSION`. HTML editing
+needs both sets and `CLOSE_VERSIONS`. Include sequence privileges on
+PostgreSQL. Grant attachment cleanup only with verified storage and the
+matching attachment write credential.
+
+Review related issues before deleting categories or reducing version
+sharing. These changes may update issue locks, create journals and queue
+notifications. Review pending deliveries before starting workers. Remove
+release files explicitly before deleting a version.
 
 ## Direct role and workflow administration
 
@@ -2383,7 +2423,7 @@ The worker skips superseded creation and update snapshots. Deleted time entries 
 
 ### Roadmaps, versions and issue categories
 
-On a disposable plugin-free SQLite copy behind a trusted HTTPS gateway, set `REDMINE_PYTHON_CORE_ROADMAP_MODE` to `oauth` or `oauth+api-key` for authenticated HTML reads. Set `REDMINE_PYTHON_CORE_ROADMAP_WRITE_MODE` separately for editing. Both default to `off`. JSON and XML retain their existing controls. Use the Rails runtime for plugin hooks and session-based access.
+On a disposable plugin-free SQLite or [server copy](#direct-roadmaps-and-release-management) behind a trusted HTTPS gateway, set `REDMINE_PYTHON_CORE_ROADMAP_MODE` to `oauth` or `oauth+api-key` for authenticated HTML reads. Set `REDMINE_PYTHON_CORE_ROADMAP_WRITE_MODE` separately for editing. Both default to `off`. JSON and XML retain their existing controls. Use the Rails runtime for plugin hooks and session-based access.
 
 Compare `/projects/:key/roadmap` and `/projects/:key/versions` with and without subprojects, completed releases and tracker filters. Check `/versions/:id`, its six status groupings and the `.txt` download. Shared owners must be visible. Counts and estimates use visible issues. Progress weights include visible descendants and honor status-based completion ratios. Time totals also require time entry access. Filters narrow issue links without changing progress. The HTML report uses English labels, ISO dates and plain descriptions. Text downloads apply the supported site and caller date formats. Descriptions stay plain as in Rails. With Wiki reads enabled, an associated page is rendered separately in the owning project's context. Check CommonMark and Textile, local headings, included pages, transfers to other projects and the caller's rights on each destination. An unavailable or inaccessible target contributes no content. Issue references and local images require enabled issue reads and downloads respectively. Compare repeated headings and visible custom fields across shared versions.
 

@@ -27,6 +27,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert Rails.env.test?
     assert_match(/_test\z/, @config.database)
     assert_includes %w[postgresql mysql2 trilogy], @config.adapter
+    if @config.adapter != 'postgresql'
+      offset = ActiveRecord::Base.connection.select_value('SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW())')
+      assert_equal 0, offset, 'Set the Rails MySQL session time_zone to +00:00 before loading test data'
+    end
     set_fixtures_attachments_directory
     Setting.login_required = '0'
     Setting.default_language = 'en'
@@ -345,7 +349,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user = User.generate!(:language => 'en', :admin => true)
     reader = User.generate!(:language => 'en', :mail_notification => 'all')
     role = Role.generate!(:permissions => [:view_files])
-    project = Project.generate!(:enabled_module_names => %w[files])
+    project = Project.generate!(:enabled_module_names => %w[files issue_tracking])
     User.add_to_project(reader, project, role)
     version = Version.generate!(:project => project)
     @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
@@ -366,6 +370,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     with_settings(:notified_events => []) do
       assert_save 204, 'POST', path, :version_id => version.id, :attachments => [{:token => second.token}]
     end
+    assert_equal version, second.reload.container
+    @releases = :edit
+    assert_save 422, 'DELETE', "/versions/#{version.id}.json"
     assert_equal version, second.reload.container
     item = "/attachments/#{first.id}.json"
     assert_save 204, 'PUT', item, :attachment => {:description => 'Updated'}
@@ -1545,6 +1552,200 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct release API checks category grants and reassignment locks' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @releases = :edit
+    project = Project.generate!
+    user = User.generate!
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    base = "/projects/#{project.identifier}"
+    list = "#{base}/issue_categories"
+    attrs = {:issue_category => {:name => 'Support', :assigned_to_id => user.id}}
+    assert_save 403, 'POST', "#{list}.json", attrs
+    role = Role.generate!(:permissions => [:manage_categories])
+    User.add_to_project(user, project, role)
+    assert_save 403, 'POST', "#{base}/versions.json", :version => {:name => 'Other'}
+    xml = "<issue_category><name>Support</name><assigned_to_id>#{user.id}</assigned_to_id></issue_category>"
+    assert_save 201, 'POST', "#{list}.xml", xml
+    source = project.issue_categories.find_by!(:name => 'Support')
+    assert_equal user.id, source.assigned_to_id
+    assert_save 422, 'POST', "#{list}.json", attrs
+    target = IssueCategory.create!(:project => project, :name => 'Planning')
+    path = "/issue_categories/#{source.id}"
+    assert_save 422, 'PATCH', "#{path}.json", :issue_category => {:name => target.name}
+    assert_save 204, 'PUT', "#{path}.xml", :issue_category => {:name => 'Support', :assigned_to_id => nil}
+    assert_nil source.reload.assigned_to_id
+    issue = Issue.generate!(:project => project, :category => source)
+    lock = issue.lock_version
+    assert_save 204, 'DELETE', "#{path}.json?reassign_to_id=#{target.id}"
+    assert_equal target.id, issue.reload.category_id
+    assert_equal lock + 1, issue.lock_version
+    assert_save 404, 'DELETE', "#{path}.json"
+    assert_save 204, 'DELETE', "/issue_categories/#{target.id}.xml"
+    assert_nil issue.reload.category_id
+    assert_equal lock + 2, issue.lock_version
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct release API journals lost sharing and protects linked versions' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @releases = :edit
+    Setting.notified_events = []
+    admin = User.generate!(:admin => true)
+    project = Project.generate!
+    other = Project.generate!
+    field = VersionCustomField.generate!(:field_format => 'string')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    list = "/projects/#{project.identifier}/versions"
+    attrs = {:name => 'Release', :sharing => 'system', :default_project_version => true,
+             :custom_fields => [{:id => field.id, :value => 'Testing'}], :due_date => '2028-02-29'}
+    assert_save 422, 'POST', "#{list}.xml", :version => attrs.merge(:due_date => '2027-02-29')
+    assert_save 201, 'POST', "#{list}.json", :version => attrs
+    version = project.versions.find_by!(:name => 'Release')
+    assert_equal version.id, project.reload.default_version_id
+    assert_equal 'Testing', version.custom_field_value(field.id)
+    assert_equal Date.new(2028, 2, 29), version.effective_date
+    assert_save 422, 'POST', "#{list}.json", :version => attrs
+    path = "/versions/#{version.id}"
+    issue = Issue.generate!(:project => other, :fixed_version => version)
+    lock = issue.lock_version
+    assert_save 422, 'DELETE', "#{path}.xml"
+    assert_equal version.id, issue.reload.fixed_version_id
+    xml = '<version><sharing>none</sharing><name>Release</name></version>'
+    assert_save 204, 'PATCH', "#{path}.xml", xml
+    assert_nil issue.reload.fixed_version_id
+    assert_equal lock + 1, issue.lock_version
+    detail = issue.journals.last.details.find_by!(:prop_key => 'fixed_version_id')
+    assert_equal version.id.to_s, detail.old_value
+    assert_nil detail.value
+    assert_save 204, 'DELETE', "#{path}.json"
+    assert_nil project.reload.default_version_id
+    assert_not Version.exists?(version.id)
+    assert_not CustomValue.exists?(:customized_type => 'Version', :customized_id => version.id)
+  ensure
+    https!(false)
+    other&.reload&.destroy!
+    project&.reload&.destroy!
+    field&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct release forms honor revisions and close only completed versions' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    @releases = :edit
+    @grants = :read
+    admin = User.generate!(:admin => true)
+    project = Project.generate!
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    base = "/projects/#{project.identifier}"
+    list = "#{base}/versions"
+    form = {'version[name]' => 'Past', 'version[effective_date]' => '2000-01-01',
+            'revision' => form_revision("#{list}/new")}
+    assert_save 302, 'POST', list, form
+    past = project.versions.find_by!(:name => 'Past')
+    path = "/versions/#{past.id}"
+    change = {'revision' => form_revision("#{path}/edit"), 'version[status]' => 'locked'}
+    assert_save 302, 'PATCH', path, change
+    assert_save 409, 'PATCH', path, change
+    assert_equal 'locked', past.reload.status
+    busy = Version.generate!(:project => project, :effective_date => Date.yesterday)
+    issue = Issue.generate!(:project => project, :fixed_version => busy)
+    review = form_revision("#{base}/settings?tab=versions")
+    assert_equal review, form_revision("#{base}/settings/versions")
+    close = "#{list}/close_completed"
+    assert_save 422, 'PUT', close, 'revision' => review
+    assert_save 302, 'PUT', close, 'revision' => review, 'confirm' => '1'
+    assert_equal 'closed', past.reload.status
+    assert_equal 'open', busy.reload.status
+    assert_save 302, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
+    assert_not Version.exists?(past.id)
+    cats = "#{base}/issue_categories"
+    assert_save 302, 'POST', cats, 'issue_category[name]' => 'Review', 'revision' => form_revision("#{cats}/new")
+    category = project.issue_categories.find_by!(:name => 'Review')
+    item = "/issue_categories/#{category.id}"
+    assert_save 200, 'GET', "#{base}/settings?tab=categories"
+    old = form_revision("#{item}/edit")
+    issue.update_column(:category_id, category.id)
+    assert_save 409, 'DELETE', item, 'confirm' => '1', 'revision' => old
+    assert_save 302, 'DELETE', item, 'confirm' => '1', 'revision' => form_revision("#{item}/edit")
+    assert_nil issue.reload.category_id
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct release views filter private issues and total visible hours' do
+    https!
+    @releases = :read
+    user = User.generate!
+    admin = User.generate!(:admin => true)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :view_time_entries], :issues_visibility => 'default')
+    User.add_to_project(user, project, role)
+    version = Version.generate!(:project => project, :name => 'Roadmap sample')
+    visible = Issue.generate!(:project => project, :fixed_version => version, :subject => 'Public task')
+    hidden = Issue.generate!(:project => project, :fixed_version => version, :subject => 'Private task', :is_private => true)
+    TimeEntry.generate!(:issue => visible, :hours => 1.5)
+    TimeEntry.generate!(:issue => hidden, :hours => 2)
+    base = "/projects/#{project.identifier}"
+    detail = "/versions/#{version.id}"
+    paths = ["#{base}/roadmap?with_subprojects=1&tracker_ids=1", detail, "#{detail}.txt"]
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    results = native(paths, @headers)
+    results.each do |result|
+      assert_equal 200, result['status']
+      assert result['public_task']
+      assert_not result['private_task']
+    end
+    assert_equal '1.5', results[1]['spent']
+    assert_save 403, 'GET', "#{base}/settings/versions"
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    full = native(paths, @headers)
+    assert full.all? {|result| result['private_task']}
+    assert_equal '3.5', full[1]['spent']
+    assert_save 403, 'GET', "#{detail}/edit"
+    assert_nil native(["#{base}/settings/versions"], @headers).first['revision']
+    assert_save 200, 'POST', "#{detail}/status_by", 'status_by' => 'tracker'
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+    admin&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct release pages render linked Wiki content when enabled' do
+    https!
+    @releases = :read
+    admin = User.generate!(:admin => true)
+    version = Version.create!(:project_id => 1, :name => 'Project release', :wiki_page_title => 'CookBook documentation')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    path = "/versions/#{version.id}"
+    assert_not native([path], @headers).first['wiki_link']
+    @release_wiki = true
+    with_settings(:text_formatting => 'none') do
+      native([path, '/projects/1/roadmap'], @headers).each do |result|
+        assert_equal 200, result['status']
+        assert result['wiki_link']
+      end
+    end
+  ensure
+    https!(false)
+    version&.destroy!
+    admin&.destroy!
+  end
+
   private
 
   def form_revision(path)
@@ -1644,6 +1845,13 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     if @remove
       %w[PROJECT_DELETE ISSUE_DELETE].each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
     end
+    if @releases
+      modes = %w[CATEGORY VERSION ROADMAP]
+      modes << 'WIKI' if @release_wiki
+      modes += %w[CATEGORY_WRITE VERSION_WRITE ROADMAP_WRITE] if @releases == :edit
+      modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER') if @releases == :edit
+    end
     if @policies
       modes = %w[ROLE WORKFLOW]
       modes += %w[ROLE_WRITE WORKFLOW_WRITE] if @policies == :edit
@@ -1667,7 +1875,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE'] = 'api-key'
       settings['REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE'] = 'api-key' if @personal == :email
     end
-    if method != 'GET' || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
+    writing = method != 'GET' && !paths.first.to_s.end_with?('/status_by')
+    if writing || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
@@ -1769,13 +1978,14 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                        base_url=("https" if headers else "http") + "://www.example.com") as client:
               for path in paths:
                   route = path.partition("?")[0]
-                  form = (route.startswith(("/users", "/groups", "/memberships", "/projects/", "/my/account",
+                  form = (route.startswith(("/versions/", "/issue_categories/", "/users", "/groups", "/memberships",
+                                            "/projects/", "/my/account",
                                             "/roles", "/workflows", "/trackers", "/issue_statuses"))
                           and not route.endswith((".json", ".xml", ".csv")))
                   if form and payload is not None:
                       incoming = {"Origin": "https://www.example.com", **headers}
                       response = await client.request(method, path, headers=incoming, data=payload)
-                  elif path == "/my/account.xml" and isinstance(payload, str):
+                  elif route.endswith(".xml") and isinstance(payload, str):
                       incoming = {**headers, "Content-Type": "application/xml"}
                       response = await client.request(method, path, headers=incoming, content=payload.encode())
                   elif path.startswith("/uploads."):
@@ -1793,6 +2003,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                       cache=response.headers.get("cache-control"),
                                       digest=hashlib.sha256(response.content).hexdigest()))
                   if form and response.status_code == 200:
+                      if "/roadmap" in route or route.startswith("/versions/"):
+                          spent = re.search(r"<p>([0-9.]+) h spent</p>", response.text)
+                          results[-1].update(public_task="Public task" in response.text,
+                                             private_task="Private task" in response.text,
+                                             wiki_link="Wiki · CookBook documentation" in response.text,
+                                             spent=spent[1] if spent else None)
                       for field in ("revision", "review"):
                           token = re.search('name="' + field + '" value="([a-f0-9]{64})"', response.text)
                           results[-1][field] = token[1] if token else None

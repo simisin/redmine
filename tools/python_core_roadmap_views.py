@@ -37,7 +37,7 @@ def versions(db, pid, owners, descendants=False):
     # The sharing rule is also used by the API. Do not expose a hidden owning project here.
     scope = VERSION_SHARING
     if descendants:
-        scope = " AND ((owner.lft > target.lft AND owner.rgt < target.rgt) OR (1 " + scope + "))"
+        scope = " AND ((owner.lft > target.lft AND owner.rgt < target.rgt) OR (TRUE " + scope + "))"
     return bounded_rows(db, f"""
         SELECT v.*,owner.name AS owner_name FROM versions v JOIN projects owner ON owner.id=v.project_id
         JOIN projects target ON target.id=? WHERE owner.id IN ({_marks(owners)})
@@ -219,7 +219,8 @@ def detail(db, caller, project, vid, group, today, language, *, text, manage, co
         condition, args = access.time_scope()
         ids = [row["id"] for row in rows]
         spent = db.execute(f"""
-            SELECT total(t.hours) FROM time_entries t WHERE t.issue_id IN ({_marks(ids)}) AND {condition}
+            SELECT coalesce(sum(t.hours),0.0) FROM time_entries t
+            WHERE t.issue_id IN ({_marks(ids)}) AND {condition}
         """, (*ids, *args)).fetchone()[0]
         parts.append(f'<p>{spent:g} h spent</p>')
     parts.extend([f'<form class="options" action="/versions/{vid}" method="get">',

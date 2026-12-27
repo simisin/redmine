@@ -117,8 +117,8 @@ def save_category(db, caller, project, cid, attrs, method, language, format_name
     errors = []
     if not name or not name.strip():
         errors.append(FieldError("name", "blank"))
-    if db.execute("SELECT 1 FROM issue_categories WHERE project_id=? AND name=? AND id IS NOT ?",
-                  (pid, name, cid)).fetchone():
+    if db.execute("SELECT 1 FROM issue_categories WHERE project_id=? AND name=? AND id<>?",
+                  (pid, name, cid or 0)).fetchone():
         errors.append(FieldError("name", "taken"))
     if name and len(name) > 60:
         errors.append(FieldError("name", "too_long", 60))
