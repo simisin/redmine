@@ -36,7 +36,8 @@ class ServerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "REST reads"):
                 PythonCore(db, "redmine.example", browser_mode="read")
             transfers = ("download_mode", "file_write_mode", "attachment_write_mode")
-            for key in (*transfers, "time_entry_write_mode", "membership_write_mode", "group_write_mode"):
+            for key in (*transfers, "time_entry_write_mode", "membership_write_mode", "group_write_mode",
+                        "user_write_mode", "user_delete_mode"):
                 with self.assertRaisesRegex(ValueError, "dedicated writer"):
                     PythonCore(db, "redmine.example", **{key: "oauth"})
                 if key in transfers:
@@ -290,6 +291,19 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(groups=groups, path=path), patch.object(server, "_open") as connect:
                         result = await client.delete(path, headers={"X-Redmine-API-Key": "key"})
                         self.assertEqual(result.status_code, disabled if mode == "off" else 403)
+                        connect.assert_not_called()
+
+    async def test_user_write_and_delete_modes_are_independent(self):
+        config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        for write, delete in (("oauth", "off"), ("off", "oauth")):
+            app = PythonCore(config, "redmine.example", user_write_mode=write, user_delete_mode=delete)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://redmine.example") as client:
+                for verb, path, mode in (("POST", "/users.json", write), ("PATCH", "/users/current.xml", write),
+                                         ("DELETE", "/users/2.json?lock=1", delete), ("DELETE", "/users/2.xml", delete)):
+                    with self.subTest(write=write, path=path), patch.object(server, "_open") as connect:
+                        body = b"{}" if verb != "DELETE" else b""
+                        response = await client.request(verb, path, content=body, headers={"X-Redmine-API-Key": "key"})
+                        self.assertEqual(response.status_code, 405 if mode == "off" else 403)
                         connect.assert_not_called()
 
     async def test_project_delete_requires_both_modes_for_the_same_credential(self):

@@ -294,6 +294,45 @@ off. Removing a group keeps independent grants. Edit inherited roles at
 their source. Test on an exclusive copy with no competing writers and
 check the resulting memberships on child projects before retrying a request.
 
+## Direct user administration
+
+Use the [server writer setup](#direct-project-and-issue-writes) on an
+exclusive, plugin-free PostgreSQL or MySQL test copy. Run the queue
+`init` command offline even if the other queues already exist. The following
+switches default to `off` and accept `oauth` or `oauth+api-key` over HTTPS.
+Use an active administrator. OAuth requires the `admin` scope.
+
+| Switch after `REDMINE_PYTHON_CORE_` | REST contract | Writer operations in `tools/python_catalog.py` |
+| --- | --- | --- |
+| `USER_WRITE_MODE` | [Create and edit accounts](#administrator-user-writes) | `CREATE_USER`, `UPDATE_USER` |
+| `USER_DELETE_MODE` | [Lock or remove accounts](#administrator-user-deletion) | `LOCK_USER`, `DELETE_USER` |
+
+Limit the writer to the enabled operations, including only the listed
+UPDATE columns and required sequence grants. Protect this account as an
+administrator. Group replacement also requires `GROUP_WRITE_MODE` for the
+same credential. Updating account status can lock a user independently
+of the DELETE switch. The standalone profile omits the API key and does
+not generate one on read.
+
+Finish pending project removals before deleting their owner. To transfer
+attachment authorship or remove custom field files, enable
+`ATTACHMENT_WRITE_MODE` for the caller and configure
+[bound storage and cleanup](#direct-time-entries-and-file-transfers).
+An unavailable binding rolls back the deletion. Existing Rails imports
+are preserved.
+
+Run the worker with the server connection settings and a separate account
+with SELECT and the `DELIVER_USERS` updates on `python_user_notifications`.
+Use a local test relay. Each invocation rechecks recipients, skips stale
+notices and sends at most one message.
+
+```sh
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_mail python3 tools/python_core_server_queues.py user-mail --smtp-port 2525
+```
+
+Check the relay before recovering a job left in `sending`. Never replay an
+uncertain delivery automatically. Treat the queue as private account data.
+
 ## Direct issue copies and deletions
 
 Use only an isolated server copy with the exclusive writer and HTTPS

@@ -690,6 +690,175 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct user saves preserve Rails login, preferences, grants and notices' do
+    https!
+    @accounts = true
+    admin = User.generate!(:admin => true, :language => 'en')
+    reader = User.generate!
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => reader, :action => 'api').value}
+    secret = SecureRandom.hex(20) + 'Az7!'
+    fields = {:login => 'serveraccount', :firstname => 'Test', :lastname => 'Account',
+              :mail => 'serveraccount@example.net', :password => secret, :language => 'en'}
+    attrs = {:user => fields, :pref => {:time_zone => 'Tokyo', :hide_mail => false}, :send_information => true}
+    assert_save 403, 'POST', '/users.json', attrs
+    assert_save 403, 'DELETE', "/users/#{admin.id}.json"
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    failed = native(['/users.json'], @headers, :method => 'POST', :payload => attrs, :fail_render => true)
+    assert_equal 503, failed.first['status']
+    assert_not User.exists?(:login => fields[:login])
+    assert_save 201, 'POST', '/users.json', attrs
+    user = User.find_by!(:login => fields[:login])
+    assert user.check_password?(secret)
+    assert_equal 'Tokyo', user.pref.time_zone
+    assert_not user.pref.hide_mail?
+    assert_equal 1, queued('python_user_notifications', 'user_id', user.id, user.id)
+    assert_equal [fields[:mail]], native([], @headers, :method => 'USER_MAIL')
+    assert_save 422, 'POST', '/users.xml', :user => fields.merge(:login => 'SERVERACCOUNT', :mail => 'new@example.net')
+    assert_save 422, 'POST', '/users.json', :user => fields.merge(:login => 'other', :mail => fields[:mail].upcase)
+    path = "/users/#{user.id}.json"
+    # Rails issues an API key on the administrator read. Python omits it.
+    assert_not Token.exists?(:user => user, :action => 'api')
+    profile = native([path], @headers).first
+    assert_equal 200, profile['status']
+    assert_not Token.exists?(:user => user, :action => 'api')
+    get path, :headers => @headers
+    assert_response :success
+    expected = response.parsed_body
+    assert expected.fetch('user').delete('api_key').present?
+    assert_equal Digest::SHA256.hexdigest(JSON.generate(expected)), profile['digest']
+    group = Group.generate!
+    project = Project.generate!
+    User.add_to_project(group, project, Role.find(2))
+    update = {:user => {:lastname => 'Modified', :group_ids => [group.id], :mail_notification => 'selected',
+                        :notified_project_ids => [project.id], :must_change_passwd => true}}
+    assert_save 403, 'PUT', path, update
+    assert_not_equal 'Modified', user.reload.lastname
+    @grants = true
+    assert_save 204, 'PUT', path, update
+    assert_equal 'Modified', user.reload.lastname
+    assert user.must_change_passwd?
+    assert Member.find_by!(:project => project, :user_id => user.id).mail_notification?
+    assert_save 204, 'PATCH', path, :user => {:mail => 'changed@example.net', :password => secret.reverse}
+    assert user.reload.check_password?(secret.reverse)
+    assert_equal ['changed@example.net', fields[:mail]], native([], @headers, :method => 'USER_MAIL')
+    %w[session autologin recovery].each {|action| Token.create!(:user => user, :action => action)}
+    assert_save 400, 'DELETE', "#{path}?lock=0"
+    assert_save 204, 'DELETE', "#{path}?lock=1"
+    assert user.reload.locked?
+    assert_equal ['api'], Token.where(:user => user).pluck(:action)
+    assert_save 204, 'PATCH', path, :user => {:status => 1}, :send_information => true
+    user.email_addresses.first.update_column(:address, 'Changed@example.net')
+    assert_equal [], native([], @headers, :method => 'USER_MAIL')
+    assert_save 204, 'PATCH', path, :user => {:lastname => 'Updated'}, :send_information => true
+    assert_equal 1, queued('python_user_notifications', 'user_id', user.id, user.id)
+    assert_save 204, 'DELETE', path
+    assert_not User.exists?(user.id)
+    assert_not Member.exists?(:user_id => user.id)
+    assert_not Token.exists?(:user_id => user.id)
+    assert_equal [], native([], @headers, :method => 'USER_MAIL')
+    assert_equal 0, queued('python_user_notifications', 'user_id', user.id, user.id)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    group&.destroy!
+    user.destroy! if user && User.exists?(user.id)
+    reader&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct user deletion protects pending jobs, preserves history and retires only staged imports' do
+    enable_files
+    @accounts = true
+    db = ActiveRecord::Base.connection
+    admin = User.generate!(:admin => true)
+    user = User.generate!
+    project = Project.generate!
+    issue = Issue.generate!(:project => project, :author => user)
+    issue.update_column(:assigned_to_id, user.id)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    file = stage_file(user, 'history.txt', 'Preserve this upload')
+    file.update_columns(:container_type => 'Issue', :container_id => issue.id)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    path = "/users/#{user.id}.xml"
+    db.execute(<<~SQL)
+      INSERT INTO python_project_deletions(project_id,user_id,as_admin,tree_json,created_on,content_digest)
+      VALUES(#{project.id},#{user.id},FALSE,'[]',CURRENT_TIMESTAMP,'#{'0' * 64}')
+    SQL
+    assert_save 503, 'DELETE', path
+    assert User.exists?(user.id)
+    db.execute("DELETE FROM python_project_deletions WHERE user_id=#{user.id} AND completed_on IS NULL")
+    original = @files
+    Dir.mktmpdir do |dir|
+      @files = dir
+      assert_save 503, 'DELETE', path
+      assert_equal user.id, issue.reload.author_id
+      assert_equal user.id, file.reload.author_id
+    end
+    @files = original
+    marker = '{"python_issue_import":1,"processed":0}'
+    identifiers = ['a' * 48, 'B' * 48, 'c' * 32, 'd' * 48]
+    identifiers.each_with_index do |name, i|
+      settings = i == 3 ? marker.upcase : marker
+      db.execute(<<~SQL)
+        INSERT INTO imports(type,user_id,filename,settings,created_at,updated_at)
+        VALUES('IssueImport',#{user.id},#{db.quote(name)},#{db.quote(settings)},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      SQL
+    end
+    assert_save 204, 'DELETE', path
+    assert_save 404, 'DELETE', path
+    assert_equal User.anonymous.id, issue.reload.author_id
+    assert_nil issue.assigned_to_id
+    assert_equal User.anonymous.id, file.reload.author_id
+    assert_equal 'Preserve this upload', File.binread(stored_path(file))
+    assert_equal [identifiers.first], Import.where(:user_id => user.id, :finished => true).pluck(:filename)
+    assert_equal identifiers.drop(1), Import.where(:user_id => user.id, :finished => false).order(:id).pluck(:filename)
+    assert_save 204, 'DELETE', "/attachments/#{file.id}.json"
+  ensure
+    https!(false)
+    if user
+      db.execute("DELETE FROM python_project_deletions WHERE user_id=#{user.id} AND completed_on IS NULL")
+      Import.where(:user_id => user.id).delete_all
+      user.destroy! if User.exists?(user.id)
+    end
+    project&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  test 'direct user changes require administrator scope and recheck mailbox ownership' do
+    https!
+    @accounts = true
+    admin = User.generate!(:admin => true)
+    user = User.generate!
+    old = user.mail
+    app = Doorkeeper::Application.create!(
+      :name => 'Manage users', :redirect_uri => 'http://localhost/callback', :scopes => 'admin view_issues'
+    )
+    path = "/users/#{user.id}.json"
+    %w[view_issues admin].each do |scope|
+      token = Doorkeeper::AccessToken.create!(
+        :application_id => app.id, :resource_owner_id => admin.id, :scopes => scope, :expires_in => 7200
+      )
+      @headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+      assert_save(scope == 'admin' ? 204 : 403, 'PATCH', path, :user => {:mail => 'next@example.net'})
+      assert_equal(scope == 'admin' ? 'next@example.net' : old, user.reload.mail)
+      token.revoke
+      assert_save 401, 'DELETE', path
+    end
+    assert_equal 1, queued('python_user_notifications', 'user_id', user.id, user.id)
+    replacement = User.generate!(:mail => old)
+    assert_equal [], native([], @headers, :method => 'USER_MAIL')
+    assert_equal 0, queued('python_user_notifications', 'user_id', user.id, user.id)
+  ensure
+    https!(false)
+    if app
+      Doorkeeper::AccessToken.where(:application_id => app.id).delete_all
+      app.destroy!
+    end
+    replacement&.destroy!
+    user&.destroy!
+    admin&.destroy!
+  end
+
   private
 
   def enable_files
@@ -786,13 +955,18 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
-    if method != 'GET' || @time || @grants
+    if @accounts
+      %w[USER_WRITE USER_DELETE ACCOUNT PROFILE USER_INDEX].each do |mode|
+        settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
+      end
+    end
+    if method != 'GET' || @time || @grants || @accounts
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
-    if method.start_with?('PROJECT_')
+    if method.start_with?('PROJECT_') || method == 'USER_MAIL'
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WORKER')
     end
     output, error, status = Open3.capture3(
@@ -834,6 +1008,14 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       raise
                   result = "changed"
               print(json.dumps([result]))
+              return
+          if method == "USER_MAIL":
+              from unittest.mock import patch
+              from python_core_user_mail import queue
+              with patch("smtplib.SMTP") as relay:
+                  while queue.deliver_next(app.database, 1234):
+                      pass
+                  print(json.dumps([str(call.args[0]["To"]) for call in relay.return_value.send_message.call_args_list]))
               return
           if method == "PROJECT_MAIL":
               from unittest.mock import patch

@@ -90,6 +90,8 @@ def user_attributes(data, params):
 
 
 def _preferences(db, uid, pref, policy):
+    if "hide_mail" in pref:
+        pref = {**pref, "hide_mail": bool(pref["hide_mail"])}
     if db.execute("SELECT 1 FROM user_preferences WHERE user_id=?", (uid,)).fetchone():
         for key in ("time_zone", "hide_mail"):
             if key in pref:
@@ -142,7 +144,9 @@ def _identity(db, uid, attrs, old, address, policy, errors):
     login = values["login"]
     if not re.fullmatch(r"[a-zA-Z0-9_@.-]*", login):
         errors.append(FieldError("login", "invalid"))
-    if login and db.execute("SELECT 1 FROM users WHERE login=? COLLATE NOCASE AND id IS NOT ?", (login, uid)).fetchone():
+    if login and db.execute("""
+        SELECT 1 FROM users WHERE lower(login)=lower(?) AND (? IS NULL OR id<>?)
+    """, (login, uid, uid)).fetchone():
         errors.append(FieldError("login", "taken"))
     email = attrs["mail"] if "mail" in attrs else (address["address"] if address else "")
     return values, validate_email(db, email, address, policy, errors)
@@ -160,15 +164,17 @@ def validate_email(db, raw, address, policy, errors):
         else:
             if not valid_recipient(email):
                 errors.append(FieldError("mail", "invalid"))
-        if db.execute("SELECT 1 FROM email_addresses WHERE address=? COLLATE NOCASE AND id IS NOT ?",
-                      (email, address["id"] if address else None)).fetchone():
+        aid = address["id"] if address else None
+        if db.execute("""
+            SELECT 1 FROM email_addresses WHERE lower(address)=lower(?) AND (? IS NULL OR id<>?)
+        """, (email, aid, aid)).fetchone():
             errors.append(FieldError("mail", "taken"))
     return email
 
 
 def _account(db, attrs, old, policy, values, errors):
     for flag in ("admin", "must_change_passwd"):
-        values[flag] = attrs.get(flag, old.get(flag, 0))
+        values[flag] = bool(attrs[flag]) if flag in attrs else old.get(flag, False)
     status = attrs.get("status", old.get("status", 1))
     if isinstance(status, str) and re.fullmatch(r"-?[0-9]{1,19}", status):
         status = int(status)
@@ -231,7 +237,7 @@ def _update(db, uid, old, values, password, address, email, now):
         db.execute(f"UPDATE users SET {assignments} WHERE id=? AND type='User'", (*changed.values(), uid))
     if not address:
         db.execute("""
-            INSERT INTO email_addresses(user_id,address,is_default,notify,created_on,updated_on) VALUES(?,?,1,1,?,?)
+            INSERT INTO email_addresses(user_id,address,is_default,notify,created_on,updated_on) VALUES(?,?,TRUE,TRUE,?,?)
         """, (uid, email, stamp, stamp))
     elif email != address["address"]:
         db.execute("UPDATE email_addresses SET address=?,updated_on=? WHERE id=?", (email, stamp, address["id"]))
@@ -250,7 +256,7 @@ def load_account(db, uid):
     if not row:
         raise ProjectNotFound
     old = dict(row)
-    addresses = db.execute("SELECT id,address FROM email_addresses WHERE user_id=? AND is_default=1 LIMIT 2",
+    addresses = db.execute("SELECT id,address FROM email_addresses WHERE user_id=? AND is_default=TRUE LIMIT 2",
                            (uid,)).fetchall()
     if len(addresses) > 1:
         raise ValueError("Ambiguous primary email")
@@ -259,9 +265,9 @@ def load_account(db, uid):
 
 
 def save_notifications(db, uid, notification, projects):
-    db.execute("UPDATE members SET mail_notification=0 WHERE user_id=?", (uid,))
+    db.execute("UPDATE members SET mail_notification=FALSE WHERE user_id=?", (uid,))
     if notification == "selected":
-        db.executemany("UPDATE members SET mail_notification=1 WHERE user_id=? AND project_id=?",
+        db.executemany("UPDATE members SET mail_notification=TRUE WHERE user_id=? AND project_id=?",
                        [(uid, pid) for pid in projects])
 
 

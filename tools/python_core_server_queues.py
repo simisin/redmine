@@ -73,6 +73,15 @@ def initialize_queue_tables(config):
             ){storage}
         """)
         cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS python_user_notifications (
+                id {identity} PRIMARY KEY, kind VARCHAR(32) NOT NULL, actor_login TEXT NOT NULL,
+                subject_login TEXT NOT NULL, user_id BIGINT NOT NULL, address_id BIGINT NOT NULL,
+                address TEXT NOT NULL, event_address TEXT, message_id VARCHAR(255) NOT NULL UNIQUE,
+                state VARCHAR(16) NOT NULL DEFAULT 'pending',
+                created_on {timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on {timestamp} NULL
+            ){storage}
+        """)
+        cursor.execute(f"""
             CREATE TABLE IF NOT EXISTS python_project_notifications (
                 id {identity} PRIMARY KEY, job_id BIGINT NOT NULL, address_id BIGINT NOT NULL,
                 address TEXT NOT NULL, message_id VARCHAR(255) NOT NULL UNIQUE,
@@ -86,7 +95,7 @@ def initialize_queue_tables(config):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("init", "bind", "clean-next", "files", "issue", "update", "webhook",
-                                            "delete-project", "retry-project", "project-mail"))
+                                            "delete-project", "retry-project", "project-mail", "user-mail"))
     parser.add_argument("--job-id", type=int)
     parser.add_argument("--files", type=Path)
     parser.add_argument("--smtp-port", type=int)
@@ -144,6 +153,9 @@ def main():
                 parser.error("Supply the local relay port")
             if args.command == "project-mail":
                 from python_core_project_mail import deliver_next
+            elif args.command == "user-mail":
+                from python_core_user_mail import queue
+                deliver_next = queue.deliver_next
             elif args.command == "files":
                 from python_core_file_mail import deliver_next
             else:

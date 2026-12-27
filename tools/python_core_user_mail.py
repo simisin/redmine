@@ -42,12 +42,12 @@ def enqueue(db, actor, uid, login, notify, admin_changed, *, removed=False):
     if not notify and not admin_changed:
         return
     recipients = db.execute("""
-        SELECT 'account',user_id,id,address FROM email_addresses WHERE ? AND user_id=? AND is_default=1
+        SELECT 'account',user_id,id,address FROM email_addresses WHERE ? AND user_id=? AND is_default=TRUE
         UNION ALL
         SELECT ?,u.id,e.id,e.address FROM users u JOIN email_addresses e ON e.user_id=u.id
-        WHERE ? AND u.type='User' AND u.status=1 AND u.admin=1 AND (e.is_default=1 OR e.notify=1)
+        WHERE ? AND u.type='User' AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)
         LIMIT ?
-    """, (notify, uid, "removed" if removed else "admin", admin_changed, MAX_ROWS + 1)).fetchall()
+    """, (bool(notify), uid, "removed" if removed else "admin", bool(admin_changed), MAX_ROWS + 1)).fetchall()
     _store(db, actor, login, recipients)
 
 
@@ -70,10 +70,10 @@ def enqueue_changes(db, actor, uid, old, values, address, email, password, notif
     enqueue(db, actor, uid, login, active and notify and not activation, elevated != was_admin, removed=was_admin)
     if activation or password:
         recipients = db.execute("""
-            SELECT 'activated',user_id,id,address FROM email_addresses WHERE ? AND user_id=? AND is_default=1
+            SELECT 'activated',user_id,id,address FROM email_addresses WHERE ? AND user_id=? AND is_default=TRUE
             UNION ALL
             SELECT 'password',user_id,id,address FROM email_addresses
-            WHERE ? AND user_id=? AND (is_default=1 OR notify=1) AND address<>'admin@dummy.invalid'
+            WHERE ? AND user_id=? AND (is_default=TRUE OR notify=TRUE) AND address<>'admin@dummy.invalid'
             LIMIT ?
         """, (activation, uid, password, uid, MAX_ROWS + 1)).fetchall()
         _store(db, actor, login, recipients)
@@ -91,7 +91,7 @@ def enqueue_address(db, actor, uid, login, kind, affected, *, former=None):
     """Queue individual notices, including a disabled or removed mailbox itself."""
     rows = db.execute("""
         SELECT id,address FROM email_addresses
-        WHERE user_id=? AND (is_default=1 OR notify=1 OR address=?) ORDER BY id LIMIT ?
+        WHERE user_id=? AND (is_default=TRUE OR notify=TRUE OR address=?) ORDER BY id LIMIT ?
     """, (uid, affected, MAX_ROWS + 1)).fetchall()
     if len(rows) > MAX_ROWS:
         raise ValueError("Too many address recipients")
@@ -114,13 +114,13 @@ def _address_notice(db, row):
         # A deleted address no longer has a row. Never follow a reassignment.
         owner = db.execute("""
             SELECT 0 AS is_default FROM users WHERE id=:user_id AND type='User'
-            AND NOT EXISTS (SELECT 1 FROM email_addresses WHERE address=:address COLLATE NOCASE)
+            AND NOT EXISTS (SELECT 1 FROM email_addresses WHERE lower(address)=lower(:address))
         """, dict(row)).fetchone()
     else:
         owner = db.execute("""
             SELECT e.is_default FROM email_addresses e JOIN users u ON u.id=e.user_id
             WHERE u.type='User' AND u.id=:user_id AND e.id=:address_id AND e.address=:address
-            AND (e.is_default=1 OR e.notify=1 OR (:kind='alias_disabled' AND e.address=:event_address))
+            AND (e.is_default=TRUE OR e.notify=TRUE OR (:kind='alias_disabled' AND e.address=:event_address))
         """, dict(row)).fetchone()
     if not owner:
         return None
@@ -196,19 +196,25 @@ def _message(db, row):
 
 
 def _recipient(db, row):
-    return db.execute("""
-        SELECT u.auth_source_id,s.name FROM users u
+    user = db.execute("""
+        SELECT u.auth_source_id,s.name,u.login,e.address FROM users u
         JOIN email_addresses e ON e.id=:address_id AND e.user_id=u.id
         LEFT JOIN auth_sources s ON s.id=u.auth_source_id
         WHERE u.id=:user_id AND u.type='User' AND (
-            (:kind='email' AND e.is_default=1 AND NOT EXISTS (
-                SELECT 1 FROM email_addresses WHERE address=:address COLLATE NOCASE))
+            (:kind='email' AND e.is_default=TRUE AND NOT EXISTS (
+                SELECT 1 FROM email_addresses WHERE lower(address)=lower(:address)))
             OR (e.address=:address AND (
-                (:kind='account' AND u.login=:subject_login AND e.is_default=1 AND u.status IN (1,2))
-                OR (:kind='activated' AND e.is_default=1 AND u.status=1)
-                OR (:kind='password' AND (e.is_default=1 OR e.notify=1))
-                OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=1 AND (e.is_default=1 OR e.notify=1)))))
+                (:kind='account' AND u.login=:subject_login AND e.is_default=TRUE AND u.status IN (1,2))
+                OR (:kind='activated' AND e.is_default=TRUE AND u.status=1)
+                OR (:kind='password' AND (e.is_default=TRUE OR e.notify=TRUE))
+                OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)))))
     """, dict(row)).fetchone()
+    # A case-insensitive server collation can match a stale delivery target.
+    if not user or (row["kind"] != "email" and user["address"] != row["address"]):
+        return None
+    if row["kind"] == "account" and user["login"] != row["subject_login"]:
+        return None
+    return user
 
 
 def _format_message(row, settings, url, subject, lines):
