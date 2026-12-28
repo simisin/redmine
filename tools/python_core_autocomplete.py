@@ -70,7 +70,7 @@ def _issues(db, caller, project, params, question):
     _scope(db, caller, pid, scope, conditions, args)
     if status:
         conditions.append("s.is_closed=?")
-        args.append(int(status == "c"))
+        args.append(status == "c")
     if excluded:
         conditions.append("i.id<>?")
         args.append(int(excluded))

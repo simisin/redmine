@@ -37,7 +37,7 @@ LINK = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository/(?P<repo>[a-zA-Z0-9_-]{1,100})"
     rf"/revisions/(?P<rev>{SHA})/issues(?:/(?P<iid>[1-9][0-9]{{0,18}}))?(?:\.(?P<format>json|xml))?"
 )
-ELIGIBLE = """r.type='Repository::Git' AND r.git_host_reference_only=1
+ELIGIBLE = """r.type='Repository::Git' AND r.git_host_reference_only=TRUE
     AND r.git_host_checkpoint_ref IS NOT NULL AND EXISTS (
         SELECT 1 FROM changesets c WHERE c.repository_id=r.id AND c.scmid=r.git_host_checkpoint_sha)
     AND EXISTS (SELECT 1 FROM enabled_modules e WHERE e.project_id=r.project_id AND e.name='repository')"""
@@ -48,14 +48,22 @@ def _lookup(db, pid, repo, browser):
         # Match Rails' project entry point. Check eligibility only after choosing
         # the default or first row so an unsupported default cannot be bypassed.
         choices = db.execute("""SELECT id,is_default FROM repositories WHERE project_id=?
-            ORDER BY is_default DESC,id LIMIT 2""", (pid,)).fetchall()
+            ORDER BY CASE WHEN is_default THEN 0 ELSE 1 END,id LIMIT 2""", (pid,)).fetchall()
         if not choices or len(choices) == 2 and choices[0]["is_default"] and choices[1]["is_default"]:
             return None
         repo = str(_id(choices[0]["id"]))
-    column = "is_default" if not repo else "id" if repo.isdigit() else "identifier"
+    if not repo:
+        column, value = "is_default", True
+    elif repo.isdigit():
+        value = int(repo)
+        if not 0 < value < 2**63:
+            return None
+        column = "id"
+    else:
+        column, value = "identifier", repo
     rows = db.execute(f"""SELECT id,identifier,url,git_host_checkpoint_ref,git_host_checkpoint_sha
         FROM repositories r WHERE r.project_id=? AND r.{column}=? AND {ELIGIBLE} LIMIT 2""",
-                      (pid, repo or 1)).fetchall()
+                      (pid, value)).fetchall()
     return rows[0] if len(rows) == 1 else None
 
 
@@ -230,7 +238,7 @@ def change_repository(database, credential, route, method, query, headers, body,
 def _switcher(db, repo, mapping, key):
     """List only other imported, registered repositories in the authorized project."""
     rows = db.execute(f"""SELECT id,substr(identifier,1,100),url FROM repositories r
-        WHERE project_id=? AND id<>? AND {ELIGIBLE} ORDER BY is_default DESC,id LIMIT ?""",
+        WHERE project_id=? AND id<>? AND {ELIGIBLE} ORDER BY CASE WHEN is_default THEN 0 ELSE 1 END,id LIMIT ?""",
                       (repo.project, repo.id, MAX_ROWS))
     items = []
     for rid, name, url in rows:

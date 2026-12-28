@@ -674,9 +674,45 @@ inserts. Preserve HTTPS Origin and form tokens. Reload after a conflict
 suite with `-i /direct_browser_projects/` on each adapter. To roll back,
 disable these switches together, restart and drain pending deliveries.
 
-Keep browser project files, repositories, search, Wiki, news, documents,
-forums and project lifecycle administration on Rails. Existing activity
+Enable [search and Git history](#direct-search-and-git-history) separately.
+Keep browser project files, Wiki, news, documents, forums and project
+lifecycle administration on Rails. Existing activity
 events can appear without enabling the corresponding editor.
+
+## Direct search and Git history
+
+On a plugin-free PostgreSQL or MySQL test copy, start with
+[local project sessions](#direct-browser-projects). Set
+`REDMINE_PYTHON_CORE_BROWSER_SEARCH_MODE=read` and restart. Check
+[global and project search](#browser-search) with a nonadministrator.
+Enable [browser issues](#direct-browser-issues) for issue suggestions,
+shortcuts and the issue list filter. Wiki suggestions remain on Rails.
+Compare counts, ordering, pagination and literal matches under the target
+database collation. Search terms appear in URLs.
+
+To read Git history on Linux, configure the
+[operator registry and mirror root](#standalone-repository-browser).
+Use an existing imported checkpoint and a complete bare mirror. Review
+existing repository switches before upgrading. These routes now accept
+the following independent modes on both server databases.
+
+| Client | Read | Change issue links |
+| --- | --- | --- |
+| [Local HTTPS session](#browser-git-repositories) | `BROWSER_REPOSITORY_MODE=read` with browser projects | `BROWSER_REPOSITORY_MODE=read+links` with browser issue reads |
+| [Header credential](#related-issues-on-git-revisions) | `REPOSITORY_MODE` | Enable `REPOSITORY_WRITE_MODE` and `ISSUE_MODE` for the same credential |
+
+Prefix the table entries with `REDMINE_PYTHON_CORE_`. Header modes accept
+`oauth` or `oauth+api-key`. Local sessions work with REST disabled.
+For link changes, give the [dedicated writer](#direct-project-and-issue-writes)
+the `LINK_CHANGESET` and `UNLINK_CHANGESET` operations on
+`changesets_issues`. Keep the mirror read-only. Browsing and linking do
+not fetch commits or advance synchronization.
+
+Run the server suite on each isolated adapter with
+`-i '/direct_(browser_search|Git_history)/'`. The Git fixture requires
+Linux, Git and prlimit. It simulates the separate worker UID. Verify actual
+ownership and permissions before deployment. To roll back, set the search
+and repository switches to `off` and restart. Existing links persist.
 
 ## Direct browser issues
 
@@ -1571,7 +1607,8 @@ worker requirements and verify delivery separately before relying on it.
 ### Browser Git repositories
 
 Enable [browser projects](#browser-projects) on a plugin-free SQLite copy
-and configure the [standalone Git mirror registry](#standalone-repository-browser)
+or use [direct server sessions](#direct-search-and-git-history).
+Configure the [standalone Git mirror registry](#standalone-repository-browser)
 on Linux. Set `REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_MODE=read` and restart.
 The default is `off`. This local HTTPS session mode works with REST disabled.
 Header clients still need separate repository and issue settings.
@@ -3136,7 +3173,7 @@ Select types with `issues=1`, `news=1`, `documents=1`, `changesets=1`, `wiki_pag
 
 Search keeps the first five distinct eligible terms and supports quoted phrases. A single Han character qualifies. Without an eligible term the JSON count is null and the XML count is empty. All terms must match by default. Send an empty `all_words=` for any term. Match notes, custom values and attachments separately so unrelated rows cannot satisfy one phrase or combine to satisfy all terms.
 
-Apply visibility before counting or paging. Rank events by whole seconds, then descending ID, then search type registration order. Use `limit` with `offset` or `page` across the combined results. Use `nometa=1` or `X-Redmine-Nometa` to omit pagination metadata. The reader loads descriptions of up to 48 KiB for the selected page. Event links use the configured public origin. A supported account language takes precedence over `Accept-Language` for localized titles. The API returns plain event text. HTML highlighting stays on Rails.
+Apply visibility before counting or paging. Rank events by whole seconds, then descending ID, then search type registration order. Use `limit` with `offset` or `page` across the combined results. Use `nometa=1` or `X-Redmine-Nometa` to omit pagination metadata. The reader loads descriptions of up to 48 KiB for the selected page. Event links use the configured public origin. A supported account language takes precedence over `Accept-Language` for localized titles. The API returns plain event text. [Browser search](#browser-search) highlights matching terms.
 
 ### Authenticated search
 

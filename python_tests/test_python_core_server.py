@@ -43,12 +43,21 @@ class ServerTest(unittest.TestCase):
             for feature in ("project_settings", "membership", "roadmap"):
                 with self.assertRaisesRegex(ValueError, "requires browser projects"):
                     PythonCore(target, "redmine.example", browser_mode="local", **{f"browser_{feature}_mode": "edit"})
-            for feature in ("project_file", "wiki", "repository", "search", "news", "document", "forum"):
+            for feature in ("project_file", "wiki", "news", "document", "forum"):
                 with self.assertRaisesRegex(ValueError, "Unsupported server browser project feature"):
                     PythonCore(target, "redmine.example", browser_mode="local", browser_project_mode="read",
                                **{f"browser_{feature}_mode": "read"})
             with self.assertRaisesRegex(ValueError, "local browser authentication"):
                 PythonCore(target, "redmine.example", browser_issue_mode="read")
+            local = {"browser_mode": "local", "browser_project_mode": "read"}
+            with self.assertRaisesRegex(ValueError, "Browser search requires"):
+                PythonCore(target, "redmine.example", browser_mode="local", browser_search_mode="read")
+            with self.assertRaisesRegex(ValueError, "require browser issue reads"):
+                PythonCore(target, "redmine.example", **local, browser_repository_mode="read+links")
+            with self.assertRaisesRegex(ValueError, "registry and a mirror root"):
+                PythonCore(target, "redmine.example", **local, browser_repository_mode="read")
+            with self.assertRaisesRegex(ValueError, "dedicated writer"):
+                PythonCore(db, "redmine.example", repository_write_mode="oauth")
             for mode in ("read", "edit", "edit+files"):
                 with self.assertRaisesRegex(ValueError, "requires browser authentication"):
                     PythonCore(target, "redmine.example", browser_time_mode=mode)
@@ -802,6 +811,38 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.get(path, headers={"Cookie": "foreign=1"})).status_code, 403)
                 self.assertEqual((await client.post("/my/page", data={"id": "1"})).status_code, 405)
                 self.assertEqual((await client.post("/login", data={"id": "1"})).status_code, 403)
+            connect.assert_not_called()
+
+    async def test_server_search_and_git_modes_check_credentials_before_connecting(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader")
+        enabled = replace(config, writer="writer")
+        mirror = {"registry": Path("/private/registry"), "mirror_root": Path("/private/mirrors")}
+        local = {"browser_mode": "local", "browser_project_mode": "read", "browser_search_mode": "read"}
+        basic = PythonCore(enabled, "redmine.example", **local)
+        browser = PythonCore(enabled, "redmine.example", **local, **mirror,
+                             browser_issue_mode="read", browser_repository_mode="read+links")
+        api = PythonCore(config, "redmine.example", **mirror, repository_mode="oauth")
+        repo = "/projects/demo/repository"
+        link = repo + "/1/revisions/" + "a" * 40 + "/issues"
+        key = {"X-Redmine-API-Key": "key"}
+        with patch.object(server, "_open") as connect:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=basic), base_url="https://redmine.example") as client:
+                for path in (repo, "/issues/auto_complete.json", "/wiki_pages/auto_complete"):
+                    self.assertEqual((await client.get(path)).status_code, 404, path)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=browser), base_url="https://redmine.example") as client:
+                for path in ("/search", "/projects/demo/search", "/issues/auto_complete.json", repo):
+                    self.assertEqual((await client.get("http://redmine.example" + path)).status_code, 403, path)
+                    self.assertEqual((await client.get(path, headers=key)).status_code, 404, path)
+                    self.assertEqual((await client.post(path)).status_code, 405, path)
+                self.assertEqual((await client.get(link)).status_code, 405)
+                self.assertEqual((await client.post(link + ".json")).status_code, 404)
+                self.assertEqual((await client.delete(link + "/1")).status_code, 405)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="https://redmine.example") as client:
+                self.assertEqual((await client.get(repo)).status_code, 401)
+                self.assertEqual((await client.get(repo, headers=key)).status_code, 403)
+                self.assertEqual((await client.get(repo, headers={**key, "Cookie": "foreign=1"})).status_code, 403)
+                self.assertEqual((await client.post(link + ".json", headers=key)).status_code, 404)
+                self.assertEqual((await client.get("/search")).status_code, 404)
             connect.assert_not_called()
 
     async def test_browser_projects_check_routes_and_credentials_before_connecting(self):
