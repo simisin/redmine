@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Authenticated project and release file management on a standalone SQLite copy."""
+"""Authenticated project and release file management in the standalone Python core."""
 
 import asyncio
 from contextlib import ExitStack

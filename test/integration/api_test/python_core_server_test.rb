@@ -2930,6 +2930,152 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser project files share storage with release files and count downloads in read mode' do
+    with_file_browser do |user, project, path|
+      version = Version.generate!(:project => project)
+      release = "/versions/#{version.id}"
+      assert browse(release).at_css("a[href='/projects/#{project.id}/files/new?version_id=#{version.id}']")
+      content = "Release notes #{project.id}"
+      fields = browser_fields("#{path}/new", path)
+      upload = fields.merge('upload' => ['files[]', 'guide.txt', content], 'description' => 'Stable <release>')
+      browse(path, upload, :status => 302, :location => path)
+      first = project.attachments.reload.sole
+      assert_equal user, first.author
+      assert_equal 'Stable <release>', first.description
+      browse(path, fields.merge('version_id' => version.id.to_s, 'upload' => ['files[]', 'release.txt', content]),
+             :status => 302, :location => path)
+      second = version.attachments.reload.sole
+      assert_equal stored_path(first), stored_path(second)
+      assert_equal content, File.binread(stored_path(first))
+      assert_includes browse(release).text, 'release.txt'
+      remove = "#{path}/#{first.id}/delete"
+      delete = browser_fields(path, remove).merge('confirm' => '1')
+      @browser_modes['PROJECT_FILE_MODE'] = 'read'
+      list = browse("#{path}?sort=size:desc")
+      assert_equal %w[guide.txt release.txt], list.css('article.file h3').map(&:text)
+      assert_includes list.text, 'Stable <release>'
+      assert_nil list.at_css("a[href='#{path}/new']")
+      assert_nil list.at_css("form[action='#{remove}']")
+      browse("#{path}/new", :status => 403)
+      browse(path, upload, :status => 403)
+      browse(remove, delete, :status => 403)
+      browse('/attachments/download/4', :status => 403)
+      list.css('article.file a[download]').each do |link|
+        assert_equal content, browse(link['href'], :raw => true)
+      end
+      assert_equal [1, 1], [first.reload.downloads, second.reload.downloads]
+      @browser_modes['PROJECT_FILE_MODE'] = 'edit'
+      browse(remove, delete.merge('authenticity_token' => fields['authenticity_token']), :status => 403)
+      browse(remove, delete, :status => 302, :location => path)
+      assert_not Attachment.exists?(first.id)
+      assert_equal content, File.binread(stored_path(second))
+      remove = "#{path}/#{second.id}/delete"
+      delete = browser_fields(path, remove).merge('confirm' => '1')
+      second.update_column(:description, 'Changed after rendering')
+      browse(remove, delete, :status => 409)
+      assert File.exist?(stored_path(second))
+      browse(remove, browser_fields(path, remove).merge('confirm' => '1'), :status => 302)
+      assert_not Attachment.exists?(second.id)
+      assert_not File.exist?(stored_path(second))
+    end
+  end
+
+  test 'direct browser project files recheck versions, privileges, storage and upload tokens' do
+    role = nil
+    with_file_browser do |user, project, path|
+      data = {'upload' => ['files[]', 'release.txt', "Release #{project.id}"]}
+      stale = browser_fields("#{path}/new", path)
+      version = Version.generate!(:project => project)
+      browse(path, stale.merge(data), :status => 409)
+      fields = browser_fields("#{path}/new?version_id=#{version.id}", path).merge(data)
+      browse(path, fields.merge('version_id' => (version.id + 1).to_s), :status => 400)
+      browse(path, fields.except('authenticity_token'), :status => 403)
+      browse(path, fields, :origin => 'https://other.example', :status => 403)
+      with_busy_writer {browse(path, fields, :status => 503)}
+      Dir.mktmpdir do |unbound|
+        @browser_files = unbound
+        browse(path, fields, :status => 503)
+      end
+      @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+      role = Role.generate!(:permissions => [:view_files])
+      User.add_to_project(user, project, role)
+      user.update_column(:admin, false)
+      assert_nil browse(path).at_css("a[href='#{path}/new']")
+      browse(path, fields, :status => 403)
+      project.disable_module!(:files)
+      browse(path, :status => 403)
+      assert_not Attachment.exists?(:author => user)
+    end
+  ensure
+    role&.destroy!
+  end
+
+  test 'direct browser project files roll back all blobs on notice failure and queue one notice on retry' do
+    reader = role = nil
+    with_file_browser do |_user, project, path|
+      reader = User.generate!(:language => 'en', :mail_notification => 'all')
+      role = Role.generate!(:permissions => [:view_files])
+      User.add_to_project(reader, project, role)
+      with_settings(:notified_events => ['file_added'], :protocol => 'https', :host_name => 'redmine.example') do
+        data = browser_fields("#{path}/new", path).merge(
+          'batch' => [['z.txt', "Last #{project.id}"], ['a.txt', "First #{project.id}"]]
+        )
+        files = -> {Dir.glob(File.join(@browser_files, '**', '*')).select {|file| File.file?(file)}}
+        before = files.call
+        result = native([path], {'Cookie' => @browser_cookie, 'Origin' => 'https://www.example.com'},
+                        :method => 'BROWSER', :payload => data, :fail_event => true)
+        assert_equal 503, result['status']
+        assert_equal before, files.call
+        assert_empty project.attachments.reload
+        assert_equal 0, queued('python_file_notifications', 'project_id', project.id, reader.id)
+        browse(path, data, :status => 302)
+        assert_equal %w[a.txt z.txt], browse(path).css('article.file h3').map(&:text)
+        assert_equal 1, queued('python_file_notifications', 'project_id', project.id, reader.id)
+        assert_equal ['disabled'], native([], {}, :method => 'FILE_MAIL')
+        assert_equal 1, queued('python_file_notifications', 'project_id', project.id, reader.id)
+        with_settings(:rest_api_enabled => '1') do
+          assert_equal [true], native([], {}, :method => 'FILE_MAIL')
+        end
+        assert_equal 0, queued('python_file_notifications', 'project_id', project.id, reader.id)
+        project.attachments.reload.each do |file|
+          remove = "#{path}/#{file.id}/delete"
+          browse(remove, browser_fields(path, remove).merge('confirm' => '1'), :status => 302)
+        end
+        assert_equal before, files.call
+      end
+    end
+  ensure
+    reader&.destroy!
+    role&.destroy!
+  end
+
+  test 'direct project file forms use header credentials independently of browser sessions' do
+    enable_files
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[files])
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    app = Doorkeeper::Application.create!(
+      :name => 'File viewer', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project'
+    )
+    token = Doorkeeper::AccessToken.create!(
+      :application_id => app.id, :resource_owner_id => user.id, :scopes => 'view_project', :expires_in => 7200
+    )
+    path = "/projects/#{project.identifier}/files"
+    assert_equal 403, native([path], {'Authorization' => "Bearer #{token.plaintext_token}"}).first['status']
+    data = {'revision' => form_revision("#{path}/new"), 'upload' => ['files[]', 'notes.txt', "Notes #{project.id}"]}
+    assert_save 302, 'POST', path, data
+    file = project.attachments.reload.sole
+    assert_equal "Notes #{project.id}", File.binread(stored_path(file))
+    assert_save 302, 'POST', "#{path}/#{file.id}/delete", 'confirm' => '1', 'revision' => form_revision(path)
+    assert_not File.exist?(stored_path(file))
+  ensure
+    https!(false)
+    token&.destroy!
+    app&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
   test 'direct browser projects keep read-only tabs separate from edits' do
     modes = {'PROJECT_SETTINGS_MODE' => 'read', 'MEMBERSHIP_MODE' => 'read', 'ROADMAP_MODE' => 'read'}
     with_project_browser(modes) do |user, project, base|
@@ -3776,6 +3922,16 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  def with_file_browser
+    skip 'Requires a bound test directory' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+    @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    modes = {'PROJECT_MODE' => 'read', 'PROJECT_FILE_MODE' => 'edit', 'ROADMAP_MODE' => 'read'}
+    with_browser_workspace('/projects', %w[issue_tracking files], modes) do |user, project|
+      yield user, project, "/projects/#{project.identifier}/files"
+    end
+  end
+
   def with_project_browser(modes)
     modules = %w[issue_tracking time_tracking wiki news]
     with_browser_workspace('/projects', modules, {'PROJECT_MODE' => 'read'}.merge(modes)) do |user, project|
@@ -3896,7 +4052,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
   end
 
   def stored_path(file)
-    File.join(@files, file.disk_directory, file.disk_filename)
+    File.join(@browser_files || @files, file.disk_directory, file.disk_filename)
   end
 
   def stage_file(user, name, data)
@@ -4086,7 +4242,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               execute = Writer.execute
 
               def interrupt(self, sql, args=()):
-                  if sql.startswith(("INSERT INTO project_sprint_events", "UPDATE imports SET settings=")):
+                  if sql.lstrip().startswith(("INSERT INTO project_sprint_events", "UPDATE imports SET settings=",
+                                              "INSERT INTO python_file_notifications")):
                       raise ValueError("Simulated write failure")
                   return execute(self, sql, args)
 
@@ -4156,7 +4313,13 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       return
                   if method == "FILE_MAIL":
                       import python_core_file_mail
-                      print(json.dumps([python_core_file_mail.deliver_next(app.database, 1234)]))
+                      from python_catalog import ApiDisabled
+                      try:
+                          print(json.dumps([python_core_file_mail.deliver_next(app.database, 1234)]))
+                      except ApiDisabled:
+                          assert not relay.called
+                          print(json.dumps(["disabled"]))
+                          return
                       assert relay.return_value.send_message.call_count == 1
                       return
                   if method == "CREATION_MAIL":
@@ -4180,7 +4343,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                           response = await client.post(paths[0], headers=headers, json=payload)
                   else:
                       files = None
-                      if payload and "upload" in payload:
+                      if payload and "batch" in payload:
+                          files = [("files[]", (name, content.encode(), "text/plain")) for name, content in payload.pop("batch")]
+                      elif payload and "upload" in payload:
                           field, name, content = payload.pop("upload")
                           files = {field: (name, content.encode(), "text/plain")}
                       response = await client.request(request, paths[0], headers=headers, data=payload, files=files)
@@ -4208,7 +4373,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   if form and payload is not None and not re.fullmatch(r"/projects/[^/]+/issues(?:/new)?", route):
                       incoming = {"Origin": "https://www.example.com", **headers}
                       data, files = payload, None
-                      if (time_form or csv_form) and "upload" in payload:
+                      if (time_form or csv_form or route.endswith("/files")) and "upload" in payload:
                           data = payload.copy()
                           field, name, content = data.pop("upload")
                           files = {field: (name, content.encode(), "text/csv" if csv_form else "text/plain")}

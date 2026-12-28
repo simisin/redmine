@@ -186,8 +186,7 @@ class PythonCore:
         if browser_mode not in ("off", "local"):
             raise ValueError("Invalid browser authentication mode")
         if isinstance(database, ServerDatabase):
-            unsupported = (browser_project_file_mode, browser_wiki_mode,
-                           browser_news_mode, browser_document_mode, browser_forum_mode)
+            unsupported = (browser_wiki_mode, browser_news_mode, browser_document_mode, browser_forum_mode)
             if any(mode != "off" for mode in unsupported):
                 raise ValueError("Unsupported server browser project feature")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
@@ -506,6 +505,8 @@ class PythonCore:
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
         use_projects = bool(self.browser_projects) and not header_auth
         search_page = BROWSER_SEARCH.fullmatch(path) if use_projects and self.browser_search else None
+        use_files = use_projects and self.browser_project_file_mode != "off"
+        file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
         use_wiki = use_projects and self.browser_wiki_mode != "off"
         autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
@@ -610,7 +611,7 @@ class PythonCore:
         home = self.browser_attempts is not None and path in ("/", "/robots.txt")
         browser = browser_account or browser_page or home
         if server and not (browser or browser_project or wizard or project or action or binary or time_issue or download or group_users
-                           or search_page or autocomplete or repository or related
+                           or search_page or autocomplete or repository or related or file_page
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
                            or issue_interaction or browser_upload or delegated or subscription
@@ -635,8 +636,6 @@ class PythonCore:
         user = USER_PATH.fullmatch(path)
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
         wiki_edits = use_wiki and self.browser_wiki_mode.startswith("edit")
-        use_files = use_projects and self.browser_project_file_mode != "off"
-        file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
         local_content = self.browser_content if use_projects else {}
         content_reaction = (content_reaction_route(path, local_content)
                             if self.browser_content_reaction_mode == "edit" else None)
@@ -968,7 +967,7 @@ class PythonCore:
             elif not (browser or browser_project or related or issue_interaction or browser_upload or delegated or subscription
                       or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
-                      or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save
+                      or role_page or workflow_page or settings or category or version or roadmap or file_page or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
                       or (linked and reader is read_issues)
                       or (linked and reader is self.attachment_reader)
@@ -1469,7 +1468,7 @@ class PythonCore:
                             downloads = self.files is not None and _accepts(self.download_mode, header)
                             content = ReleaseOptions(
                                 wiki=_accepts(self.wiki_mode, header), issues=_accepts(self.issue_mode, header),
-                                files=_accepts(self.file_mode, header), upload=file_writes and not server,
+                                files=_accepts(self.file_mode, header), upload=file_writes,
                                 thumbnails=self.thumbnails,
                                 downloads=downloads, wiki_downloads=downloads,
                             )
