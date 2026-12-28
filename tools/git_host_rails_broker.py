@@ -911,22 +911,60 @@ def _environment() -> dict[str, str]:
     return environment
 
 
+def _check_driver_tree(directory: Path, engine: str) -> None:
+    """Trust the complete isolated driver directory, including any cached bytecode."""
+    package = "psycopg" if engine == "postgresql" else "pymysql"
+    try:
+        launcher._trusted_path(directory / package / "__init__.py", regular=True)
+        pending = [directory]
+        while pending:
+            for entry in pending.pop().iterdir():
+                info = entry.lstat()
+                if info.st_uid != 0 or info.st_mode & 0o022:
+                    raise client.BrokerError()
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry)
+                elif not stat.S_ISREG(info.st_mode):
+                    raise client.BrokerError()
+    except (OSError, RuntimeError, launcher.LauncherError) as exc:
+        raise client.BrokerError() from exc
+
+
 def _v1_command(script, argv, policy, check_source):
+    env = _environment()
+    prefix = "REDMINE_GIT_BROKER_"
+    keys = {prefix + k for k in ("DB_ENGINE", "DB_NAME", "DB_USER", "DB_WRITER", "DB_SOCKET", "DRIVER_DIR")}
+    settings = {k: v for k, v in os.environ.items() if k.startswith(prefix + "DB_") or k == prefix + "DRIVER_DIR"}
     database = os.environ.get("REDMINE_GIT_BROKER_SQLITE_DB")
     locks = os.environ.get("REDMINE_GIT_BROKER_LOCK_DIR")
-    if database is None and locks is None:
+    if database is None and locks is None and not settings:
         path = ROOT / "tools" / SCRIPTS[script][0]
         if check_source and not _safe_script(path):
             raise client.BrokerError()
-        return [str(RAILS), "runner", str(path), *argv]
+        return [str(RAILS), "runner", str(path), *argv], env
 
-    if (not database or not locks or not Path(database).is_absolute() or not Path(locks).is_absolute()
+    if (not locks or not Path(locks).is_absolute()
             or os.geteuid() != policy.broker_uid or os.geteuid() in {0, policy.fetch_uid}):
         raise client.BrokerError()
     path = ROOT / "tools" / "python_core_git_worker.py"
     if check_source and not _safe_script(path, native=True):
         raise client.BrokerError()
-    return ["/usr/bin/python3", "-I", "-S", "-B", str(path), database, locks, script, *argv]
+    if settings:
+        if set(settings) != keys or not all(settings.values()) or database is not None:
+            raise client.BrokerError()
+        engine = settings[prefix + "DB_ENGINE"]
+        drivers = Path(settings[prefix + "DRIVER_DIR"])
+        if (engine not in ("postgresql", "mysql") or not drivers.is_absolute()
+                or not Path(settings[prefix + "DB_SOCKET"]).is_absolute()
+                or settings[prefix + "DB_USER"] == settings[prefix + "DB_WRITER"]):
+            raise client.BrokerError()
+        if check_source:
+            _check_driver_tree(drivers, engine)
+        env.update(settings)
+        database = "--server"
+    elif not database or not Path(database).is_absolute():
+        raise client.BrokerError()
+    return ["/usr/bin/python3", "-I", "-S", "-B", str(path), database, locks, script, *argv], env
 
 
 def _safe_script(path: Path, *, native=False) -> bool:
@@ -1802,11 +1840,11 @@ def dispatch(request: object, peer_uid: int, policy: client.Policy,
             or type(timeout) not in (int, float) or not 0 < timeout <= 60
             or type(output_limit) is not int or not 0 < output_limit <= SCRIPTS[script][1]):
         raise client.BrokerError()
-    command = _v1_command(script, argv, policy, check_source)
+    command, environment = _v1_command(script, argv, policy, check_source)
     try:
         code, output = runner(command, timeout=timeout,
                               output_limit=output_limit, memory_limit=2 * 1024**3,
-                              failure_code="bridge_failed", cwd=ROOT, env=_environment())
+                              failure_code="bridge_failed", cwd=ROOT, env=environment)
         if code != 0 or output.count(b"\n") != 1 or not output.endswith(b"\n"):
             raise client.BrokerError()
         return _json_object(output, "bridge_failed")

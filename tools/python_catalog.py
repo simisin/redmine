@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
-from python_core_server import ServerDatabase, check_git_constraints, server_snapshot
+from python_core_server import GIT_REFRESH_OPERATIONS, ServerDatabase, check_git_constraints, server_snapshot
 from python_core_project_content import DIRECT, INDIRECT
 from python_project_route import _sqlite_file
 from python_tracker_xml_route import _escape_attribute, _escape_text, _text
@@ -1015,21 +1015,27 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 
 
 @contextmanager
-def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
+def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use: bool,
               operation: WriteOperation | None = None, delivery: bool = False,
-              local: bool = False) -> Iterator[sqlite3.Connection]:
+              local: bool = False, git_refresh: bool = False) -> Iterator[sqlite3.Connection]:
+    if git_refresh and (local or anonymous or delivery or record_token_use
+                        or operation is not None and operation.name not in GIT_REFRESH_OPERATIONS):
+        raise ValueError("Unsupported Git refresh operation")
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if isinstance(path, ServerDatabase):
+        if not git_refresh and operation is not None and operation.name in GIT_REFRESH_OPERATIONS:
+            raise ValueError("Git refresh requires the broker")
         if delivery and (local or record_token_use or operation not in (None, WriteOperation.RECEIVE_GIT_DELIVERY)):
             raise ValueError("Unsupported server delivery operation")
         browser = local and operation is not WriteOperation.CLEAN_ATTACHMENT
         with server_snapshot(path, record_token_use, operation, browser=browser) as db:
             _plugin_guard(db)
-            if not delivery and not local:
+            if not delivery and not local and not git_refresh:
                 _api_access(db, anonymous=anonymous)
-            if operation in (WriteOperation.CREATE_GIT_CONNECTION, WriteOperation.DELETE_GIT_CONNECTION,
-                             WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.LINK_GIT_REQUEST):
+            if (git_refresh and operation is not None or operation in (
+                    WriteOperation.CREATE_GIT_CONNECTION, WriteOperation.DELETE_GIT_CONNECTION,
+                    WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.LINK_GIT_REQUEST)):
                 check_git_constraints(db, deleting=operation is WriteOperation.DELETE_GIT_CONNECTION, expected=GIT_DELETE_KEYS)
             yield db
         return
@@ -1042,7 +1048,7 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
             raise ValueError("WAL writes require SQLite checkpoint control")
         with _transaction(path, record_token_use, wal_writer, operation) as db:
             _plugin_guard(db)
-            if not delivery and not local:
+            if not delivery and not local and not git_refresh:
                 _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:

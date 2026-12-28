@@ -1784,6 +1784,49 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         assert connection.repository.reload.git_host_reference_only
       end
     end
+
+    test "direct Git broker refreshes #{provider} requests without REST or provider credentials" do
+      skip 'Requires broker accounts' unless ENV['REDMINE_SERVER_TEST_GIT_READER'] && ENV['REDMINE_SERVER_TEST_GIT_WRITER']
+
+      with_git_gateway(provider) do |_admin, connection|
+        payload = [connection.id, connection.project_id, provider, connection.provider_instance,
+                   connection.external_repository_id, provider == 'github']
+        result = with_settings(:rest_api_enabled => '0') do
+          assert_equal 202, gateway(['EVENT', @git_delivery, SecureRandom.uuid]).sole.first
+          native([], {}, :method => 'GIT_REFRESH', :payload => payload)
+        end
+        assert_equal [7], result.dig('known', 'numbers')
+        assert result['premature']
+        assert result['mismatch']
+        assert_equal %w[completed completed], result['complete']
+        assert_equal 'idle', result.dig('next', 'status')
+        assert_equal [8], result.dig('discovery', 'possible_missing_event_numbers')
+        assert_equal 'missing_from_journal', result.dig('state', 'comparison')
+        %w[page discovery state].zip(%w[replay saved observed]).each do |created, replayed|
+          assert_equal false, result.dig(created, 'replayed')
+          assert_equal result.fetch(created).merge('replayed' => true), result.fetch(replayed)
+        end
+        refresh = GitHostChangeRequestRefreshRequest.find(result.dig('queued', 'request_id'))
+        assert_equal 'completed', refresh.status
+        assert_equal Redmine::GitHost::DbIdentity.sha256(connection), refresh.db_identity_sha256
+        if provider == 'github'
+          assert_equal %w[pending pending pending failed], result['failures']
+          assert_equal refresh.previous_run_id, result.dig('failed', 'run_id')
+          assert_equal 'timeout', refresh.previous_error_code
+          assert_equal [false, true], result['retry'].pluck('replayed')
+          assert result['stale']
+          assert_equal 'missing', result.dig('rollback', 'status')
+        end
+        page = GitHostChangeRequestProviderSnapshotRun.find_by!(:git_host_connection_id => connection.id)
+        assert_equal refresh.run_id, page.run_id
+        assert_equal connection.change_request_events.sole.event_at, page.snapshots.sole.journal_event_at
+        state = GitHostChangeRequestDiscoveredStateObservation.find_by!(:git_host_connection_id => connection.id)
+        assert_equal result.dig('state', 'result_sha256'), state.result_sha256
+        assert_equal 204, gateway(['DELETE', @git_target]).sole.first
+        assert_not GitHostChangeRequestProviderSnapshotRun.exists?(page.id)
+        assert_not GitHostChangeRequestDiscoveredStateObservation.exists?(state.id)
+      end
+    end
   end
 
   test 'direct Git gateway rolls back partial events and protects retained policy records' do
@@ -5237,6 +5280,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
       async def run():
           paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if method == "GIT_REFRESH":
+              from pathlib import Path
+              sys.path.insert(0, str(Path(sys.argv[1]).parent))
+              from python_tests.git_refresh_server import exercise
+              print(json.dumps(exercise(*payload)))
+              return
           if method == "GIT_HOST":
               from pathlib import Path
               sys.path.insert(0, str(Path(sys.argv[1]).parent))
