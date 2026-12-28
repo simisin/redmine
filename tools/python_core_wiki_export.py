@@ -208,7 +208,10 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             elif create and editable(db, caller, grants, page, title):
                 pages[pid]["edit"] = True
             if not download and not version and session:
-                pages[pid]["actions"] = page_actions(db, caller, project, page, session)
+                actions = page_actions(db, caller, project, page, session)
+                if files is not None and pages[pid].get("edit") and session.wiki_mode == "edit+files":
+                    actions = {"add_attachment": "Add files", **actions}
+                pages[pid]["actions"] = actions
         if session and not download and not version and project["status"] == 1:
             if listing:
                 if editor_enabled:

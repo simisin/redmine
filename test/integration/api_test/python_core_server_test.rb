@@ -3833,6 +3833,34 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     target&.reload&.destroy!
   end
 
+  test 'direct browser Wiki attaches multipart files without editing content' do
+    skip 'Requires a bound test directory' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+    @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    with_project_browser('WIKI_MODE' => 'edit+files') do |user, project, base|
+      path = "#{base}/wiki/Manual"
+      page = project.wiki.pages.create!(:title => 'Manual', :content => WikiContent.new(:text => 'Guide', :author => user))
+      action = "#{path}/add_attachment"
+      assert browse(path).at_css("a[href='#{action}']")
+      batch = [['first.txt', 'Notes'], ['second.txt', 'More']]
+      fields = browser_fields(action).merge('batch' => batch, 'description' => ' Manual ')
+      browse(action, fields, :origin => 'https://other.example.com', :status => 403)
+      browse(action, fields, :status => 302, :location => path)
+      browse(action, fields, :status => 409)
+      assert_equal ['Guide', 1], [page.content.reload.text, page.content.version]
+      files = page.attachments.reload.sort_by(&:id)
+      assert_equal batch, files.map {|file| [file.filename, File.binread(stored_path(file))]}
+      files.each do |file|
+        assert_equal [user.id, 'Manual'], [file.author_id, file.description]
+        assert_equal File.binread(stored_path(file)), browse("/attachments/download/#{file.id}", :raw => true)
+      end
+      @browser_modes['WIKI_ADMIN_MODE'] = 'manage'
+      remove = "#{path}/delete"
+      browse(remove, browser_fields(remove).merge('confirm' => '1'), :status => 302)
+      files.each {|file| assert_not File.exist?(stored_path(file))}
+    end
+  end
+
   test 'direct browser Wiki binds staged uploads and checks file access before removing pages' do
     skip 'Requires a bound test directory' unless ENV['REDMINE_SERVER_TEST_FILES']
 

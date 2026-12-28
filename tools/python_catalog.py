@@ -601,6 +601,7 @@ class WriteOperation(Enum):
     DELIVER_WEBHOOK = frozenset((sqlite3.SQLITE_UPDATE, "python_webhook_deliveries", column)
                                 for column in ("state", "finished_at"))
     ADD_WIKI_ATTACHMENTS = frozenset(_BIND_UPLOADS)
+    UPLOAD_WIKI = ADD_WIKI_ATTACHMENTS | UPLOAD
     RENAME_WIKI = frozenset(_REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "wiki_redirects", None),
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id"),
@@ -1133,7 +1134,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                      WriteOperation.UPLOAD_DOCUMENT, WriteOperation.CREATE_BOARD, WriteOperation.UPDATE_BOARD,
                      WriteOperation.DELETE_BOARD, WriteOperation.FOLLOW_FORUM, WriteOperation.CREATE_MESSAGE,
                      WriteOperation.UPDATE_MESSAGE, WriteOperation.DELETE_MESSAGE,
-                     WriteOperation.SAVE_WIKI, WriteOperation.RENAME_WIKI, WriteOperation.PROTECT_WIKI,
+                     WriteOperation.SAVE_WIKI, WriteOperation.UPLOAD_WIKI, WriteOperation.RENAME_WIKI,
+                     WriteOperation.PROTECT_WIKI,
                      WriteOperation.DELETE_WIKI, WriteOperation.DELETE_WIKI_REVISION, WriteOperation.DOWNLOAD):
         # Allow only the selected mutation and the timestamp update for the active session.
         return _snapshot(path, anonymous=False, record_token_use=True, operation=operation, local=True)
