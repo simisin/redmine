@@ -319,7 +319,9 @@ def save_comment(db, caller, project, rid, created_on, cid, content):
         # Counter changes bypass News update callbacks in Rails.
         db.execute("UPDATE news SET comments_count=comments_count+1 WHERE id=?", (rid,))
         if "news_comment_added" in _list_values(_content_settings(db).get("notified_events")):
-            enqueue_comment(db, project, uid, rid, created_on, cid, stamp)
+            # Queue the stored precision, which can differ from the application clock.
+            saved = db.execute("SELECT created_on FROM comments WHERE id=?", (cid,)).fetchone()
+            enqueue_comment(db, project, uid, rid, created_on, cid, saved[0])
 
 
 def change_content(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],

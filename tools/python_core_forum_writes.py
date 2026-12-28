@@ -242,16 +242,18 @@ def _board(db, forum, action, fields, storage):
 
 
 def _counts(db, bid, topic=None):
+    # The writer transaction serializes changes while we refresh both counters.
     if topic:
-        db.execute("""
-            UPDATE messages SET replies_count=(SELECT count(*) FROM messages WHERE parent_id=?),
-                last_reply_id=(SELECT max(id) FROM messages WHERE parent_id=?) WHERE id=? AND board_id=?
-        """, (topic, topic, topic, bid))
-    db.execute("""
-        UPDATE boards SET topics_count=(SELECT count(*) FROM messages WHERE board_id=? AND parent_id IS NULL),
-            messages_count=(SELECT count(*) FROM messages WHERE board_id=?),
-            last_message_id=(SELECT max(id) FROM messages WHERE board_id=?) WHERE id=?
-    """, (bid, bid, bid, bid))
+        replies, last_reply = db.execute(
+            "SELECT count(*),max(id) FROM messages WHERE parent_id=?", (topic,)
+        ).fetchone()
+        db.execute("UPDATE messages SET replies_count=?,last_reply_id=? WHERE id=? AND board_id=?",
+                   (replies, last_reply, topic, bid))
+    topics, messages, last_message = db.execute("""
+        SELECT count(CASE WHEN parent_id IS NULL THEN 1 END),count(*),max(id) FROM messages WHERE board_id=?
+    """, (bid,)).fetchone()
+    db.execute("UPDATE boards SET topics_count=?,messages_count=?,last_message_id=? WHERE id=?",
+               (topics, messages, last_message, bid))
 
 
 def _destroy(db, forum, fields, storage):
@@ -305,7 +307,7 @@ def _save(db, forum, action, fields):
     if existing:
         mid = existing["id"]
         db.execute("UPDATE messages SET subject=?,content=?,sticky=?,locked=?,updated_on=? WHERE id=?",
-                   (subject, content, sticky, locked, stamp, mid))
+                   (subject, content, sticky, bool(locked), stamp, mid))
         if target != bid:
             _check_children(db, bid, tid)
             db.execute("UPDATE messages SET board_id=? WHERE board_id=? AND (id=? OR parent_id=?)",
@@ -318,7 +320,7 @@ def _save(db, forum, action, fields):
         mid = db.execute("""
             INSERT INTO messages(board_id,parent_id,subject,content,author_id,created_on,updated_on,sticky,locked)
             VALUES(?,?,?,?,?,?,?,?,?)
-        """, (bid, tid, subject, content, forum.caller.uid, stamp, stamp, sticky, locked)).lastrowid
+        """, (bid, tid, subject, content, forum.caller.uid, stamp, stamp, sticky, bool(locked))).lastrowid
         set_watch(db, "Message", tid or mid, forum.caller.uid, True)
         _counts(db, bid, tid)
     return target, tid or mid, mid, stamp

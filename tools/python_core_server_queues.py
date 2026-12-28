@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Provision or drain standalone project, issue, Wiki and file queues on a dedicated server database."""
+"""Provision or drain standalone notification and maintenance queues on a dedicated server database."""
 
 import argparse
 from contextlib import closing
@@ -55,6 +55,19 @@ def initialize_queue_tables(config):
                 inode BIGINT NOT NULL, changed_ns BIGINT NOT NULL, UNIQUE(disk_directory,disk_filename)
             ){storage}
         """)
+        for table in ("python_content_notifications", "python_forum_notifications"):
+            details = ("board_id BIGINT NOT NULL, topic_id BIGINT NOT NULL," if table == "python_forum_notifications"
+                       else "kind VARCHAR(16) NOT NULL CHECK(kind IN ('news','documents','attachments')), "
+                            "attachments TEXT, comment_id BIGINT, comment_stamp VARCHAR(64),")
+            cursor.execute(f"""
+                CREATE TABLE IF NOT EXISTS {table} (
+                    id {identity} PRIMARY KEY, project_id BIGINT NOT NULL, author_id BIGINT NOT NULL,
+                    {details} record_id BIGINT NOT NULL, record_stamp VARCHAR(64) NOT NULL,
+                    user_id BIGINT NOT NULL, address_id BIGINT NOT NULL, address TEXT NOT NULL,
+                    message_id TEXT NOT NULL, state VARCHAR(16) NOT NULL DEFAULT 'pending',
+                    created_on {timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on {timestamp} NULL
+                ){storage}
+            """)
         cursor.execute(f"""
             CREATE TABLE IF NOT EXISTS python_wiki_notifications (
                 id {identity} PRIMARY KEY, project_id BIGINT NOT NULL, wiki_id BIGINT NOT NULL,
@@ -106,7 +119,7 @@ def initialize_queue_tables(config):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("init", "bind", "clean-next", "files", "wiki", "issue", "update", "webhook",
-                                            "delete-project", "retry-project", "project-mail", "user-mail"))
+                                            "content", "forum", "delete-project", "retry-project", "project-mail", "user-mail"))
     parser.add_argument("--job-id", type=int)
     parser.add_argument("--files", type=Path)
     parser.add_argument("--smtp-port", type=int)
@@ -166,6 +179,12 @@ def main():
                 from python_core_project_mail import deliver_next
             elif args.command == "user-mail":
                 from python_core_user_mail import queue
+                deliver_next = queue.deliver_next
+            elif args.command == "content":
+                from python_core_content_mail import queue
+                deliver_next = queue.deliver_next
+            elif args.command == "forum":
+                from python_core_forum_mail import queue
                 deliver_next = queue.deliver_next
             elif args.command == "wiki":
                 from python_core_wiki_mail import queue
