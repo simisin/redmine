@@ -322,7 +322,7 @@ class ServerTest(unittest.TestCase):
     def test_disabled_and_busy_writes_leave_no_transaction(self, connect):
         config = server.ServerDatabase("postgresql", Path("/private/socket"), "redmine", "reader")
         for target, operation in ((config, WriteOperation.CREATE_PROJECT),
-                                  (replace(config, writer="writer"), WriteOperation.COPY_PROJECT)):
+                                  (replace(config, writer="writer"), WriteOperation.IMPORT_GIT_PUSH)):
             with self.assertRaises(ValueError), server.server_snapshot(target, False, operation):
                 self.fail("A disabled operation must never enter the transaction")
         connect.assert_not_called()
@@ -701,6 +701,29 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     for tab in ("members", "activities", "boards", "categories&tab=versions"):
                         result = await client.get("/projects/demo/settings?tab=" + tab, headers=key)
                         self.assertEqual(result.status_code, 404)
+                connect.assert_not_called()
+
+    async def test_server_administrative_projects_validate_each_mode_before_connecting(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db"), "redmine", "reader", "writer")
+        key = {"X-Redmine-API-Key": "key"}
+        for admin, write in (("off", "oauth+api-key"), ("oauth", "oauth+api-key"),
+                             ("oauth+api-key", "off"), ("oauth+api-key", "oauth")):
+            app = PythonCore(config, "redmine.example", project_admin_mode=admin, project_write_mode=write)
+            with self.subTest(admin=admin, write=write), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    missing = 404 if admin == "off" else 401
+                    denied = 404 if admin == "off" else 403
+                    for path in ("/admin/projects", "/projects/demo/copy"):
+                        self.assertEqual((await client.get(path)).status_code, missing, path)
+                    for action in ("copy", "close", "reopen", "archive", "unarchive"):
+                        path = "/projects/demo/" + action
+                        post = await client.post(path, headers=key, data={"revision": "old"})
+                        self.assertEqual(post.status_code, denied, path)
+                        result = await client.delete(path, headers=key)
+                        self.assertEqual(result.status_code, 404 if admin == "off" else 405)
+                    self.assertEqual((await client.head("/projects/demo/copy", headers=key)).status_code, denied)
+                    self.assertEqual((await client.get("/projects/demo/copy/all", headers=key)).status_code, 404)
                 connect.assert_not_called()
 
     async def test_server_project_settings_require_read_and_write_credentials(self):

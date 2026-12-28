@@ -274,6 +274,30 @@ SMTP and webhook transport with local mocks. Keep the original backup
 separate. The offline Rails importer expects an unmodified Rails schema
 without these extra queue tables.
 
+### Direct administrative projects and copies
+
+On a plugin-free PostgreSQL or MySQL test copy, use the [administrator
+list and forms](#project-directory-and-creation) with header authentication.
+Enable `REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE` for reads. For copy and
+status actions, also enable `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` for the
+same credential, use the dedicated writer and grant the required operations
+in `tools/python_catalog.py` (`COPY_PROJECT` and `PROJECT_STATUS`). Include
+sequence usage for generated IDs on PostgreSQL. Keep cookie-based
+administration and the HTML deletion workflow on Rails.
+
+Before copying attachments, [bind the server storage](#direct-project-and-release-files)
+and enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE` for the same credential.
+A copy that needs attachment rows fails as a unit if that permission or
+binding is missing. Verify access to shared backing files before changing
+visibility. Set up notification and webhook queues before copying. The
+notification checkbox controls email, independently of webhooks.
+
+Run the server integration tests with `-i /direct_project_administration/`
+on each adapter. Compare selections, tree links, role grants and files
+against Rails. Reload stale forms after an upgrade. To disable these
+administrative forms, turn off the admin switch and restart. Previously
+committed projects remain in the database.
+
 ### Direct project settings
 
 On an exclusive PostgreSQL or MySQL test copy, review existing project
@@ -2976,13 +3000,13 @@ Use project settings to manage versions and categories. Test same-origin forms, 
 
 ### Project directory and creation
 
-Set `REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE` to `oauth` or `oauth+api-key` for the authenticated SQLite list at `/admin/projects`. The default is `off`. An administrator using OAuth also needs the `admin` scope. The list starts with active projects. Use `?set_filter=1&f[]=` for all statuses, `?status=9` for archives or `?status=10` for scheduled deletions. It accepts global `ProjectAdminQuery` records and ignores personal and site directory defaults.
+Set `REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE` to `oauth` or `oauth+api-key` for the authenticated SQLite or [server](#direct-administrative-projects-and-copies) list at `/admin/projects`. The default is `off`. An administrator using OAuth also needs the `admin` scope. The list starts with active projects. Use `?set_filter=1&f[]=` for all statuses, `?status=9` for archives or `?status=10` for scheduled deletions. It accepts global `ProjectAdminQuery` records and ignores personal and site directory defaults.
 
 Enable `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` for the same credential to show administrative close, reopen, archive and unarchive forms. Review the affected hierarchy before submitting. Each form requires the same HTTPS origin and a revision tied to the actor, project, action and tree. Reload after a 409. The API and these forms share transition rules, including restrictions on shared versions. With the overview switch enabled, members with `view_project` and `close_project` can close or reopen a visible project from its overview. Review the impact on descendants, including those the member cannot see. Keep plugin callbacks on Rails.
 
 With both administrative and project write modes enabled, open **Copy** on the administrator list or visit `/projects/:id/copy`. Enter a unique name and identifier and review visibility, inherited membership and modules. Select members, versions, categories, issues, queries, documents, forums and Wiki pages independently. Project files always follow the new project. Copied attachment rows share the original stored files and have separate download counters. Forums start without messages. Wiki pages start a new history. Existing issues retain their status and use the administrator as author.
 
-A changed source or form returns 409. Related records and the destination are committed together. The source inventory checks at most 2,048 rows per collection and 32 MiB of combined values. SQLite row size and execution time limits may reject a smaller project. Use Rails for larger copies, plugin-defined data and unsupported custom fields. Notifications are off by default. Configure the standalone mail queues before selecting **Send notifications**. The project settings switch enables the redirect to the new settings page.
+A changed source or form returns 409. Related records and the destination are committed together. The source inventory checks at most 2,048 rows per collection and 32 MiB of combined values. Database row size and execution time limits may reject a smaller project. Use Rails for larger copies, plugin-defined data and unsupported custom fields. Notifications are off by default. Configure the standalone mail queues before selecting **Send notifications**. The project settings switch enables the redirect to the new settings page.
 
 The directory switch also serves `/projects/autocomplete.js` and `/projects/autocomplete` for the project jump menu. Send a literal name or identifier fragment in `q` and an optional menu key in `jump`. An empty search uses memberships, bookmarks and recent projects. Responses use English labels and include only visible active and closed projects.
 

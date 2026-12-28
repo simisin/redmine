@@ -68,7 +68,7 @@ def copy_issues(db, caller, old, project, versions, categories, now, settings, a
             version = versions.get(version)
         elif version not in shared:
             version = None
-        values = dict(row, category_id=category, fixed_version_id=version,
+        values = dict(row, is_private=bool(row["is_private"]), category_id=category, fixed_version_id=version,
                       assigned_to_id=assigned, parent_id=ids.get(parent))
         copied = custom_values(db, row)
         for fid in version_fields.intersection(copied):
