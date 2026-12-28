@@ -11,7 +11,7 @@ from email.utils import make_msgid
 from html import escape
 from pathlib import Path
 
-from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation
+from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, user_mail_snapshot
 from python_core_notifications import NotificationQueue, translator
 from python_core_project_mail import envelope, mail_settings
 from python_project_route import _sqlite_file
@@ -231,7 +231,13 @@ def _format_message(row, settings, url, subject, lines):
     return message
 
 
+class LocalUserQueue(NotificationQueue):
+    def _transaction(self, path):
+        return user_mail_snapshot(path)
+
+
 queue = NotificationQueue(WriteOperation.DELIVER_USERS, _message)
+local_queue = LocalUserQueue(WriteOperation.DELIVER_USERS, _message)
 
 
 if __name__ == "__main__":
@@ -239,13 +245,17 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=("init", "deliver-next"))
     parser.add_argument("database", type=Path)
     parser.add_argument("--smtp-port", type=int)
+    parser.add_argument("--local-user-mail", action="store_true", help="Process user notices even with REST disabled")
     args = parser.parse_args()
+    if args.local_user_mail and args.command != "deliver-next":
+        parser.error("--local-user-mail requires deliver-next")
     if args.command == "init":
         initialize(args.database)
     else:
         if not args.smtp_port or not 1 <= args.smtp_port <= 65535:
             parser.error("Supply the local relay port")
         try:
-            print("Sent" if queue.deliver_next(args.database, args.smtp_port) else "Empty")
+            worker = local_queue if args.local_user_mail else queue
+            print("Sent" if worker.deliver_next(args.database, args.smtp_port) else "Empty")
         except (OSError, ValueError, KeyError, sqlite3.Error, ApiDisabled):
             parser.exit(1, "Check notification state and relay before retrying.\n")

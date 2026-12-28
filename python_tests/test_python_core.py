@@ -20103,6 +20103,171 @@ Last & final' WHERE id=1;
         """)
         return credentials
 
+    def _browser_user_admin(self, *, admin=True):
+        _, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='en',mail_notification='only_assigned' WHERE id IN (21,23);
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE users SET admin=0 WHERE id=23;
+        """)
+        if admin:
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+        return self._local_password(), key
+
+    def _admin_fields(self, page, action):
+        self.assertEqual(200, page.status_code)
+        form = page.text.split(f'<form action="{action}" method="post"')[1].split("</form>")[0]
+        return {key: form.split(f'name="{key}" value="')[1].split('"')[0]
+                for key in ("revision", "authenticity_token", "_method") if f'name="{key}"' in form}
+
+    async def test_browser_user_admin_directory_detail_and_export(self):
+        password, key = self._browser_user_admin()
+        self.db.executescript("""
+            INSERT INTO groups_users VALUES(40,23);
+            INSERT INTO member_roles(member_id,role_id) VALUES(8,8);
+            UPDATE users SET firstname='<Other>' WHERE id=23;
+        """)
+        for modes in ({"browser_user_admin_mode": "write"}, {"browser_user_delete_mode": "delete"},
+                      {"browser_user_admin_mode": "edit", "browser_user_delete_mode": "delete+files"}):
+            with self.assertRaises(ValueError):
+                self._browser(**modes)
+        with self.assertRaises(ValueError):
+            self._account_client(browser_user_admin_mode="read")
+        async with self._browser() as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get("/users")).status_code)
+        async with self._browser(browser_user_admin_mode="read", user_index_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get("/users")).headers["location"])
+            await self._sign_in(client, password)
+            self.assertIn('href="/users"', (await client.get("/my/account")).text)
+            self.assertEqual(403, (await client.get("/users", headers=key)).status_code)
+            response = await client.get("/users?name=owner%40example.test")
+            self.assertEqual(200, response.status_code)
+            self.assertIn("no-store", response.headers["cache-control"])
+            self.assertIn('href="/users/23"', response.text)
+            self.assertNotIn('id="user-21"', response.text)
+            self.assertNotIn("New user", response.text)
+            self.assertNotIn("bulk_lock", response.text)
+            self.assertIn("offset=1", (await client.get("/users?limit=1")).text)
+            detail = await client.get("/users/23")
+            self.assertIn("&lt;Other&gt;", detail.text)
+            self.assertIn("Reviewers", detail.text)
+            self.assertIn("Reviewer &amp; editor", detail.text)
+            self.assertNotIn("Edit user", detail.text)
+            self.assertEqual(404, (await client.get("/users/40")).status_code)
+            self.assertEqual(403, (await client.get("/users/new")).status_code)
+            self.assertEqual(405, (await client.post("/users/23")).status_code)
+            self.assertEqual(405, (await client.patch("/users/23")).status_code)
+            csv = await client.get("/users.csv?name=other")
+            self.assertIn("text/csv", csv.headers["content-type"])
+            self.assertIn("owner@example.test", csv.text)
+            self.assertNotIn(password, csv.text)
+            self.assertEqual(b"", (await client.head("/users.csv")).content)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertNotIn('href="/users"', (await client.get("/my/account")).text)
+            for path in ("/users", "/users/23", "/users.csv"):
+                self.assertEqual(403, (await client.get(path)).status_code)
+
+    async def test_browser_user_admin_editor_session_password_and_local_mail(self):
+        password, _ = self._browser_user_admin()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_user_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/users/new")
+            data = self._admin_fields(page, "/users")
+            data.update({"user[login]": "editor", "user[firstname]": "New", "user[lastname]": "Account",
+                         "user[mail]": "editor@example.test", "sudo_password": password,
+                         "user[generate_password]": "1", "send_information": "1"})
+            self.assertEqual(403, (await client.post("/users", data=data)).status_code)
+            for change, expected in (({"authenticity_token": ""}, 403), ({"sudo_password": "invalid"}, 403),
+                                     ({"sudo_password": [password, password]}, 400), ({"user[login]": "other"}, 422)):
+                response = await client.post("/users", data={**data, **change}, headers=origin)
+                self.assertEqual(expected, response.status_code)
+                self.assertNotIn(password, response.text)
+            async with self._browser(browser_user_admin_mode="edit") as other:
+                await self._sign_in(other, password)
+                self.assertEqual(403, (await other.post("/users", data=data, headers=origin)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM users WHERE login='editor'").fetchone())
+            created = await client.post("/users", data=data, headers=origin)
+            self.assertEqual(302, created.status_code)
+            with self.assertRaises(user_mail.ApiDisabled):
+                user_mail.queue.claim(self.path)
+            with patch("python_core_project_mail.smtplib.SMTP") as smtp:
+                self.assertTrue(user_mail.local_queue.deliver_next(self.path, 1234))
+                self.assertEqual("editor@example.test", smtp.return_value.send_message.call_args.args[0]["To"])
+            edit = created.headers["location"]
+            target = edit.removesuffix("/edit")
+            fields = self._admin_fields(await client.get(edit), target)
+            fields.update({"user[lastname]": "Updated", "sudo_password": password})
+            self.assertEqual(403, (await client.post("/users/23", data=fields, headers=origin)).status_code)
+            self.assertEqual(302, (await client.post(target, data=fields, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(target, data=fields, headers=origin)).status_code)
+            own = self._admin_fields(await client.get("/users/21/edit"), "/users/21")
+            own.update({"user[admin]": "0", "sudo_password": password})
+            self.assertEqual(403, (await client.post("/users/21", data=own, headers=origin)).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post("/users", data=data, headers=origin)).status_code)
+
+    async def test_browser_user_deletion_requires_storage_for_attachment_authors(self):
+        self._user_delete_credentials()
+        root = self._file_storage()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE users SET admin=1 WHERE id=21;
+            UPDATE users SET admin=0 WHERE id=23;
+            UPDATE attachments SET author_id=23 WHERE id=1;
+        """)
+        password = self._local_password()
+        origin = {"Origin": "https://redmine.example"}
+        path = "/users/bulk_destroy"
+        for mode, expected in (("delete", 403), ("delete+files", 302)):
+            async with self._browser(browser_user_admin_mode="edit", browser_user_delete_mode=mode, files=root) as client:
+                await self._sign_in(client, password)
+                menu = (await client.get("/users")).text
+                token = menu.split(f'formaction="{path}"')[1].split('value="')[1].split('"')[0]
+                review = await client.post(path, headers=origin, data={"ids[]": "23", "authenticity_token": token})
+                fields = self._admin_fields(review, path)
+                fields.update({"ids[]": "23", "confirm": "Yes", "sudo_password": password})
+                result = await client.post(path, headers=origin, data=fields)
+                self.assertEqual(expected, result.status_code)
+                self.assertEqual(expected == 403, bool(self.db.execute("SELECT 1 FROM users WHERE id=23").fetchone()))
+                author = self.db.execute("SELECT author_id FROM attachments WHERE id=1").fetchone()[0]
+                anonymous = self.db.execute("SELECT id FROM users WHERE type='AnonymousUser'").fetchone()[0]
+                self.assertEqual(23 if expected == 403 else anonymous, author)
+
+    async def test_browser_user_bulk_requires_complete_reviewed_selection(self):
+        password, _ = self._browser_user_admin()
+        origin = {"Origin": "https://redmine.example"}
+        lock = "/users/bulk_lock"
+        delete = "/users/bulk_destroy"
+        self.db.executescript("""
+            INSERT INTO users(id,type,status,admin,login) VALUES(24,'User',1,0,'second');
+            INSERT INTO tokens(action,user_id) VALUES('session',23);
+        """)
+        async with self._browser(browser_user_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            menu = (await client.get("/users")).text
+            self.assertNotIn(delete, menu)
+            self.assertEqual(403, (await client.post(delete, headers=origin, data={"ids[]": "23"})).status_code)
+            review = menu.split(f'formaction="{lock}"')[1].split('value="')[1].split('"')[0]
+            data = {"authenticity_token": review, "ids[]": ["23", "24"]}
+            self.assertEqual(403, (await client.post("/users/bulk_unlock", headers=origin, data=data)).status_code)
+            for ids, expected in ((["21", "23"], 404), (["23", "23"], 400), (["23", "999"], 404)):
+                response = await client.post(lock, headers=origin, data={**data, "ids[]": ids})
+                self.assertEqual(expected, response.status_code)
+            fields = self._admin_fields(await client.post(lock, headers=origin, data=data), lock)
+            save = {**data, **fields, "sudo_password": password}
+            for change, expected in (({"ids[]": ["23"]}, 409), ({"authenticity_token": review}, 403),
+                                     ({"sudo_password": "incorrect"}, 403)):
+                response = await client.post(lock, headers=origin, data={**save, **change})
+                self.assertEqual(expected, response.status_code)
+            self.assertEqual(2, self.db.execute("SELECT COUNT(*) FROM users WHERE id IN (23,24) AND status=1").fetchone()[0])
+            self.assertEqual(302, (await client.post(lock, headers=origin, data=save)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT COUNT(*) FROM users WHERE id IN (23,24) AND status=3").fetchone()[0])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='session' AND user_id=23").fetchone())
+
     async def test_user_export_requires_admin_and_read_access(self):
         oauth, key = self._user_write_credentials()
         async with self._account_client() as client:

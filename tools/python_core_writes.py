@@ -33,6 +33,12 @@ def unique_fields(pairs) -> dict:
     return fields
 
 
+def form_action(url, method, revision):
+    if not re.fullmatch("[0-9a-f]{64}", revision):
+        raise InvalidProjectQuery
+    return f"{url}:{method}:{revision}"
+
+
 def check_form_request(headers, host, *, content_type=b"application/x-www-form-urlencoded"):
     origins = [v.lower() for k, v in headers if k == b"origin"]
     if origins != [b"https://" + host] or any(k == b"sec-fetch-site" and v != b"same-origin" for k, v in headers):

@@ -125,7 +125,10 @@ def main():
     parser.add_argument("--smtp-port", type=int)
     parser.add_argument("--policy")
     parser.add_argument("--local-projects", action="store_true", help="Process the project queue even with REST disabled")
+    parser.add_argument("--local-user-mail", action="store_true", help="Process user notices even with REST disabled")
     args = parser.parse_args()
+    if args.local_user_mail and args.command != "user-mail":
+        parser.error("--local-user-mail requires user-mail")
     if args.local_projects and args.command not in ("delete-project", "retry-project", "project-mail"):
         parser.error("--local-projects requires a project worker command")
     if args.command == "retry-project":
@@ -183,8 +186,8 @@ def main():
                 print("Sent" if deliver_next(config, args.smtp_port, local=args.local_projects) else "Empty")
                 return
             elif args.command == "user-mail":
-                from python_core_user_mail import queue
-                deliver_next = queue.deliver_next
+                from python_core_user_mail import local_queue, queue
+                deliver_next = (local_queue if args.local_user_mail else queue).deliver_next
             elif args.command == "content":
                 from python_core_content_mail import queue
                 deliver_next = queue.deliver_next

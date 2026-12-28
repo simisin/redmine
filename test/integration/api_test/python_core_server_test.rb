@@ -1076,6 +1076,69 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser user administration persists accounts and reviews bulk actions without REST' do
+    skip 'Requires a separate notification worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        @browser_modes = {'USER_ADMIN_MODE' => 'read'}
+        browse('/users', :status => 302, :location => '/login')
+        browser_login(admin, password)
+        browse('/users', :status => 403)
+        admin.update_column(:admin, true)
+        assert browse('/my/account').at_css('a[href="/users"]')
+        assert_nil browse('/users').at_css('a[href="/users/new"]')
+        @browser_modes['USER_ADMIN_MODE'] = 'edit'
+        secret = SecureRandom.hex(18) + 'Az7!'
+        address = 'sessionuser@example.net'
+        data = browser_fields('/users/new', '/users').merge(
+          'user[login]' => 'sessionuser', 'user[firstname]' => 'Session', 'user[lastname]' => 'Account',
+          'user[password]' => secret, 'user[password_confirmation]' => secret,
+          'user[mail]' => address, 'user[language]' => 'en', 'send_information' => '1', 'sudo_password' => password
+        )
+        browse('/users', data, :origin => 'https://other.example.com', :status => 403)
+        browse('/users', data.except('authenticity_token'), :status => 403)
+        browse('/users', data.merge('sudo_password' => 'wrong'), :status => 403)
+        assert_not User.exists?(:login => 'sessionuser')
+        browse('/users', data, :status => 302)
+        target = User.find_by!(:login => 'sessionuser')
+        assert target.check_password?(secret)
+        assert_equal [address], native([], {}, :method => 'USER_LOCAL_MAIL')
+        path = "/users/#{target.id}"
+        assert browse('/users?name=sessionuser').at_css("a[href='#{path}']")
+        assert_includes browse(path).text, address
+        assert_not Token.exists?(:user => target, :action => 'api')
+        form = browser_fields("#{path}/edit", path).merge('user[lastname]' => 'Edited', 'sudo_password' => password)
+        browse(path, form, :status => 302, :location => "#{path}/edit")
+        assert_equal 'Edited', target.reload.lastname
+        browse(path, form, :status => 409)
+        assert_nil browse('/users').at_css('button[formaction="/users/bulk_destroy"]')
+        @browser_modes['USER_DELETE_MODE'] = 'delete'
+        %w[lock unlock destroy].each do |action|
+          url = "/users/bulk_#{action}"
+          token = browse('/users?status=*&name=sessionuser').at_css("button[formaction='#{url}']")['value']
+          review = browse(url, {'ids[]' => [target.id], 'authenticity_token' => token})
+          fields = review.css("form[action='#{url}'] input[type=hidden]").to_h {|input| [input['name'], input['value']]}
+          fields['sudo_password'] = password
+          if action == 'destroy'
+            browse(url, fields.merge('confirm' => 'No'))
+            assert User.exists?(target.id)
+            fields['confirm'] = 'Yes'
+            admin.update_column(:admin, false)
+            browse(url, fields, :status => 403)
+            admin.update_column(:admin, true)
+          end
+          browse(url, fields, :status => 302, :location => '/users')
+          assert target.reload.locked? if action == 'lock'
+          assert target.reload.active? if action == 'unlock'
+        end
+        assert_not User.exists?(target.id)
+      ensure
+        User.find_by(:id => target.id)&.destroy! if target
+      end
+    end
+  end
+
   test 'direct user saves preserve Rails login, preferences, grants and notices' do
     https!
     @accounts = true
@@ -5510,7 +5573,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
-    if method.start_with?('PROJECT_') || %w[USER_MAIL WIKI_EVENTS CONTENT_EVENTS FORUM_EVENTS].include?(method)
+    if method.start_with?('PROJECT_') || %w[USER_MAIL USER_LOCAL_MAIL WIKI_EVENTS CONTENT_EVENTS FORUM_EVENTS].include?(method)
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WORKER')
     end
     output, error, status = Open3.capture3(
@@ -5601,11 +5664,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   result = "changed"
               print(json.dumps([result]))
               return
-          if method == "USER_MAIL":
+          if method in ("USER_MAIL", "USER_LOCAL_MAIL"):
               from unittest.mock import patch
-              from python_core_user_mail import queue
+              from python_core_user_mail import local_queue, queue
+              mailer = local_queue if method == "USER_LOCAL_MAIL" else queue
               with patch("smtplib.SMTP") as relay:
-                  while queue.deliver_next(app.database, 1234):
+                  while mailer.deliver_next(app.database, 1234):
                       pass
                   print(json.dumps([str(call.args[0]["To"]) for call in relay.return_value.send_message.call_args_list]))
               return

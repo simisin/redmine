@@ -10,7 +10,7 @@ from html import escape
 from urllib.parse import parse_qsl, urlencode
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
+from python_core_issues import editor_snapshot
 from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
 from python_core_member_admin import user_projects
@@ -20,11 +20,12 @@ from python_core_storage import FileChanges
 from python_core_time_columns import CSVTooLarge, ENCODINGS
 from python_core_time_html import TIME_STYLE, _hidden, _select as multi_select
 from python_core_user_deletion import change_status, remove_account
-from python_core_user_editor import edit_user
+from python_core_user_editor import admin_confirmation, edit_user, verify_admin
 from python_core_user_export import BASE, MAX_COLUMNS, user_export
 from python_core_user_query import INDEX_PARAMETERS, user_query
+from python_core_users import admin_includes, memberships
 from python_core_wiki_render import _start
-from python_core_writes import WriteResponse, check_form_request, identifier, unique_fields
+from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
 USER_ADMIN = re.compile(r"/users(?:(?P<csv>\.csv)|/bulk_(?P<action>lock|unlock|destroy)|/(?P<new>new)|/(?P<id>[1-9][0-9]{0,18})(?:(?P<edit>/edit)|"
                         r"(?P<roles>/memberships(?:/new|/(?P<mid>[1-9][0-9]{0,18})(?:/edit)?)?))?)?")
@@ -74,7 +75,15 @@ refresh();
 """
 
 
-def admin_methods(route, writable):
+def admin_methods(route, writable, *, browser=False):
+    if browser:
+        if route["roles"]:
+            return ()
+        if route["action"]:
+            return ("POST",)
+        if route["csv"] or route["new"] or route["edit"]:
+            return ("GET", "HEAD")
+        return ("GET", "HEAD", "POST") if writable else ("GET", "HEAD")
     if route["roles"]:
         if route["roles"].endswith(("/edit", "/new")):
             return ("GET", "HEAD")
@@ -92,13 +101,15 @@ def _account(row):
     return escape(" ".join(filter(None, (row["firstname"], row["lastname"]))))
 
 
-def _row(row, uid, selectable, writable, projects):
+def _row(row, uid, selectable, writable, projects, session):
     login = escape(row["login"])
     if row["id"] == uid:
         login += " <small>(you)</small>"
     elif selectable:
         login = (f'<label><input type="checkbox" name="ids[]" value="{row["id"]}" '
                  f'aria-label="Select {login}">{login}</label>')
+    if session:
+        login += f' <a href="/users/{row["id"]}" aria-label="Details for {escape(row["login"])}">Details</a>'
     if writable:
         login += f' <a href="/users/{row["id"]}/edit" aria-label="Edit {escape(row["login"])}">Edit</a>'
     if projects:
@@ -111,6 +122,45 @@ def _row(row, uid, selectable, writable, projects):
             f'<td data-label="Access">{"Administrator" if row["admin"] else "User"}</td>'
             f'<td data-label="Status"><span class="state s{state}">{STATES[state]}</span></td>'
             f'<td data-label="Last sign-in">{escape((row["last_login_on"] or "—")[:10])}</td></tr>')
+
+
+def _detail(db, caller, uid, writable):
+    row = db.execute(COLUMNS + " FROM users u WHERE u.id=? AND u.type='User' AND u.status IN (1,2,3)", (uid,)).fetchone()
+    if not row:
+        raise ProjectNotFound
+    parts = [_start("User details", STYLE), '<a href="/users">Users</a>',
+             f'<header><h1>{escape(row["login"])}</h1>']
+    if writable:
+        parts.append(f'<a href="/users/{uid}/edit">Edit user</a>')
+    parts.extend(['</header>', f'<p>{_account(row)} · {escape(row["address"] or "")}</p>',
+                  f'<p>{"Administrator" if row["admin"] else "User"} · {STATES[str(row["status"])]}</p>'])
+    for key, title in (("created_on", "Created"), ("last_login_on", "Last sign-in")):
+        parts.append(f'<p>{title}: {escape(row[key] or "—")}</p>')
+    info = {}
+    admin_includes(db, row, {"groups"}, info)
+    groups = ", ".join(escape(group["name"]) for group in info["groups"])
+    parts.append(f'<h2>Groups</h2><p>{groups or "None"}</p><h2>Project roles</h2>')
+    grants = memberships(db, uid, caller)
+    if grants:
+        parts.append("<ul>")
+        for grant in grants:
+            roles = ", ".join(escape(role["name"]) for role in grant["roles"])
+            parts.append(f'<li>{escape(grant["project"]["name"])} · {roles}</li>')
+        parts.append("</ul>")
+    else:
+        parts.append("<p>No visible memberships.</p>")
+    return page(parts)
+
+
+def _review_button(action, title, session):
+    path = "/users/bulk_" + action
+    style = ' class="danger"' if action == "destroy" else ""
+    if session:
+        token = session.form_token(path + ":review")
+        field = f' name="authenticity_token" value="{token}"'
+    else:
+        field = ' name="_method" value="delete"' if action == "destroy" else ""
+    return f'<button{style} formaction="{path}"{field}>{title}</button>'
 
 
 def _filters(params):
@@ -154,7 +204,7 @@ def _export_form(db, params, total):
     return "".join(parts)
 
 
-def _listing(db, caller, params, language, status, remove, imports, writable, directory, projects):
+def _listing(db, caller, params, language, status, remove, imports, writable, directory, projects, session):
     if not params.get("sort"):
         params.pop("sort", None)
     where, args, order = user_query(db, caller, params, language)
@@ -175,16 +225,15 @@ def _listing(db, caller, params, language, status, remove, imports, writable, di
                      '<label hidden><input type="checkbox" id="all">Select this page</label>'
                      '<output id="count" aria-live="polite"></output><div class="actions">')
         if status:
-            parts.append('<button type="submit" formaction="/users/bulk_lock">Lock</button>'
-                         '<button formaction="/users/bulk_unlock">Unlock or activate</button>')
+            parts.append(_review_button("lock", "Lock", session))
+            parts.append(_review_button("unlock", "Unlock or activate", session))
         if remove:
-            parts.append('<button class="danger" formaction="/users/bulk_destroy" name="_method" value="delete">'
-                         'Review deletion</button>')
+            parts.append(_review_button("destroy", "Review deletion", session))
         parts.append('</div></div>')
     if rows:
         parts.append('<table aria-label="Users"><thead><tr><th>Login</th><th>Name</th><th>Email</th>'
                      '<th>Access</th><th>Status</th><th>Last sign-in</th></tr></thead><tbody>')
-        parts.extend(_row(row, caller.uid, selectable, writable, projects) for row in rows)
+        parts.extend(_row(row, caller.uid, selectable, writable, projects, session) for row in rows)
         parts.append("</tbody></table>")
     else:
         parts.append('<p role="status">No users on this page.</p>')
@@ -231,7 +280,43 @@ def _selection(query, body, action, method):
     return sorted(set(ids)), params
 
 
-def _review(rows, revision, yes, status, error):
+def _browser_selection(session, route, query, headers, body):
+    if query:
+        raise InvalidProjectQuery
+    pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=105)
+    ids = [identifier(value) for key, value in pairs if key == "ids[]"]
+    params = unique_fields([(key, value) for key, value in pairs if key != "ids[]"])
+    if len(ids) > 100 or len(ids) != len(set(ids)):
+        raise InvalidProjectQuery
+    if "revision" not in params:
+        session.check_form_token(route[0] + ":review", params.pop("authenticity_token", ""))
+        if params:
+            raise InvalidProjectQuery
+    else:
+        allowed = {"authenticity_token", "revision", "sudo_password"}
+        if route["action"] == "destroy":
+            if params.pop("_method", None) != "delete":
+                raise InvalidProjectQuery
+            allowed.add("confirm")
+        if params.keys() - allowed:
+            raise InvalidProjectQuery
+    return sorted(ids), params
+
+
+def _status_review(rows, revision, action, session):
+    title = "Lock users" if action == "lock" else "Unlock or activate users"
+    path = "/users/bulk_" + action
+    parts = [_start(title, STYLE), f'<h1>{title}</h1>', f'<form action="{path}" method="post">',
+             _hidden("revision", revision), "<ul>"]
+    for row in rows:
+        parts.append(f'<li>{_hidden("ids[]", row["id"])}{escape(row["login"])} · {_account(row)}'
+                     f' · {STATES[str(row["status"])]}</li>')
+    parts.extend(["</ul>", admin_confirmation(session, path, revision),
+                  f'<button type="submit">{title}</button><a href="/users">Cancel</a></form>'])
+    return page(parts)
+
+
+def _review(rows, revision, yes, status, error, session):
     hidden = "".join(_hidden("ids[]", row["id"]) for row in rows)
     parts = [_start("Review user deletion", STYLE), '<a href="/users">Users</a><h1>Review user deletion</h1>',
              '<p class="warning">Deletion is permanent. Shared activity will be attributed to the anonymous user. '
@@ -246,16 +331,24 @@ def _review(rows, revision, yes, status, error):
     parts.extend(['<form action="/users/bulk_destroy" method="post">', hidden, _hidden("_method", "delete"),
                   _hidden("revision", revision), f'<label>Type <strong>{escape(yes)}</strong> to confirm'
                   '<input id="confirm" name="confirm" required autocomplete="off"></label>',
+                  admin_confirmation(session, "/users/bulk_destroy", revision),
                   '<div class="actions"><button class="danger" type="submit">Delete permanently</button>'
                   '<a href="/users">Cancel</a></div></form>'])
     if status:
         parts.extend(['<form action="/users/bulk_lock" method="post">', hidden,
-                      '<button>Lock instead</button></form>'])
+                      _review_button("lock", "Lock instead", session), '</form>'])
     return page(parts)
 
 
 def user_admin(path, route, method, credential, query, headers, body, *, host, language, status, remove, imports,
-               files, writable, groups, directory, projects, grants, emails):
+               files, writable, groups, directory, projects, grants, emails, session=None, attempts=None):
+    if session and route["id"] and not route["roles"] and not route["edit"] and method in ("GET", "HEAD"):
+        if query:
+            raise InvalidProjectQuery
+        with editor_snapshot(path, credential, session) as (db, caller):
+            if not caller.admin:
+                raise ProjectUnavailable
+            return _detail(db, caller, identifier(route["id"]), writable)
     if route["roles"] or (route["edit"] and query_parameters(query, {"tab"}).get("tab") == "memberships"):
         if not projects:
             raise ProjectUnavailable
@@ -264,16 +357,21 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
     if route["new"] or route["id"] or not action and method == "POST":
         if not writable:
             raise ProjectUnavailable
-        return edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects, emails)
+        return edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects, emails,
+                         session, attempts)
     operation = None
     if action:
         if not (remove if action == "destroy" else status):
             raise ProjectUnavailable
         check_form_request(headers, host)
-        ids, params = _selection(query, body, action, method)
-        operation = WriteOperation.DELETE_USER if action == "destroy" else WriteOperation.LOCK_USER
+        if session:
+            ids, params = _browser_selection(session, route, query, headers, body)
+        else:
+            ids, params = _selection(query, body, action, method)
+        if not session or "revision" in params:
+            operation = WriteOperation.DELETE_USER if action == "destroy" else WriteOperation.LOCK_USER
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         if not caller.admin:
             raise ProjectUnavailable
         if route["csv"]:
@@ -284,7 +382,7 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
                              'Narrow the filters or select fewer columns.</p><a href="/users">Back to users</a>'], 422)
         if not action:
             params = query_parameters(query, INDEX_PARAMETERS - {"include", "nometa"}, max_fields=len(INDEX_PARAMETERS))
-            return _listing(db, caller, params, language, status, remove, imports, writable, directory, projects)
+            return _listing(db, caller, params, language, status, remove, imports, writable, directory, projects, session)
         if not ids:
             return page([_start("Users", STYLE), '<p role="alert">Select at least one user.</p>'
                          '<a href="/users">Back to users</a>'], 422)
@@ -292,18 +390,28 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
         rows = db.execute(COLUMNS + f"""
             FROM users u WHERE u.type='User' AND u.status<>0 AND u.id<>? AND u.id IN ({marks}) ORDER BY u.id
         """, (caller.uid, *ids)).fetchall()
-        if not rows:
+        if not rows or session and (len(rows) != len(ids) or any(r["status"] not in (1, 2, 3) for r in rows)):
             raise ProjectNotFound
+        if session and operation:
+            failure = verify_admin(session, attempts, caller, route[0], params)
+            if failure:
+                return failure
+        if action == "destroy" or session:
+            revision = sha256(repr((caller.uid, [tuple(row) for row in rows])).encode()).hexdigest()
+            if "revision" in params and params["revision"] != revision:
+                return page([_start("Review changed", STYLE), '<p role="alert">Accounts changed. No changes were made.</p>'
+                             '<a href="/users">Review users again</a>'], 409)
+            if action != "destroy" and not operation:
+                return _status_review(rows, revision, action, session)
         if action == "destroy":
             locale = anonymous_locale(caller_language(db, caller.uid, language_settings(db)), language)
             yes = label(locale, "general_text_Yes")
-            # The revision checks freshness. Authentication and privileges are checked on every submission.
-            revision = sha256(repr((caller.uid, [tuple(row) for row in rows])).encode()).hexdigest()
-            if "revision" in params and params["revision"] != revision:
-                return page([_start("Review changed", STYLE), '<p role="alert">Accounts changed. Nothing was deleted.</p>'
-                             '<a href="/users">Review users again</a>'], 409)
             if "revision" not in params or params.get("confirm") != yes:
-                return _review(rows, revision, yes, status, "confirm" in params)
+                return _review(rows, revision, yes, status, "confirm" in params, session)
+            if session and db.execute(f"SELECT 1 FROM attachments WHERE author_id IN ({marks}) LIMIT 1", ids).fetchone():
+                if files is None:
+                    raise ProjectUnavailable
+                storage.check(db)
         now = datetime.now(UTC)
         for row in rows:
             if action == "destroy":

@@ -612,6 +612,38 @@ Use a trusted HTTPS client with a single credential accepted by each required
 switch. Submit forms with the matching Origin and current revision. Review
 the selected users before confirming removal. Reload after HTTP 409.
 
+## Browser user administration
+
+Enable local browser sign-in on a disposable, plugin-free SQLite, PostgreSQL
+or MySQL copy. Set `REDMINE_PYTHON_CORE_BROWSER_USER_ADMIN_MODE` to `read`
+or `edit` and restart. Both browser administration and deletion default to
+`off`. Sign in as an active administrator and open **My account → Manage users**.
+
+- `read` allows directory searches, filters, saved queries, CSV export and
+  **Details** with group and project roles. Treat exports as private data.
+- `edit` adds account creation, editing, preferences, lock and activation.
+  Provision the [user writer and notifications](#direct-user-administration)
+  first. Grant the form operations `CREATE_USER_FORM`, `UPDATE_USER_FORM`
+  and `LOCK_USER`. Account editing includes administrator privileges.
+  Enter your own current password to save. Changing your own password or
+  primary email revokes your login. Sign in again.
+- For permanent removal, also grant `DELETE_USER` and set
+  `REDMINE_PYTHON_CORE_BROWSER_USER_DELETE_MODE=delete`. Use `delete+files`
+  only with bound storage and attachment cleanup when ownership transfers
+  or custom field file removal are needed. Review every selected account,
+  type the displayed confirmation and enter your current password.
+  Bulk operations exclude your own account. Restart the review after a
+  conflict or a change in selection.
+- With REST disabled, an operator can add `--local-user-mail` to
+  `tools/python_core_user_mail.py deliver-next` on SQLite or
+  `tools/python_core_server_queues.py user-mail` on the server databases.
+  Check the entire queue first. The option covers all pending user notices,
+  including those from earlier sessions.
+
+The administrator detail view omits the activity feed and issue counts.
+Group assignment, project grants, imports and secondary email management
+for other users still use separate authenticated tools or Rails.
+
 ## Direct user administration
 
 Use the [server writer setup](#direct-project-and-issue-writes) on an

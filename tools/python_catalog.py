@@ -1031,7 +1031,7 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
     if isinstance(path, ServerDatabase):
         if delivery and (local or record_token_use or operation not in (None, WriteOperation.RECEIVE_GIT_DELIVERY)):
             raise ValueError("Unsupported server delivery operation")
-        browser = local and operation is not WriteOperation.CLEAN_ATTACHMENT
+        browser = local and operation not in (WriteOperation.CLEAN_ATTACHMENT, WriteOperation.DELIVER_USERS)
         with server_snapshot(path, record_token_use, operation, browser=browser, git_worker=git_worker) as db:
             _plugin_guard(db)
             if not delivery and not local and not worker and not project_worker:
@@ -1114,7 +1114,9 @@ def delivery_snapshot(path: Path, *, writing=False):
 
 def browser_snapshot(path: Path, operation: WriteOperation):
     """Browser sessions authenticate independently of the REST API switch."""
-    if operation in (WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
+    if operation in (WriteOperation.CREATE_USER_FORM, WriteOperation.UPDATE_USER_FORM, WriteOperation.LOCK_USER,
+                     WriteOperation.DELETE_USER,
+                     WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
                      WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT,
                      WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE,
                      WriteOperation.UPDATE_JOURNAL, WriteOperation.DELETE_ISSUE,
@@ -1156,6 +1158,11 @@ def browser_snapshot(path: Path, operation: WriteOperation):
 def project_worker_snapshot(path: Path | ServerDatabase, operation: WriteOperation, *, local: bool):
     """Allow operators to process a dedicated project queue with REST disabled."""
     return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, project_worker=local)
+
+
+def user_mail_snapshot(path: Path | ServerDatabase):
+    """Claim and finish user notifications on a dedicated local queue with REST disabled."""
+    return _snapshot(path, anonymous=False, record_token_use=False, operation=WriteOperation.DELIVER_USERS, local=True)
 
 
 def attachment_cleanup_snapshot(path: Path):

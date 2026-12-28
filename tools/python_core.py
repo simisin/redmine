@@ -167,6 +167,7 @@ class PythonCore:
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_search_mode: str = "off",
+                 browser_user_admin_mode: str = "off", browser_user_delete_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
                  browser_project_admin_mode: str = "off", browser_project_delete_mode: str = "off",
                  browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
@@ -232,6 +233,18 @@ class PythonCore:
         self.account_edits = account_write_mode == "api-key" and account_mode == "oauth+api-key"
         self.email_edits = self.account_edits and account_email_mode == "api-key"
         self.browser_attempts = LoginAttempts() if browser_mode == "local" else None
+        if browser_user_admin_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid browser user administration mode")
+        if browser_user_admin_mode != "off" and self.browser_attempts is None:
+            raise ValueError("User administration requires local browser authentication")
+        if browser_user_delete_mode not in ("off", "delete", "delete+files"):
+            raise ValueError("Invalid browser user deletion mode")
+        if browser_user_delete_mode != "off" and browser_user_admin_mode != "edit":
+            raise ValueError("User deletion requires browser user editing")
+        if browser_user_delete_mode == "delete+files" and files is None:
+            raise ValueError("User deletion with files requires bound storage")
+        self.browser_user_admin_mode = browser_user_admin_mode
+        self.browser_user_delete_mode = browser_user_delete_mode
         if browser_dashboard_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser dashboard mode")
         if browser_dashboard_mode != "off" and self.browser_attempts is None:
@@ -508,9 +521,11 @@ class PythonCore:
         address_route = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits or self.browser_attempts else None
         emails = address_route if self.email_edits else None
         account_form = self.account_edits and path == "/my/account"
-        user_page = USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        use_users = self.browser_user_admin_mode != "off" and not header_auth
+        user_page = USER_ADMIN.fullmatch(path) if use_users or self.user_index_mode != "off" else None
+        browser_users = use_users and user_page
         use_projects = bool(self.browser_projects) and not header_auth
         search_page = BROWSER_SEARCH.fullmatch(path) if use_projects and self.browser_search else None
         use_files = use_projects and self.browser_project_file_mode != "off"
@@ -732,7 +747,7 @@ class PythonCore:
         browser_query = use_query_session and query_form is not None
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_deletion or browser_settings or browser_members or browser_roadmap
-                          or browser_files or browser_content or content_reaction)
+                          or browser_files or browser_content or content_reaction or browser_users)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -904,6 +919,8 @@ class PythonCore:
                 allowed = ("POST",)
         elif group_page:
             allowed = group_methods(group_page, self.group_write_mode != "off")
+        elif browser_users:
+            allowed = admin_methods(user_page, self.browser_user_admin_mode == "edit", browser=True)
         elif admin_page:
             allowed = admin_methods(admin_page, self.user_write_mode != "off")
         elif wizard:
@@ -1317,6 +1334,16 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(*browser_response(result))
+                    if browser_users:
+                        edit = self.browser_user_admin_mode == "edit"
+                        storage = self.files if self.browser_user_delete_mode == "delete+files" else None
+                        result = await asyncio.to_thread(
+                            user_admin, self.database, user_page, method, None, raw_query, headers, bytes(payload),
+                            host=self.host, language=language, status=edit, remove=self.browser_user_delete_mode != "off",
+                            imports=False, files=storage, writable=edit, groups=False, directory=False,
+                            projects=False, grants=False, emails=False, session=session, attempts=self.browser_attempts,
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if browser_deletion:
                         storage = self.files if self.browser_project_file_mode == "edit" else None
                         result = await asyncio.to_thread(
@@ -1395,7 +1422,7 @@ class PythonCore:
                         status, content, extra = await asyncio.to_thread(
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
                             language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
-                            self.browser_issues, self.browser_time_mode != "off", bool(self.browser_projects),
+                            self.browser_issues, self.browser_time_mode != "off", bool(self.browser_projects), use_users,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -1884,6 +1911,8 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_user_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_USER_ADMIN_MODE", "off"),
+        browser_user_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_USER_DELETE_MODE", "off"),
         browser_search_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_SEARCH_MODE", "off"),
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
         browser_project_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_DELETE_MODE", "off"),
