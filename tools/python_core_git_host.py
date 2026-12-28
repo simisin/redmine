@@ -11,6 +11,7 @@ from python_catalog import ApiDisabled
 from python_core_auth import InvalidCredential, authenticated_snapshot
 from python_core_git_evidence import Refused, connection, connections, events, evidence, manager, observation
 from python_core_git_links import MAX_ID, command, list_links
+from python_core_server import ServerDatabase
 
 
 def _identifier(value):
@@ -57,7 +58,10 @@ def _index(items, limit):
 
 class GitHostCore:
     def __init__(self, database, *, reconciliation=False, link_locks=None, secret_key=None):
-        if not isinstance(database, Path) or not database.is_absolute() or type(reconciliation) is not bool:
+        server = isinstance(database, ServerDatabase)
+        if server and link_locks is not None and not database.writer:
+            raise ValueError("Native Git host writes require a dedicated server writer")
+        if not (server or isinstance(database, Path) and database.is_absolute()) or type(reconciliation) is not bool:
             raise ValueError("Invalid native Git host configuration")
         if link_locks is not None and (os.name != "posix" or not isinstance(link_locks, Path)
                                        or not link_locks.is_absolute()):

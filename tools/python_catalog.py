@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
-from python_core_server import ServerDatabase, server_snapshot
+from python_core_server import ServerDatabase, check_git_constraints, server_snapshot
 from python_core_project_content import DIRECT, INDIRECT
 from python_project_route import _sqlite_file
 from python_tracker_xml_route import _escape_attribute, _escape_text, _text
@@ -440,6 +440,12 @@ GIT_CASCADES = (
 )
 GIT_PROTECTED = ("git_host_push_head_applications", "git_host_push_head_apply_policies",
                  "git_host_push_head_audit_runs", "git_host_recovery_runs")
+
+
+GIT_DELETE_KEYS = {
+    (name, "git_host_connection_id", "git_host_connections", "id", "RESTRICT" if name in GIT_PROTECTED else "CASCADE")
+    for name in (*GIT_CASCADES, *GIT_PROTECTED)
+} | {("git_host_change_request_discovery_items", "discovery_run_id", "git_host_change_request_discovery_runs", "id", "CASCADE")}
 
 
 class WriteOperation(Enum):
@@ -1015,13 +1021,16 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if isinstance(path, ServerDatabase):
-        if delivery:
-            raise ValueError("Unsupported local server operation")
+        if delivery and (local or record_token_use or operation not in (None, WriteOperation.RECEIVE_GIT_DELIVERY)):
+            raise ValueError("Unsupported server delivery operation")
         browser = local and operation is not WriteOperation.CLEAN_ATTACHMENT
         with server_snapshot(path, record_token_use, operation, browser=browser) as db:
             _plugin_guard(db)
-            if not local:
+            if not delivery and not local:
                 _api_access(db, anonymous=anonymous)
+            if operation in (WriteOperation.CREATE_GIT_CONNECTION, WriteOperation.DELETE_GIT_CONNECTION,
+                             WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.LINK_GIT_REQUEST):
+                check_git_constraints(db, deleting=operation is WriteOperation.DELETE_GIT_CONNECTION, expected=GIT_DELETE_KEYS)
             yield db
         return
     if not _file_guard.acquire(timeout=READ_SECONDS):
@@ -1070,13 +1079,9 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
             if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise ValueError("Git host writes require foreign keys")
             if operation is WriteOperation.DELETE_GIT_CONNECTION:
-                for table in (*GIT_CASCADES, *GIT_PROTECTED, "git_host_change_request_discovery_items"):
-                    expected = "RESTRICT" if table in GIT_PROTECTED else "CASCADE"
-                    target = ("git_host_connections", "git_host_connection_id")
-                    if table == "git_host_change_request_discovery_items":
-                        target = ("git_host_change_request_discovery_runs", "discovery_run_id")
+                for table, column, parent, key, expected in GIT_DELETE_KEYS:
                     constraints = db.execute(f"PRAGMA foreign_key_list({table})")
-                    if not any(row[2:4] == target and row[4] == "id" and row[6] == expected for row in constraints):
+                    if not any(row[2:5] == (parent, column, key) and row[6] == expected for row in constraints):
                         raise ValueError("Incomplete Git host schema")
         if writer:
             # A short-lived writer must not remove the WAL files used by the next request.
