@@ -84,14 +84,15 @@ def _matches(db, access, selected, params, words, number, limit):
         rows = db.execute(f"""SELECT DISTINCT project_id FROM enabled_modules
             WHERE name='files' AND project_id IN ({_marks(projects)})""", tuple(projects))
         file_projects = [pid for pid, in rows if access.permits(pid, "view_files")]
-    hits, args = hit_query(selected, access, words, params, file_projects=file_projects)
+    hits, args = hit_query(selected, access, words, params, file_projects=file_projects,
+                           engine=getattr(db, "engine", "sqlite"))
     if not hits:
         return {}, []
-    counts = dict(db.execute(f"SELECT kind,count(*) FROM ({hits}) GROUP BY kind", args))
+    counts = dict(db.execute(f"SELECT kind,count(*) FROM ({hits}) hits GROUP BY kind ORDER BY min(priority)", args))
     offset = (number - 1) * limit
     if offset >= sum(counts.values()):
         return counts, []
-    rows = db.execute(f"""SELECT kind,id FROM ({hits})
+    rows = db.execute(f"""SELECT kind,id FROM ({hits}) hits
         ORDER BY hit_time DESC,id DESC,priority LIMIT ? OFFSET ?""", (*args, limit, offset))
     return counts, [(kind, _id(iid)) for kind, iid in rows]
 

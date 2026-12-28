@@ -4,6 +4,7 @@
 
 require_relative '../../test_helper'
 require 'open3'
+require 'tmpdir'
 
 # Use isolated, committed fixtures because the Python ASGI requests open independent connections.
 class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
@@ -2753,6 +2754,182 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser search matches Rails results and issue suggestions' do
+    with_browser_user do |user, password|
+      user.update_column(:admin, true)
+      @browser_modes = {'PROJECT_MODE' => 'read', 'SEARCH_MODE' => 'read', 'ISSUE_MODE' => 'read'}
+      browser_login(user, password)
+      log_user(user.login, password)
+      paths = %w[/search?q=recipe /projects/ecookbook/search?q=recipe&issues=1 /search?q=recipe&open_issues=1]
+      paths.each do |path|
+        get path
+        assert_response :success
+        expected = css_select('#search-results dt a').map {|link| link.text.strip}
+        assert_not_empty expected
+        assert_equal expected, browse(path).css('#search-results article h3').map {|node| node.text.strip}, path
+      end
+      %w[/issues/auto_complete?term=ReCiPe&project_id=ecookbook&status=o
+         /issues/auto_complete?project_id=subproject1&scope=hierarchy&status=c&issue_id=13
+         /issues/auto_complete?project_id=ecookbook&scope=all&q=%2313].each do |path|
+        get path
+        assert_response :success
+        assert_equal response.parsed_body, JSON.parse(browse(path, :raw => true)), path
+      end
+    end
+  end
+
+  test 'direct browser search rechecks visibility, counts, pagination and shortcuts' do
+    role = nil
+    with_project_browser('SEARCH_MODE' => 'read', 'ISSUE_MODE' => 'read') do |user, project, base|
+      role = Role.generate!(:permissions => [:view_issues], :issues_visibility => 'default')
+      project.update_column(:is_public, false)
+      User.add_to_project(user, project, role)
+      user.update_column(:admin, false)
+      first = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Lantern 100%_done')
+      second = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Lantern 100xYdone')
+      hidden = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Lantern private', :is_private => true)
+      Journal.create!(:journalized => first, :user => user, :notes => 'ConfidentialNote', :private_notes => true)
+      path = "#{base}/search?q=Lantern&issues=1"
+      with_settings(:search_results_per_page => '1') do
+        page = browse(path)
+        assert_includes page.text, 'Results (2)'
+        assert_includes page.text, second.subject
+        assert_not_includes page.text, hidden.subject
+        assert_includes browse("#{path}&page=2").text, first.subject
+        assert_not browse("#{path}&page=3").at_css('article')
+      end
+      scope = '/search?q=Lantern&scope=my_projects'
+      assert_includes browse(scope).text, 'Results (2)'
+      assert_includes browse('/search?q=ConfidentialNote').text, 'Results (0)'
+      role.add_permission!(:view_private_notes)
+      assert_includes browse('/search?q=ConfidentialNote').text, first.subject
+      assert_includes browse("#{base}/search?q=100%25_done").text, 'Results (1)'
+      Attachment.generate!(:container => first, :filename => 'lanternarchive.txt')
+      Attachment.generate!(:container => hidden, :filename => 'lanternarchive.png')
+      files = browse('/search?q=lanternarchive&attachments=only')
+      assert_includes files.text, 'Results (1)'
+      assert_includes files.text, first.subject
+      list = browse(path).at_css("a[href*='set_filter=1']")
+      assert list
+      assert_includes browse(list['href']).text, first.subject
+      shortcut = "/search?q=%23#{first.id}"
+      browse(shortcut, :status => 302, :location => "/issues/#{first.id}")
+      suggestions = "/issues/auto_complete.json?project_id=#{project.id}&term=lantern&status=o"
+      assert_equal [second.id, first.id], JSON.parse(browse(suggestions, :raw => true)).pluck('id')
+      project.members.find_by!(:user_id => user.id).destroy!
+      assert_includes browse(scope).text, 'Results (0)'
+      browse(path, :status => 403)
+      browse(suggestions, :status => 403)
+      assert_not_includes browse(shortcut).text, first.subject
+    end
+  ensure
+    role&.destroy!
+  end
+
+  test 'direct Git history serves the imported checkpoint and registered search links' do
+    modes = {'SEARCH_MODE' => 'read', 'ISSUE_MODE' => 'read'}
+    with_project_browser(modes) do |_user, project, base|
+      with_history(project) do |repo, change, ahead|
+        @browser_modes['REPOSITORY_MODE'] = 'read'
+        root = "#{base}/repository"
+        history = "#{root}/#{repo.id}"
+        revision = "#{history}/revisions/#{change.scmid}"
+        assert browse(base).at_css("a[href='#{root}']")
+        assert browse(root).at_css("a[href='#{revision}/entry/plan.txt']")
+        assert_includes browse("#{root}/sample/revisions").text, 'Initial'
+        assert_includes browse("#{revision}/entry/plan.txt").text, 'Checkpoint'
+        assert_equal "Checkpoint\n", browse("#{history}/raw/plan.txt", :raw => true)
+        assert_includes browse("#{revision}/diff.diff", :raw => true), '+Checkpoint'
+        assert_includes browse("#{revision}/annotate/plan.txt").text, 'Checkpoint'
+        assert_includes browse("#{history}/changes/plan.txt").text, 'Initial'
+        assert_includes browse("#{history}/statistics").text, 'Commits per month'
+        graph = JSON.parse(browse("#{history}/graph.json?graph=commits_per_author", :raw => true))
+        assert_equal 2, graph.fetch('commits').sum
+        assert_equal 1, graph.fetch('changes').sum
+        assert_not browse(revision).at_css("form[action='#{revision}/issues']")
+        browse("#{history}/revisions/#{ahead}", :status => 404)
+        browse("#{root}/9223372036854775808", :status => 404)
+        search = "#{base}/search?q=Checkpoint&changesets=1"
+        assert browse(search).at_css("a[href='#{revision}']")
+        File.write(@registry, JSON.generate(:version => 1, :repositories => {}))
+        assert_not browse(search).at_css("a[href='#{revision}']")
+        browse(root, :status => 404)
+      end
+    end
+  end
+
+  test 'direct Git history verifies form freshness and live project grants for issue links' do
+    role = nil
+    with_project_browser('ISSUE_MODE' => 'read') do |user, project, base|
+      with_history(project) do |repo, change, _ahead|
+        @browser_modes['REPOSITORY_MODE'] = 'read+links'
+        role = Role.generate!(:permissions => [:view_issues, :view_changesets, :manage_related_issues])
+        User.add_to_project(user, project, role)
+        user.update_column(:admin, false)
+        issue = Issue.generate!(:project => project, :tracker_id => 1)
+        revision = "#{base}/repository/#{repo.id}/revisions/#{change.scmid}"
+        link = "#{revision}/issues"
+        browse("#{revision}/raw/plan.txt", :status => 403)
+        data = browser_fields(revision, link).merge('issue_id' => issue.id.to_s)
+        browse(link, data.except('authenticity_token'), :status => 403)
+        browse(link, data, :origin => 'https://other.example.org', :status => 403)
+        assert_empty change.reload.issue_ids
+        browse(link, data, :status => 302, :location => revision)
+        assert_equal [issue.id], change.reload.issue_ids
+        browse(link, data, :status => 409)
+        assert browse("/issues/#{issue.id}").at_css("a[href='/projects/#{project.id}/repository/#{repo.id}/revisions/#{change.scmid}']")
+        remove = "#{link}/#{issue.id}"
+        fields = browser_fields(revision, remove, 'delete')
+        role.remove_permission!(:manage_related_issues)
+        browse(remove, fields, :status => 403)
+        assert_equal [issue.id], change.reload.issue_ids
+        role.add_permission!(:manage_related_issues)
+        browse(remove, fields, :status => 302)
+        assert_empty change.reload.issue_ids
+      end
+    end
+  ensure
+    role&.destroy!
+  end
+
+  test 'direct Git history uses separate header credentials and rejects insufficient OAuth scopes' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    project = Project.generate!
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    app = Doorkeeper::Application.create!(
+      :name => 'History viewer', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project'
+    )
+    token = Doorkeeper::AccessToken.create!(
+      :application_id => app.id, :resource_owner_id => admin.id, :scopes => 'view_project', :expires_in => 7200
+    )
+    bearer = {'Authorization' => "Bearer #{token.plaintext_token}"}
+    with_history(project) do |repo, change, _ahead|
+      root = "/projects/#{project.id}/repository"
+      issue = Issue.generate!(:project => project, :tracker_id => 1)
+      link = "#{root}/#{repo.id}/revisions/#{change.scmid}/issues"
+      assert_save 200, 'GET', root
+      assert_equal 403, native([root], bearer).first['status']
+      assert_save 404, 'POST', "#{link}.json", 'issue_id' => issue.id.to_s
+      @repository_write = true
+      payload = {'issue_id' => issue.id.to_s}
+      denied = native(["#{link}.json"], bearer, :method => 'POST', :payload => payload)
+      assert_equal 403, denied.first['status']
+      assert_empty change.reload.issue_ids
+      assert_save 204, 'POST', "#{link}.json", payload
+      assert_equal [issue.id], change.reload.issue_ids
+      assert_save 422, 'POST', "#{link}.json", payload
+      assert_save 204, 'DELETE', "#{link}/#{issue.id}.xml"
+      assert_empty change.reload.issue_ids
+    end
+  ensure
+    token&.destroy!
+    app&.destroy!
+    project&.reload&.destroy!
+    admin&.destroy!
+  end
+
   test 'direct browser projects keep read-only tabs separate from edits' do
     modes = {'PROJECT_SETTINGS_MODE' => 'read', 'MEMBERSHIP_MODE' => 'read', 'ROADMAP_MODE' => 'read'}
     with_project_browser(modes) do |user, project, base|
@@ -3557,6 +3734,48 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert @browser_cookie && @browser_cookie != challenge
   end
 
+  def fixture_git(directory, *, input: '')
+    env = {'PATH' => '/usr/bin:/bin', 'HOME' => directory, 'GIT_CONFIG_NOSYSTEM' => '1'}
+    output, error, status = Open3.capture3(
+      env, '/usr/bin/git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *,
+      :chdir => directory, :unsetenv_others => true, :stdin_data => input
+    )
+    assert status.success?, error
+    output.strip
+  end
+
+  def with_history(project)
+    Dir.mktmpdir('server-git-') do |directory|
+      @mirror_root = File.join(directory, 'mirrors')
+      @registry = File.join(directory, 'registry')
+      Dir.mkdir(@mirror_root, 0o700)
+      mirror = File.join(@mirror_root, 'sample.git')
+      fixture_git(directory, 'init', '--bare', '--initial-branch=main', mirror)
+      previous = []
+      revisions = %w[Initial Checkpoint Unpublished].map do |name|
+        blob = fixture_git(mirror, 'hash-object', '-w', '--stdin', :input => "#{name}\n")
+        tree = fixture_git(mirror, 'mktree', :input => "100644 blob #{blob}\tplan.txt\n")
+        commit = fixture_git(mirror, 'commit-tree', tree, *previous, '-m', name)
+        previous = ['-p', commit]
+        commit
+      end
+      fixture_git(mirror, 'update-ref', 'refs/heads/main', revisions.last)
+      project.enable_module!(:repository)
+      repo = Repository::Git.create!(:project => project, :identifier => 'sample', :url => mirror)
+      repo.update_columns(:is_default => true, :git_host_reference_only => true,
+                          :git_host_checkpoint_sha => revisions[1], :git_host_checkpoint_ref => 'refs/heads/main')
+      File.write(@registry, JSON.generate(:version => 1, :repositories => {repo.id => mirror}), :perm => 0o600)
+      initial, change = revisions.take(2).zip(%w[Initial Checkpoint]).map do |sha, name|
+        Changeset.generate!(:repository => repo, :revision => sha, :scmid => sha, :comments => name, :committer => 'Fixture')
+      end
+      change.parents << initial
+      change.filechanges.create!(:action => 'M', :path => 'plan.txt')
+      yield repo, change, revisions.last
+    ensure
+      @registry = @mirror_root = nil
+    end
+  end
+
   def with_project_browser(modes)
     modules = %w[issue_tracking time_tracking wiki news]
     with_browser_workspace('/projects', modules, {'PROJECT_MODE' => 'read'}.merge(modes)) do |user, project|
@@ -3812,6 +4031,14 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       @selection_modes.each {|mode| settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'}
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER') if @selection_modes.any?
     end
+    if @registry
+      settings['REDMINE_GIT_SYNC_REGISTRY'] = @registry
+      settings['REDMINE_GIT_SYNC_MIRROR_ROOT'] = @mirror_root
+      if method != 'BROWSER'
+        settings['REDMINE_PYTHON_CORE_REPOSITORY_MODE'] = 'oauth+api-key'
+        settings['REDMINE_PYTHON_CORE_REPOSITORY_WRITE_MODE'] = 'oauth+api-key' if @repository_write
+      end
+    end
     if method == 'BROWSER'
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       settings['REDMINE_PYTHON_CORE_BROWSER_MODE'] = 'local'
@@ -3823,7 +4050,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
     writing = !@issue_forms && !@selection_modes && !%w[GET HEAD BROWSER].include?(method) &&
               !paths.first.to_s.end_with?('/status_by') && @agile != :plan
-    if writing || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
+    if writing || @repository_write || @settings_write || @time || @grants == true || @accounts || @personal || @policies == :edit
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WRITER')
       %w[PROJECT_WRITE ISSUE_WRITE ISSUE_UPDATE].each do |mode|
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
@@ -3868,6 +4095,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               import python_catalog
               python_catalog.MAX_BODY = 1
           app = create_app()
+          if app.registry:
+              import os
+              from functools import partial
+              from python_core_repository_git import worker
+              # The isolated fixture has one OS user. Simulate only the separate worker UID.
+              worker.MirrorRoot = partial(worker.MirrorRoot, worker_uid=os.geteuid() + 1)
           if method in ("PROJECT_JOB", "PROJECT_RETRY"):
               from python_core_project_jobs import DeletionFailed, retry_failed, run_next
               from python_core_projects import ProjectUnavailable
