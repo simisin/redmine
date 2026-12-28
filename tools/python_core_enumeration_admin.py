@@ -135,11 +135,11 @@ def _save(db, kind, key, items, controls, attrs, today):
     name = checked_name(attrs.get("name", row.get("name")))
     if any(k != key and r["name"] == name for k, r in items.items()):
         raise InvalidField("Name has already been taken.")
-    active = flag(attrs.get("active", row.get("active", 1)))
-    default = flag(attrs.get("is_default", row.get("is_default", 0)))
+    active = bool(flag(attrs.get("active", row.get("active", 1))))
+    default = bool(flag(attrs.get("is_default", row.get("is_default", 0))))
     changes = _changes(db, kind, key, controls, attrs, today)
     if default and not row.get("is_default"):
-        db.execute("UPDATE enumerations SET is_default=0 WHERE type=?", (kind,))
+        db.execute("UPDATE enumerations SET is_default=FALSE WHERE type=?", (kind,))
     if key:
         db.execute("UPDATE enumerations SET name=?,active=?,is_default=? WHERE id=?", (name, active, default, key))
         if kind == ACTIVITY and name != row["name"]:
@@ -221,10 +221,13 @@ def enumerations(db, actor, key, method, query, meta, pairs, writable, token, ne
     if kind == PRIORITY:
         _priorities(db)
     if kind == ACTIVITY:
-        db.execute("""
-            UPDATE enumerations SET position=(SELECT parent.position FROM enumerations parent WHERE parent.id=enumerations.parent_id)
-            WHERE type='TimeEntryActivity' AND parent_id IS NOT NULL
-        """)
+        # Read the final order once, then update all overrides of each shared activity together.
+        parents = bounded_rows(db, """
+            SELECT id,position FROM enumerations WHERE type='TimeEntryActivity' AND project_id IS NULL
+            AND id IN (SELECT parent_id FROM enumerations WHERE type='TimeEntryActivity' AND parent_id IS NOT NULL)
+        """, ())
+        db.executemany("UPDATE enumerations SET position=? WHERE type='TimeEntryActivity' AND parent_id=?",
+                       [(position, parent) for parent, position in parents])
     return WriteResponse(302, location=b"/enumerations")
 
 
@@ -242,7 +245,7 @@ def _overrides(db, pid, items, selected, controls, pairs, today, delegated):
         attrs = _attrs(group)
         if attrs.keys() - {"parent_id", "active", "custom_field_values"}:
             raise InvalidProjectQuery
-        active = flag(attrs.get("active", row["active"]))
+        active = bool(flag(attrs.get("active", row["active"])))
         current = controls[item]
         check_custom(current, attrs)
         if row["project_id"] is None:
@@ -265,7 +268,7 @@ def _overrides(db, pid, items, selected, controls, pairs, today, delegated):
             changes = _changes(db, ACTIVITY, None, current, attrs, today, delegated=delegated)
             new_id = db.execute("""
                 INSERT INTO enumerations(type,name,position,project_id,parent_id,active,is_default)
-                VALUES('TimeEntryActivity',?,?,?,?,?,0)
+                VALUES('TimeEntryActivity',?,?,?,?,?,FALSE)
             """, (row["name"], row["position"], pid, item, active)).lastrowid
             db.execute("UPDATE time_entries SET activity_id=? WHERE project_id=? AND activity_id=?", (new_id, pid, item))
             save_fields(db, ACTIVITY, new_id, changes)
@@ -276,7 +279,7 @@ def _overrides(db, pid, items, selected, controls, pairs, today, delegated):
                     INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
                     SELECT 'Enumeration',?,v.custom_field_id,v.value FROM custom_values v
                     JOIN custom_fields f ON f.id=v.custom_field_id
-                    WHERE v.customized_type='Enumeration' AND v.customized_id=? AND f.visible=0
+                    WHERE v.customized_type='Enumeration' AND v.customized_id=? AND f.visible=FALSE
                     AND f.type='TimeEntryActivityCustomField' AND f.field_format<>'attachment'
                 """, (new_id, item))
         else:

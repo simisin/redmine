@@ -728,6 +728,36 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.status_code, 404 if mode == "off" else 405)
                 connect.assert_not_called()
 
+    async def test_server_field_modes_check_editor_credentials_and_activity_tab(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db"), "redmine", "reader")
+        with self.assertRaisesRegex(ValueError, "dedicated writer"):
+            PythonCore(config, "redmine.example", field_admin_write_mode="oauth")
+        key = {"X-Redmine-API-Key": "key"}
+        settings = "/projects/demo/settings"
+        for mode in ("off", "oauth", "oauth+api-key"):
+            app = PythonCore(replace(config, writer="writer"), "redmine.example",
+                             project_mode="oauth+api-key", membership_mode="oauth+api-key",
+                             field_admin_mode=mode, field_admin_write_mode="oauth")
+            with self.subTest(mode=mode), patch.object(server, "_open") as connect:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
+                    for path in ("/custom_fields", "/custom_fields/1/enumerations", "/enumerations",
+                                 settings + "?tab=activities", settings + "?tab=%61ctivities", settings + "/activities"):
+                        self.assertEqual((await client.get(path)).status_code, 404 if mode == "off" else 401, path)
+                        if mode == "oauth":
+                            self.assertEqual((await client.head(path, headers=key)).status_code, 403, path)
+                    for path in ("/custom_fields/1/edit", "/enumerations/new?type=DocumentCategory"):
+                        self.assertEqual((await client.get(path, headers=key)).status_code, 404 if mode == "off" else 403)
+                    for path in ("/custom_fields", "/enumerations", "/projects/demo/enumerations",
+                                 "/custom_fields/1/enumerations/2"):
+                        result = await client.post(path, headers=key, data={"revision": "test"})
+                        self.assertEqual(result.status_code, 404 if mode == "off" else 403, path)
+                    for query in ("?tab=activities&tab=members", "?tab=activities&tab=activities"):
+                        self.assertEqual((await client.get(settings + query, headers=key)).status_code, 404)
+                    result = await client.delete(settings + "/activities", headers=key)
+                    self.assertEqual(result.status_code, 404 if mode == "off" else 405)
+                connect.assert_not_called()
+
     async def test_server_group_and_member_forms_check_the_route_and_credential(self):
         config = server.ServerDatabase("mysql", Path("/private/db.sock"), "redmine", "reader", "writer")
         key = {"X-Redmine-API-Key": "key"}
@@ -740,11 +770,12 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode), patch.object(server, "_open") as connect:
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
-                    for suffix in ("?tab=issues&tab=info", "?tab=members&tab=members", "?tab=activities",
-                                   "?tab=boards&tab=members", "?tab=versions&tab=members", "/activities"):
+                    for suffix in ("?tab=issues&tab=info", "?tab=members&tab=members", "?tab=activities&tab=info",
+                                   "?tab=boards&tab=members", "?tab=versions&tab=members"):
                         result = await client.get(settings + suffix, headers=key)
                         self.assertEqual(result.status_code, 404, suffix)
-                    for suffix in ("?tab=versions", "?tab=categories", "/versions", "/categories"):
+                    for suffix in ("?tab=versions", "?tab=categories", "?tab=activities",
+                                   "/versions", "/categories", "/activities"):
                         self.assertEqual((await client.get(settings + suffix)).status_code, 401)
                     for path in ("/groups", "/groups/new", settings + "?tab=members", settings + "/members",
                                  "/projects/demo/memberships.csv", "/memberships/1/edit"):

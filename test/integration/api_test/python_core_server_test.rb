@@ -1753,6 +1753,198 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct field administration checks modes, OAuth scope, origin and current permissions' do
+    with_field_admin do |admin|
+      paths = %w[/custom_fields /enumerations /projects/1/settings/activities /projects/1/settings?tab=activities]
+      @selection_modes = %w[FIELD_ADMIN MEMBERSHIP]
+      assert_equal [200] * paths.size, native(paths, @headers).pluck('status')
+      assert_save 403, 'GET', '/custom_fields/new?type=IssueCustomField'
+      assert_save 403, 'POST', '/enumerations', 'revision' => 'missing'
+      @selection_modes << 'FIELD_ADMIN_WRITE'
+      app = Doorkeeper::Application.create!(
+        :name => 'Field reader', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project'
+      )
+      token = Doorkeeper::AccessToken.create!(
+        :application_id => app.id, :resource_owner_id => admin.id, :scopes => 'view_project', :expires_in => 7200
+      )
+      bearer = {'Authorization' => "Bearer #{token.plaintext_token}"}
+      assert_equal [403] * paths.size, native(paths, bearer).pluck('status')
+      data = {'revision' => form_revision('/enumerations/new?type=DocumentCategory'),
+              'enumeration[type]' => 'DocumentCategory', 'enumeration[name]' => 'Reports'}
+      foreign = @headers.merge('Origin' => 'https://other.example')
+      assert_equal 403, native(['/enumerations'], foreign, :method => 'POST', :payload => data).first['status']
+      admin.update_column(:admin, false)
+      assert_save 403, 'POST', '/enumerations', data
+      assert_not DocumentCategory.exists?(:name => 'Reports')
+    ensure
+      token&.destroy!
+      app&.destroy!
+    end
+  end
+
+  test 'direct field administration keeps associations and collapses confirmed values per record' do
+    with_field_admin do
+      root = '/custom_fields'
+      create = "#{root}/new?type=IssueCustomField"
+      attrs = {'revision' => form_revision(create), 'type' => 'IssueCustomField',
+               'custom_field[name]' => 'Region', 'custom_field[field_format]' => 'list',
+               'custom_field[possible_values]' => "01\nWest\nEast", 'custom_field[multiple]' => '1',
+               'custom_field[visible]' => '0', 'custom_field[tracker_ids][]' => %w[1 2],
+               'custom_field[project_ids][]' => ['1'], 'custom_field[role_ids][]' => ['2']}
+      assert_save 422, 'POST', root, attrs.merge('custom_field[role_ids][]' => [''])
+      assert_save 302, 'POST', root, attrs
+      field = IssueCustomField.find_by!(:name => 'Region')
+      assert_equal %w[01 West East], field.possible_values
+      assert_equal [1, 2], field.tracker_ids.sort
+      assert_equal [1], field.project_ids
+      assert_equal [2], field.role_ids
+      assert field.multiple?
+      path = "#{root}/#{field.id}"
+      update = {'revision' => form_revision("#{path}/edit"), 'custom_field[multiple]' => '0', 'custom_field[visible]' => '1'}
+      rule = WorkflowPermission.create!(:tracker_id => 1, :role_id => 2, :old_status_id => 1,
+                                        :field_name => field.id.to_s, :rule => 'required')
+      [[1, '01'], [2, 'East'], [1, 'West']].each do |id, value|
+        CustomValue.create!(:customized => Issue.find(id), :custom_field => field, :value => value)
+      end
+      assert_save 409, 'PATCH', path, update
+      update['revision'] = form_revision("#{path}/edit")
+      assert_save 422, 'PATCH', path, update
+      assert_equal 3, field.custom_values.count
+      assert_save 302, 'PATCH', path, update.merge('confirm' => '1')
+      assert_not field.reload.multiple?
+      assert_empty field.role_ids
+      assert_equal [[1, 'West'], [2, 'East']], field.custom_values.order(:customized_id).pluck(:customized_id, :value)
+      assert_save 302, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
+      assert_not CustomField.exists?(field.id)
+      assert_not WorkflowPermission.exists?(rule.id)
+      assert_not CustomValue.exists?(:custom_field_id => field.id)
+    ensure
+      rule.destroy! if rule && WorkflowPermission.exists?(rule.id)
+      field.destroy! if field && CustomField.exists?(field.id)
+    end
+  end
+
+  test 'direct field administration copies choices and reassigns defaults and existing values' do
+    with_field_admin do
+      field = GroupCustomField.create!(:name => 'District', :field_format => 'enumeration')
+      first = field.enumerations.create!(:name => 'North')
+      field.update_column(:default_value, first.id.to_s)
+      value = CustomValue.create!(:customized => Group.first, :custom_field => field, :value => first.id.to_s)
+      choices = "/custom_fields/#{field.id}/enumerations"
+      assert_save 302, 'POST', choices, 'revision' => form_revision(choices), 'custom_field_enumeration[name]' => 'Central'
+      second = field.enumerations.find_by!(:name => 'Central')
+      prefix = "custom_field_enumerations[#{second.id}]"
+      assert_save 302, 'PUT', choices, 'revision' => form_revision(choices), "#{prefix}[active]" => '0', "#{prefix}[name]" => 'West'
+      assert_not second.reload.active?
+      copy_url = "/custom_fields/new?type=GroupCustomField&copy=#{field.id}"
+      assert_save 302, 'POST', '/custom_fields', 'revision' => form_revision(copy_url), 'type' => 'GroupCustomField',
+                  'copy' => field.id.to_s, 'custom_field[name]' => 'District copy'
+      copy = GroupCustomField.find_by!(:name => 'District copy')
+      assert_nil copy.default_value
+      assert_equal [['North', true], ['West', false]], copy.enumerations.order(:position).pluck(:name, :active)
+      assert_save 302, 'PATCH', choices, 'revision' => form_revision(choices), "#{prefix}[active]" => '1'
+      remove = {'revision' => form_revision(choices), 'confirm' => '1'}
+      assert_save 422, 'DELETE', "#{choices}/#{first.id}", remove
+      assert_save 302, 'DELETE', "#{choices}/#{first.id}", remove.merge('reassign_to_id' => second.id.to_s)
+      assert_equal second.id.to_s, value.reload.value
+      assert_equal second.id.to_s, field.reload.default_value
+      assert_equal 2, copy.enumerations.reload.size
+    ensure
+      copy&.destroy!
+      field&.destroy!
+    end
+  end
+
+  test 'direct field administration transfers issue priorities and preserves unrelated defaults' do
+    with_field_admin do
+      previous = IssuePriority.default
+      category = DocumentCategory.default
+      create = '/enumerations/new?type=IssuePriority'
+      attrs = {'revision' => form_revision(create), 'enumeration[type]' => 'IssuePriority',
+               'enumeration[name]' => 'Urgent review', 'enumeration[is_default]' => '1'}
+      assert_save 302, 'POST', '/enumerations', attrs
+      priority = IssuePriority.find_by!(:name => 'Urgent review')
+      assert_equal priority, IssuePriority.default
+      assert_equal 'default', priority.position_name
+      assert_not previous.reload.is_default?
+      assert_equal category, DocumentCategory.default
+      path = "/enumerations/#{priority.id}"
+      data = {'revision' => form_revision("#{path}/edit"), 'confirm' => '1'}
+      issue = Issue.generate!(:priority => priority)
+      lock = issue.lock_version
+      assert_save 409, 'DELETE', path, data
+      data['revision'] = form_revision("#{path}/edit")
+      assert_save 422, 'DELETE', path, data
+      assert_save 302, 'DELETE', path, data.merge('reassign_to_id' => previous.id.to_s)
+      assert_equal previous, issue.reload.priority
+      assert_equal lock + 1, issue.lock_version
+      assert_not IssuePriority.exists?(priority.id)
+    ensure
+      issue&.destroy!
+      priority.destroy! if priority && IssuePriority.exists?(priority.id)
+      previous&.update!(:is_default => true)
+    end
+  end
+
+  test 'direct field administration protects private activity values and rolls back blocked resets' do
+    with_field_admin do
+      project = Project.generate!(:enabled_module_names => %w[time_tracking])
+      other = Project.generate!(:enabled_module_names => %w[time_tracking])
+      shared = TimeEntryActivity.create!(:name => 'Testing')
+      hidden = TimeEntryActivityCustomField.generate!(:visible => false, :field_format => 'string')
+      CustomValue.create!(:customized => shared, :custom_field => hidden, :value => 'Private detail')
+      entry = TimeEntry.generate!(:project => project, :activity_id => shared.id)
+      unrelated = TimeEntry.generate!(:project => other, :activity_id => shared.id)
+      member = User.generate!
+      role = Role.generate!(:permissions => [:manage_project_activities])
+      User.add_to_project(member, project, role)
+      admin_headers = @headers
+      @headers = {'X-Redmine-API-Key' => Token.create!(:user => member, :action => 'api').value}
+      @selection_modes << 'MEMBERSHIP'
+      base = "/projects/#{project.identifier}"
+      page = "#{base}/settings/activities"
+      path = "#{base}/enumerations"
+      revision = form_revision("#{base}/settings?tab=activities")
+      assert_equal revision, form_revision(page)
+      assert_not_includes issue_page(page).text, 'Private detail'
+      assert_save 403, 'GET', '/custom_fields'
+      prefix = "enumerations[#{shared.id}]"
+      form = {'revision' => revision, "#{prefix}[parent_id]" => shared.id.to_s, "#{prefix}[active]" => '0'}
+      assert_save 403, 'PUT', path, form.merge("#{prefix}[custom_field_values][#{hidden.id}]" => 'Changed')
+      assert_save 302, 'PUT', path, form
+      child = TimeEntryActivity.find_by!(:project_id => project.id, :parent_id => shared.id)
+      assert_not child.active?
+      assert_equal 'Private detail', child.custom_field_value(hidden)
+      assert_equal child.id, entry.reload.activity_id
+      assert_equal shared.id, unrelated.reload.activity_id
+      member_headers = @headers
+      @headers = admin_headers
+      url = "/enumerations/#{shared.id}"
+      assert_save 302, 'PATCH', url, 'revision' => form_revision("#{url}/edit"),
+                  'enumeration[name]' => 'Quality', 'enumeration[position]' => '1'
+      assert_equal ['Quality', 1], [child.reload.name, child.position]
+      @headers = member_headers
+      role.update_column(:default_time_entry_activity_id, child.id)
+      reset = {'revision' => form_revision(page), 'confirm' => '1'}
+      assert_save 422, 'DELETE', path, reset
+      assert_equal child.id, entry.reload.activity_id
+      role.update_column(:default_time_entry_activity_id, nil)
+      assert_save 302, 'DELETE', path, reset
+      assert_equal shared.id, entry.reload.activity_id
+      assert_not TimeEntryActivity.exists?(child.id)
+      project.members.find_by!(:user_id => member.id).destroy!
+      assert_save 403, 'GET', page
+    ensure
+      role&.update_column(:default_time_entry_activity_id, nil)
+      project&.reload&.destroy!
+      other&.reload&.destroy!
+      hidden&.destroy!
+      shared&.reload&.destroy!
+      role&.destroy!
+      member&.destroy!
+    end
+  end
+
   test 'direct policy role forms preserve managed roles and protect builtins and assigned roles' do
     https!
     @policies = :edit
@@ -4510,6 +4702,19 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     Nokogiri::HTML(result.fetch('listing'))
   end
 
+  def with_field_admin
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    @selection_modes = %w[FIELD_ADMIN FIELD_ADMIN_WRITE]
+    yield admin
+  ensure
+    https!(false)
+    admin&.destroy!
+  end
+
   def form_revision(path)
     result = native([path], @headers).first
     assert_equal 200, result['status'], path
@@ -4851,7 +5056,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               for path in paths:
                   route = path.partition("?")[0]
                   form = (route.startswith(("/versions/", "/issue_categories/", "/users", "/groups", "/memberships",
-                                            "/projects/", "/queries", "/my/account",
+                                            "/projects/", "/queries", "/my/account", "/custom_fields", "/enumerations",
                                             "/roles", "/workflows", "/trackers", "/issue_statuses"))
                           and not route.endswith((".json", ".xml", ".csv")))
                   selection = route in ("/issues/context_menu", "/issues/context_menu/watchers",
@@ -4902,6 +5107,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   if (selection or time_form or csv_form) and response.status_code in (200, 422):
                       results[-1]["listing"] = response.text
                   if form and response.status_code == 200:
+                      if route.endswith("/settings/activities"):
+                          results[-1]["listing"] = response.text
                       if "/roadmap" in route or route.startswith("/versions/"):
                           spent = re.search(r"<p>([0-9.]+) h spent</p>", response.text)
                           results[-1].update(public_task="Public task" in response.text,

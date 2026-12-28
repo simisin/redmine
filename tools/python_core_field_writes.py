@@ -11,7 +11,7 @@ from python_core_custom_fields import FORMATS, ROLE_TYPES, TYPES, _list_values, 
 from python_core_field_forms import InvalidField, checked_name, flag, inputs, number, ordered, related
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound
-from python_core_workflow_writes import choices
+from python_core_workflow_writes import _rule_key, choices
 from python_core_write_fields import _validate, field_default
 
 FLAGS = ("is_required", "is_for_all", "is_filter", "searchable", "editable", "visible", "multiple")
@@ -210,9 +210,9 @@ class Fields:
         self.usage = related(db.execute("""
             SELECT id,customized_type,customized_id,value FROM custom_values WHERE custom_field_id=? ORDER BY id
         """, (key,)))
-        self.rules = related(db.execute("""
+        self.rules = related(db.execute(f"""
             SELECT tracker_id,role_id,old_status_id,rule FROM workflows
-            WHERE type='WorkflowPermission' AND field_name=? ORDER BY rowid
+            WHERE type='WorkflowPermission' AND field_name=? ORDER BY {_rule_key(db)}
         """, (str(key),)))
         interval = db.execute("SELECT value FROM settings WHERE name='issue_done_ratio_interval'").fetchone()
         self.interval = interval[0] if interval and interval[0] in ("5", "10") else "10"
@@ -242,26 +242,34 @@ class Fields:
             links["role_ids"] = self.links.get("role_ids", []) if key and self.row["visible"] else []
         elif self.kind in ("IssueCustomField", "TimeEntryCustomField") and not links.get("role_ids"):
             raise InvalidField("Select at least one role for a restricted field.")
+        for name in FLAGS:
+            if row[name] is not None:
+                row[name] = bool(flag(row[name]))
         if key:
             if self.row["multiple"] and not row["multiple"]:
                 if self.usage[0] and not confirmed:
                     raise InvalidField("Confirm keeping only the latest value for each record.")
+                # MySQL requires a materialized result when reading the deletion target.
                 db.execute("""
-                    DELETE FROM custom_values WHERE custom_field_id=? AND EXISTS (
-                        SELECT 1 FROM custom_values newer WHERE newer.custom_field_id=custom_values.custom_field_id
-                        AND newer.customized_type=custom_values.customized_type
-                        AND newer.customized_id=custom_values.customized_id AND newer.id>custom_values.id)
-                """, (key,))
+                    DELETE FROM custom_values WHERE custom_field_id=?
+                    AND customized_type IS NOT NULL AND customized_id IS NOT NULL AND id NOT IN (
+                        SELECT latest FROM (
+                            SELECT MAX(id) AS latest FROM custom_values WHERE custom_field_id=?
+                            GROUP BY customized_type,customized_id
+                        ) retained
+                    )
+                """, (key, key))
             columns = [k for k in DEFAULTS if k not in ("field_format", "regexp")]
             db.execute("UPDATE custom_fields SET " + ",".join(k + "=?" for k in columns) + " WHERE id=?",
                        (*[row[k] for k in columns], key))
         else:
-            columns = ["type", *DEFAULTS]
+            # The Rails schema defaults regexp to an empty string. It is a reserved word on MySQL.
+            columns = ["type", *(k for k in DEFAULTS if k != "regexp")]
             key = db.execute("INSERT INTO custom_fields(" + ",".join(columns) + ") VALUES("
                              + ",".join("?" for _ in columns) + ")", [row[k] for k in columns]).lastrowid
             db.executemany("""
                 INSERT INTO custom_field_enumerations(custom_field_id,name,active,position) VALUES(?,?,?,?)
-            """, [(key, r["name"], r["active"], i) for i, r in enumerate(self.enums.values(), 1)])
+            """, [(key, r["name"], bool(flag(r["active"])), i) for i, r in enumerate(self.enums.values(), 1)])
         for name in self.links:
             table, column = LINKS[name]
             if key in self.rows:

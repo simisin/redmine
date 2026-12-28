@@ -169,7 +169,8 @@ class Reader:
 GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
                  "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses",
                  "issue_categories", "versions", "issue_relations", "queries", "project_sprints",
-                 "wiki_pages", "wiki_contents", "boards", "messages", "news", "comments", "documents"}
+                 "wiki_pages", "wiki_contents", "boards", "messages", "news", "comments", "documents",
+                 "custom_fields", "enumerations"}
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_PASSWORD",
     "BROWSER_ACCOUNT", "BROWSER_DASHBOARD", "BROWSER_ADD_EMAIL", "BROWSER_TOGGLE_EMAIL", "BROWSER_DELETE_EMAIL",
@@ -198,6 +199,8 @@ SERVER_OPERATIONS = {
     "CREATE_ROLE", "UPDATE_ROLE", "UPDATE_PERMISSIONS", "DELETE_ROLE", "EDIT_WORKFLOWS",
     "CREATE_TRACKER", "UPDATE_TRACKER", "DELETE_TRACKER", "EDIT_TRACKER_FIELDS",
     "CREATE_ISSUE_STATUS", "UPDATE_ISSUE_STATUS", "DELETE_ISSUE_STATUS", "APPLY_DONE_RATIOS",
+    "CREATE_FIELD", "UPDATE_FIELD", "DELETE_FIELD", "CREATE_FIELD_CHOICE", "UPDATE_FIELD_CHOICES", "DELETE_FIELD_CHOICE",
+    "CREATE_ENUMERATION", "UPDATE_ENUMERATION", "DELETE_ENUMERATION", "UPDATE_ACTIVITIES", "RESET_ACTIVITIES",
     "PROJECT_STATUS",
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",
     "STAGE_IMPORT", "RUN_ISSUE_IMPORT", "RUN_TIME_IMPORT", "RUN_USER_IMPORT",
