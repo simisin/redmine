@@ -2,5 +2,5 @@
 # Keep the public base pin visible to pip-audit and Dependabot.
 Pillow==13.0.0
 markdown-it-py==4.4.0
-textile==4.0.6
+textile==4.0.7
 weasyprint==70.0
