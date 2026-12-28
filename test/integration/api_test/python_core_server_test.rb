@@ -1703,6 +1703,64 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct browser group administration preserves independent grants after reviewed removal' do
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        admin.update_column(:admin, true)
+        @browser_modes = {'USER_ADMIN_MODE' => 'edit', 'GROUP_ADMIN_MODE' => 'edit', 'GROUP_DELETE_MODE' => 'delete',
+                          'PROJECT_MODE' => 'read', 'MEMBERSHIP_MODE' => 'edit'}
+        user = User.generate!
+        project = Project.generate!
+        child = Project.generate_with_parent!(project, :inherit_members => true)
+        browser_login(admin, password)
+        sudo = {'sudo_password' => password}
+        form = browser_fields('/groups/new', '/groups').merge(sudo).merge('group[name]' => 'Session team')
+        browse('/groups', form, :status => 302, :location => '/groups')
+        team = Group.find_by!(:lastname => 'Session team')
+        base = "/groups/#{team.id}"
+        rename = browser_fields("#{base}/edit", base).merge(sudo).merge('group[name]' => 'Renamed session team')
+        browse(base, rename, :status => 302, :location => '/groups')
+        assert_equal 'Renamed session team', team.reload.lastname
+        browse(base, rename, :status => 409)
+        path = "#{base}/users"
+        link = browser_fields("#{path}/new?q=#{user.login}", path).merge(sudo).merge('user_ids[]' => [user.id])
+        browse(path, link, :status => 302, :location => "#{base}/edit?tab=users")
+        assert_equal [user.id], team.reload.user_ids
+
+        {"/users/#{user.id}" => '2', base => '3'}.each do |principal, role|
+          direct = "#{principal}/memberships"
+          grant = browser_fields("#{direct}/new", direct).merge(sudo).merge(
+            'membership[project_ids][]' => [project.id], 'membership[role_ids][]' => [role]
+          )
+          browse(direct, grant, :status => 302, :location => "#{principal}/edit?tab=memberships")
+          browse("#{principal}/edit?tab=memberships")
+        end
+        inherited = Member.find_by!(:project => child, :user => user)
+        assert_equal [2, 3], inherited.role_ids.sort
+        mid = Member.find_by!(:project => project, :user => user).id
+        target = "/users/#{user.id}/memberships/#{mid}"
+        change = browser_fields("#{target}/edit", target, 'put').merge(sudo)
+        browse(target, change.merge('_method' => 'delete', 'confirm' => '1'), :status => 403)
+        assert_equal [2, 3], inherited.reload.role_ids.sort
+
+        review = browser_fields("#{base}/edit?tab=users", path).merge('user_ids[]' => [user.id])
+        doc = browse(path, review)
+        fields = doc.css("form[action='#{path}'] input[type=hidden]").to_h {|input| [input['name'], input['value']]}
+        browse(path, fields.merge(sudo).merge('confirm' => 'Yes'), :status => 302, :location => "#{base}/edit?tab=users")
+        assert_empty team.reload.user_ids
+        assert_equal [2], inherited.reload.role_ids
+        remove = browser_fields("#{base}/delete", base).merge(sudo).merge('confirm' => 'Yes')
+        browse(base, remove, :status => 302, :location => '/groups')
+        assert_not Group.exists?(team.id)
+        assert_equal [2], inherited.reload.role_ids
+      ensure
+        project&.reload&.destroy!
+        team.destroy! if team && Group.exists?(team.id)
+        user&.destroy!
+      end
+    end
+  end
+
   test 'direct team forms protect builtins and preserve separate roles after reviewed removal' do
     https!
     @grants = true

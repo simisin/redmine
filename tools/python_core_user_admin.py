@@ -78,7 +78,7 @@ refresh();
 def admin_methods(route, writable, *, browser=False):
     if browser:
         if route["roles"]:
-            return ()
+            return ("GET", "HEAD") if route["roles"].endswith(("/edit", "/new")) else ("POST",)
         if route["action"]:
             return ("POST",)
         if route["csv"] or route["new"] or route["edit"]:
@@ -352,7 +352,7 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
     if route["roles"] or (route["edit"] and query_parameters(query, {"tab"}).get("tab") == "memberships"):
         if not projects:
             raise ProjectUnavailable
-        return user_projects(path, route, method, credential, query, headers, body, host, writable, grants)
+        return user_projects(path, route, method, credential, query, headers, body, host, writable, grants, session, attempts)
     action = route["action"]
     if route["new"] or route["id"] or not action and method == "POST":
         if not writable:

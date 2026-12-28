@@ -39,6 +39,7 @@ class BrowserForm:
     time_links: bool = False
     project_links: bool = False
     user_admin: bool = False
+    group_admin: bool = False
 
 
 def _render(editor, dashboard, messages=(), *, browser=None):
@@ -48,6 +49,8 @@ def _render(editor, dashboard, messages=(), *, browser=None):
         parts.append('<nav><a href="/my/page">My page</a></nav>')
     if browser:
         parts.append('<nav><a href="/">Home</a> <a href="/my/password">Change password</a> ')
+        if browser.group_admin:
+            parts.append('<a href="/groups">Manage groups</a> ')
         if browser.user_admin:
             parts.append('<a href="/users">Manage users</a> ')
         if browser.project_links:
