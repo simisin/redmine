@@ -13440,6 +13440,126 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status, (await client.request("DELETE", path, headers=key, data=data)).status_code)
                 self.db.executescript("DELETE FROM issue_board_limits")
 
+    def _browser_role_login(self):
+        _, key = self._role_admin_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'only_assigned';
+            UPDATE users SET language='en',admin=1 WHERE id=21;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+        """)
+        return self._local_password(), key
+
+    async def test_browser_role_directory_and_csv_require_an_active_administrator(self):
+        password, key = self._browser_role_login()
+        with self.assertRaises(ValueError):
+            self._account_client(browser_role_admin_mode="read")
+        for modes in ({"browser_role_admin_mode": "write"}, {"browser_role_delete_mode": "delete"},
+                      {"browser_role_admin_mode": "edit", "browser_role_delete_mode": "edit"}):
+            with self.assertRaises(ValueError):
+                self._browser(**modes)
+        async with self._browser() as client:
+            self.assertEqual(404, (await client.get("/roles")).status_code)
+        async with self._browser(browser_role_admin_mode="read", role_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get("/roles")).headers["location"])
+            await self._sign_in(client, password)
+            self.assertIn('href="/roles"', (await client.get("/my/account")).text)
+            self.assertEqual(403, (await client.get("/roles", headers=key)).status_code)
+            directory = await client.get("/roles")
+            self.assertIn("Reviewer &amp; editor", directory.text)
+            self.assertNotIn("/roles/new", directory.text)
+            self.assertNotIn("/workflows", directory.text)
+            self.assertEqual(403, (await client.get("/roles/9/edit")).status_code)
+            self.assertEqual(405, (await client.post("/roles")).status_code)
+            report = "/roles/permissions"
+            self.assertNotIn("Save permissions", (await client.get(report)).text)
+            self.assertEqual(405, (await client.post(report)).status_code)
+            export = report + ".csv?ids[]=9&ids[]=5&encoding=UTF-8"
+            csv = await client.get(export)
+            self.assertIn("permissions.csv", csv.headers["content-disposition"])
+            self.assertIn("no-store", csv.headers["cache-control"])
+            self.assertEqual("Module,Permissions,Manager,Anonymous", csv.content.decode("utf-8-sig").splitlines()[0])
+            self.assertEqual(b"", (await client.head(export)).content)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertNotIn('href="/roles"', (await client.get("/my/account")).text)
+            for url in ("/roles", report, export):
+                self.assertEqual(403, (await client.get(url)).status_code)
+
+    async def test_browser_role_matrix_binds_selection_and_invalidates_open_memberships(self):
+        password, _ = self._browser_role_login()
+        origin = {"Origin": "https://redmine.example"}
+        report = "/roles/permissions"
+        async with self._browser(browser_role_admin_mode="edit", browser_project_mode="read",
+                                 browser_membership_mode="edit") as client:
+            await self._sign_in(client, password)
+            member = "/projects/1/memberships"
+            invite = self._project_form_fields(await client.get(member + "/new"))
+            invite.update({"membership[user_ids][]": "23", "membership[role_ids][]": "9"})
+            page = await client.get(report + "?ids[]=5&ids[]=9")
+            fields = self._issue_action_form(page, report)
+            fields.update({"sudo_password": password, "permissions[9][]": ["", "view_issues"]})
+            self.assertEqual(409, (await client.post(report, headers=origin, data=fields)).status_code)
+            fields["permissions[5][]"] = "manage_members"
+            self.assertEqual(403, (await client.post(report, headers=origin, data=fields)).status_code)
+            self.assertIn("manage_members", self.db.execute("SELECT permissions FROM roles WHERE id=9").fetchone()[0])
+            fields["permissions[5][]"] = ""
+            self.assertEqual(302, (await client.post(report, headers=origin, data=fields)).status_code)
+            self.assertNotIn("manage_members", self.db.execute("SELECT permissions FROM roles WHERE id=9").fetchone()[0])
+            self.assertEqual(409, (await client.post(member, headers=origin, data=invite)).status_code)
+            self.assertEqual(409, (await client.post(report, headers=origin, data=fields)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM members WHERE user_id=23 AND project_id=1").fetchone())
+
+    async def test_browser_role_copy_reorder_reauthentication_and_deletion(self):
+        password, _ = self._browser_role_login()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_role_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            fields = self._issue_action_form(await client.get("/roles/new?copy=8"), "/roles")
+            fields.update({"role[name]": "Local <QA>", "copy_workflow_from": "8", "sudo_password": password})
+            self.assertEqual(403, (await client.post("/roles", data=fields)).status_code)
+            for change in ({"authenticity_token": ""}, {"sudo_password": "wrong"}):
+                response = await client.post("/roles", data=fields | change, headers=origin)
+                self.assertEqual(403, response.status_code)
+                self.assertNotIn(password, response.text)
+            self.assertEqual(302, (await client.post("/roles", data=fields, headers=origin)).status_code)
+            rid, = self.db.execute("SELECT id FROM roles WHERE name='Local <QA>'").fetchone()
+            self.assertEqual(2, self.db.execute("SELECT COUNT(*) FROM workflows WHERE role_id=?", (rid,)).fetchone()[0])
+            url = f"/roles/{rid}"
+            edit = await client.get(url + "/edit")
+            self.assertIn("Local &lt;QA&gt;", edit.text)
+            self.assertNotIn("Delete role", edit.text)
+            update = self._issue_action_form(edit, url)
+            update.update({"role[position]": "1", "sudo_password": password})
+            self.assertEqual(405, (await client.put(url, data=update, headers=origin)).status_code)
+            self.assertEqual(302, (await client.post(url, data=update, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(url, data=update, headers=origin)).status_code)
+            self.assertEqual(1, self.db.execute("SELECT position FROM roles WHERE id=?", (rid,)).fetchone()[0])
+        async with self._browser(browser_role_admin_mode="edit", browser_role_delete_mode="delete") as client:
+            await self._sign_in(client, password)
+            for protected in (5, 8):
+                self.assertNotIn("Delete role", (await client.get(f"/roles/{protected}/edit")).text)
+            edit = await client.get(url + "/edit")
+            remove = self._admin_fields(edit, url)
+            remove["sudo_password"] = password
+            self.assertEqual(422, (await client.post(url, data=remove, headers=origin)).status_code)
+            remove["confirm"] = "1"
+            swapped = dict(remove, authenticity_token=self._issue_action_form(edit, url)["authenticity_token"])
+            self.assertEqual(403, (await client.post(url, data=swapped, headers=origin)).status_code)
+            for sql in ("INSERT INTO queries_roles VALUES(7,?)", "INSERT INTO custom_fields_roles VALUES(41,?)",
+                        "DELETE FROM workflows WHERE role_id=?"):
+                with self.db:
+                    self.db.execute(sql, (rid,))
+                self.assertEqual(409, (await client.post(url, data=remove, headers=origin)).status_code)
+                remove.update(self._admin_fields(await client.get(url + "/edit"), url))
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post(url, data=remove, headers=origin)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(302, (await client.post(url, data=remove, headers=origin)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM roles WHERE id=?", (rid,)).fetchone())
+            for table in ("queries_roles", "custom_fields_roles"):
+                self.assertFalse(self.db.execute(f"SELECT 1 FROM {table} WHERE role_id=?", (rid,)).fetchone())
+
     async def test_role_admin_modes_and_builtins(self):
         oauth, key = self._role_admin_credentials()
         async with self._account_client() as client:

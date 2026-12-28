@@ -15,7 +15,7 @@ from python_core_issues import editor_snapshot
 from python_core_issue_fields import check_custom, custom_html, field_choices
 from python_core_issue_list import _select
 from python_core_locale import LOCALES
-from python_core_membership_writes import bounded_rows
+from python_core_membership_writes import assignment_revision, bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, field_owner, query_parameters
 from python_core_time_html import TIME_STYLE, _hidden
 from python_core_time_policy import ZONES, local_day
@@ -257,7 +257,10 @@ def verify_admin(session, attempts, caller, action, meta, method="post"):
     status = attempts.verify(caller.user["login"], password, caller.user)
     if status != 200:
         message = "Try again later." if status == 429 else "Check your current password."
-        back = '<a href="/groups">Return to groups</a>' if action.startswith("/groups") else '<a href="/users">Return to users</a>'
+        section = action.split("/")[1]
+        if section not in ("users", "groups", "roles"):
+            section = "users"
+        back = f'<a href="/{section}">Return to {section}</a>'
         return page([_start("Verification failed", STYLE), f'<p role="alert">{message}</p>', back],
                     429 if status == 429 else 403)
 
@@ -437,7 +440,7 @@ def edit_user(path, route, method, credential, query, headers, body, host, langu
                 WHERE g.type='Group' ORDER BY g.id,m.id,r.id
             """, ()):
                 digest.update(repr(tuple(row)).encode())
-            editor.revision = digest.hexdigest()
+            editor.revision = assignment_revision(db, digest.hexdigest())
         editor.show_memberships = projects
         editor.show_emails = emails and address is not None
         if operation:

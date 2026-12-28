@@ -130,7 +130,7 @@ def _permissions(builtin, values):
     return "---\n" + "".join(f"- :{name}\n" for name in names) if names else "--- []\n"
 
 
-def update_matrix(db, roles, pairs):
+def matrix_changes(roles, pairs):
     changes = defaultdict(list)
     for key, value in pairs:
         match = re.fullmatch(r"permissions\[([1-9][0-9]{0,18})\]\[\]", key)
@@ -139,6 +139,10 @@ def update_matrix(db, roles, pairs):
         changes[int(match[1])].append(value)
     if not changes:
         raise InvalidProjectQuery
+    return changes
+
+
+def update_matrix(db, roles, changes):
     updates = [(_permissions(roles[rid]["builtin"], values), rid) for rid, values in changes.items()]
     db.executemany("UPDATE roles SET permissions=? WHERE id=?", updates)
 

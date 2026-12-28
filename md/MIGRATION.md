@@ -536,6 +536,35 @@ on both adapters. Test stale forms, revocation, hidden values, linked
 records and blocked resets. To roll back, turn off both modes and restart.
 Disabling the editor leaves committed changes in place.
 
+## Browser role administration
+
+Use [local sign-in](#direct-browser-accounts) on a plugin-free test copy of
+SQLite, PostgreSQL or MySQL. Sign in as an administrator and open **Manage
+roles and permissions** from the account page. Both switches default to
+`off` and are independent of API keys and OAuth.
+
+- `REDMINE_PYTHON_CORE_BROWSER_ROLE_ADMIN_MODE=read` enables the directory at
+  `/roles`, the permissions report and its CSV export. Select up to 32 roles
+  to compare on screen. Treat exports as private data.
+- Set the same switch to `edit` for role creation, copying, ordering, visibility,
+  delegation, tracker restrictions and permission changes. Grant `CREATE_ROLE`,
+  `UPDATE_ROLE` and `UPDATE_PERMISSIONS` using the
+  [server writer setup](#direct-project-and-issue-writes). Select the workflow
+  source when creating a role. The workflow editor has separate controls.
+- To remove unused roles also grant `DELETE_ROLE` and set
+  `REDMINE_PYTHON_CORE_BROWSER_ROLE_DELETE_MODE=delete`. Review the role and
+  confirm before saving. Removal deletes its workflow rules and links to
+  custom fields, saved queries and managed roles. Built-in roles and roles
+  assigned to members cannot be deleted. Enable the
+  [membership pages](#browser-project-settings-and-members) to follow links
+  to projects using the role.
+
+Enter your current password to save. The permission report saves exactly
+the displayed roles. Clearing every checkbox in a column removes its
+explicit grants. After a conflict, reload the form and review the current
+permissions. Role policy changes also invalidate open browser membership
+and group assignment forms.
+
 ## Direct role and workflow administration
 
 Use the [dedicated writer setup](#direct-project-and-issue-writes) on an

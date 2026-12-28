@@ -15,7 +15,7 @@ from python_core_issue_bulk_form import page, token_input
 from python_core_issue_fields import check_custom, custom_html
 from python_core_issue_list import _select
 from python_core_locale import anonymous_locale, caller_language, label, language_settings, principal_label
-from python_core_membership_writes import OPERATIONS as ROLE_OPERATIONS
+from python_core_membership_writes import OPERATIONS as ROLE_OPERATIONS, assignment_revision
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, assignees, pagination, query_parameters, resource_snapshot,
 )
@@ -391,6 +391,8 @@ def group_admin(path, route, method, credential, query, headers, body, *, host, 
         if writable and not builtin and tab == "general":
             controls = principal_controls(db, gid, local_day(db, caller.uid, datetime.now(UTC)), "Group")
         revision = _revision(db, caller, group, controls, policy, (tab, mid, deleting, options)) if writable else ""
+        if session and writable and gid and (role_form or tab == "users"):
+            revision = assignment_revision(db, revision)
         yes = label(anonymous_locale(settings, language), "general_text_Yes")
         required = group["twofa_required"] if group else 0
         errors = []
