@@ -2930,6 +2930,231 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser Wiki reads Rails revisions and restores compressed server edits' do
+    with_project_browser('WIKI_MODE' => 'edit', 'WIKI_ADMIN_MODE' => 'manage', 'SEARCH_MODE' => 'read') do |user, project, base|
+      with_settings(:wiki_compression => 'gzip', :text_formatting => 'common_mark') do
+        root = "#{base}/wiki"
+        path = "#{root}/Wiki"
+        page = project.wiki.pages.create!(:title => 'Wiki', :content => WikiContent.new(:text => 'Initial', :author => user))
+        assert_includes browse(root).text, 'Initial'
+        assert_includes browse("#{root}/date_index").text, 'Wiki'
+        assert_equal 'Initial', browse("#{path}/1.txt", :raw => true)
+        complete = "/wiki_pages/auto_complete.json?project_id=#{project.id}&q=wik"
+        assert_equal [page.id], JSON.parse(browse(complete, :raw => true)).pluck('id')
+        form = browse("#{path}/edit").at_css('#wiki_form')
+        text = "Initial\n\n**Updated**\n\n{{recent_pages}}"
+        payload = {:wiki_page => {:page_id => page.id, :version => 1, :text => text, :comments => 'Revision two'}}
+        preview = browse("#{path}/preview", {:text => text}, :csrf => form['data-preview-token'])
+        assert_equal 'Updated', preview.at_css('strong').text
+        browse("#{path}/edit", payload, :csrf => form['data-preview-token'], :status => 403)
+        browse("#{path}/edit", payload, :csrf => form['data-save-token'], :origin => 'https://other.example', :status => 403)
+        browse("#{path}/edit", payload, :csrf => form['data-save-token'], :status => 204)
+        browse("#{path}/edit", payload, :csrf => form['data-save-token'], :status => 409)
+        assert_equal text, page.content.reload.text
+        revision = page.content.versions.find_by!(:version => 2)
+        assert_equal 'gzip', revision.compression
+        assert_equal text, revision.text
+        assert_includes browse("#{path}/history").text, 'Revision two'
+        assert_includes browse("#{path}/2/diff").text, 'Updated'
+        assert_includes browse("#{path}/2/annotate").text, 'Updated'
+        assert_includes browse("#{path}.html", :raw => true), '<strong>Updated</strong>'
+        draft = browse("#{path}/edit?version=1")
+        assert_equal '2', draft.at_css('#wiki_form')['data-version']
+        assert_equal 'Initial', draft.at_css('#content_text').text.strip
+        remove = "#{path}/2/delete"
+        browse(remove, browser_fields(remove).merge('confirm' => '1'), :status => 302, :location => "#{path}/history")
+        assert_equal 'Initial', page.content.reload.text
+        assert_equal 1, page.content.version
+        assert_equal [1], page.content.versions.reload.pluck(:version)
+      end
+    end
+  end
+
+  test 'direct browser Wiki creates pages, checks protection and revokes editor access' do
+    role = nil
+    with_project_browser('WIKI_MODE' => 'edit', 'WIKI_ADMIN_MODE' => 'manage') do |user, project, base|
+      root = "#{base}/wiki"
+      path = "#{root}/Team_notes"
+      create = "#{root}/new"
+      browse(create, browser_fields(create).merge('title' => 'Team notes'), :status => 302, :location => "#{path}/edit")
+      form = browse("#{path}/edit").at_css('#wiki_form')
+      data = {:wiki_page => {:text => 'First', :page_id => 0, :version => 0}}
+      browse("#{path}/edit", data, :csrf => form['data-save-token'], :status => 201)
+      page = project.wiki.pages.find_by!(:title => 'Team_notes')
+      subscription = "/watchers/watch?object_type=wiki_page&object_id=#{page.id}"
+      browse(subscription, browser_fields(subscription), :status => 302)
+      assert page.watched_by?(user)
+      protect = "#{path}/protect"
+      fields = browser_fields(protect)
+      browse(protect, fields, :status => 302)
+      browse(protect, fields, :status => 409)
+      assert page.reload.protected?
+      role = Role.generate!(:permissions => [:view_wiki_pages, :edit_wiki_pages])
+      User.add_to_project(user, project, role)
+      user.update_column(:admin, false)
+      assert_includes browse(path).text, 'First'
+      browse("#{path}/edit", :status => 403)
+      browse(protect, fields, :status => 403)
+      page.update_column(:protected, false)
+      editor = browse("#{path}/edit").at_css('#wiki_form')
+      project.disable_module!(:wiki)
+      attrs = {:wiki_page => {:page_id => page.id, :version => 1, :text => 'Denied'}}
+      browse("#{path}/edit", attrs, :csrf => editor['data-save-token'], :status => 403)
+      assert_equal 'First', page.content.reload.text
+    end
+  ensure
+    role&.destroy!
+  end
+
+  test 'direct browser Wiki moves a branch, retains redirects and deletes descendants' do
+    target = nil
+    with_project_browser('WIKI_MODE' => 'edit', 'WIKI_ADMIN_MODE' => 'manage') do |user, project, base|
+      target = Project.generate!(:enabled_module_names => %w[wiki])
+      parent = project.wiki.pages.create!(:title => 'Parent', :content => WikiContent.new(:text => 'Base', :author => user))
+      child = project.wiki.pages.create!(:title => 'Child', :parent => parent,
+                                         :content => WikiContent.new(:text => 'Leaf', :author => user))
+      path = "#{base}/wiki/Parent"
+      rename = "#{path}/rename"
+      attrs = {'wiki_id' => target.wiki.id.to_s, 'title' => 'New guide', 'parent_id' => '',
+               'redirect_existing_links' => '1', 'is_start_page' => '1'}
+      dest = "/projects/#{target.identifier}/wiki/New_guide"
+      fields = browser_fields("#{rename}?wiki_id=#{target.wiki.id}", rename).merge(attrs)
+      browse(rename, fields, :status => 422)
+      browse(rename, fields.merge('confirm' => '1'), :status => 302, :location => dest)
+      assert_equal target.wiki.id, child.reload.wiki_id
+      assert_equal parent.id, child.parent_id
+      assert_equal 'New_guide', target.wiki.reload.start_page
+      browse(path, :status => 302)
+      assert_includes browse(dest).text, 'Base'
+      remove = "#{dest}/delete"
+      browse(remove, browser_fields(remove).merge('confirm' => '1', 'todo' => 'destroy'), :status => 302)
+      assert_not WikiPage.exists?(parent.id)
+      assert_not WikiPage.exists?(child.id)
+      assert_not WikiContentVersion.exists?(:page_id => [parent.id, child.id])
+    end
+  ensure
+    target&.reload&.destroy!
+  end
+
+  test 'direct browser Wiki binds staged uploads and checks file access before removing pages' do
+    skip 'Requires a bound test directory' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+    @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    with_project_browser('WIKI_MODE' => 'edit+files', 'WIKI_ADMIN_MODE' => 'manage') do |user, project, base|
+      path = "#{base}/wiki/Manual"
+      page = project.wiki.pages.create!(:title => 'Manual', :content => WikiContent.new(:text => 'Guide', :author => user))
+      form = browse("#{path}/edit").at_css('#wiki_form')
+      url = "#{path}/uploads?filename=notes.txt"
+      browse(url, 'Notes', :csrf => form['data-save-token'], :status => 403)
+      result = browse(url, 'Notes', :csrf => form['data-upload-token'], :status => 201, :raw => true)
+      upload = JSON.parse(result).fetch('upload')
+      file = Attachment.find(upload['id'])
+      assert_nil file.container
+      attrs = {:page_id => page.id, :version => 1, :text => 'Attached', :uploads => [{:token => upload['token']}]}
+      browse("#{path}/edit", {:wiki_page => attrs}, :csrf => form['data-save-token'], :status => 204)
+      assert_equal page, file.reload.container
+      link = "/attachments/download/#{file.id}"
+      assert_equal 'Notes', browse(link, :raw => true)
+      assert_includes browse(path).text, 'notes.txt'
+      @browser_modes['WIKI_MODE'] = 'edit'
+      remove = "#{path}/delete"
+      assert_includes browse(remove).text, 'Enable Wiki file editing'
+      assert File.exist?(stored_path(file))
+      @browser_modes['WIKI_MODE'] = 'edit+files'
+      browse(remove, browser_fields(remove).merge('confirm' => '1'), :status => 302)
+      assert_not File.exist?(stored_path(file))
+      assert_not Attachment.exists?(file.id)
+    end
+  end
+
+  test 'direct Wiki API writes enforce scope, version checks and separate action grants' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[wiki])
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    app = Doorkeeper::Application.create!(
+      :name => 'Wiki reader', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project'
+    )
+    token = Doorkeeper::AccessToken.create!(
+      :application_id => app.id, :resource_owner_id => user.id, :scopes => 'view_project', :expires_in => 7200
+    )
+    @selection_modes = %w[WIKI WIKI_WRITE]
+    path = "/projects/#{project.id}/wiki/Handbook"
+    create = {:wiki_page => {:text => 'First version'}}
+    with_settings(:notified_events => [], :webhooks_enabled => '0') do
+      denied = native(["#{path}.json"], {'Authorization' => "Bearer #{token.plaintext_token}"}, :method => 'PUT', :payload => create)
+      assert_equal 403, denied.first['status']
+      assert_empty project.wiki.pages
+      assert_save 201, 'PUT', "#{path}.json", create
+      page = project.wiki.pages.reload.sole
+      assert_save 204, 'PATCH', "#{path}.json", :wiki_page => {:text => 'Next version', :version => 1}
+      assert_save 409, 'PUT', "#{path}.json", :wiki_page => {:text => 'Lost update', :version => 1}
+      assert_save 200, 'GET', "#{path}/history.json"
+      assert_save 200, 'GET', "#{path}/2/annotate.xml"
+      assert_save 200, 'GET', "#{path}/edit.json"
+      assert_save 405, 'DELETE', "#{path}/2.json"
+      @selection_modes << 'WIKI_ACTION'
+      assert_save 302, 'POST', "#{path}/protect", 'protected' => '1'
+      assert page.reload.protected?
+      assert_save 302, 'DELETE', "#{path}/2.json"
+      assert_equal 'First version', page.content.reload.text
+      assert_save 204, 'DELETE', "#{path}.json"
+      assert_not WikiPage.exists?(page.id)
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    app&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct Wiki notifications and webhooks follow committed changes and current visibility' do
+    skip 'Requires a separate worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    project = Project.generate!(:enabled_module_names => %w[wiki], :is_public => false)
+    role = Role.generate!(:permissions => [:view_wiki_pages, :use_webhooks])
+    User.add_to_project(reader, project, role)
+    hook = Webhook.new(:user => reader, :events => %w[wiki_page.created wiki_page.updated],
+                       :active => true, :url => 'https://receiver.example/wiki')
+    hook.save!(:validate => false)
+    hook.projects << project
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    @selection_modes = %w[WIKI WIKI_WRITE]
+    path = "/projects/#{project.identifier}/wiki/Handbook.json"
+    data = {:wiki_page => {:text => 'Draft'}}
+    with_settings(:notified_events => %w[wiki_content_added wiki_content_updated],
+                  :protocol => 'https', :host_name => 'redmine.example', :webhooks_enabled => '1') do
+      failure = native([path], @headers, :fail_event => true, :method => 'PUT', :payload => data)
+      assert_equal 503, failure.first['status']
+      assert_empty project.wiki.pages.reload
+      assert_equal 0, queued('python_wiki_notifications', 'project_id', project.id, reader.id)
+      assert_save 201, 'PUT', path, data
+      assert_equal 1, queued('python_wiki_notifications', 'project_id', project.id, reader.id)
+      assert_equal 1, queued('python_webhook_deliveries', 'webhook_id', hook.id, reader.id)
+      assert_equal [true, 'sent', 1, 1], native([], {}, :method => 'WIKI_EVENTS')
+      assert_save 204, 'PATCH', path, :wiki_page => {:text => 'Private', :version => 1}
+      assert_equal 1, queued('python_wiki_notifications', 'project_id', project.id, reader.id)
+      assert_equal 1, queued('python_webhook_deliveries', 'webhook_id', hook.id, reader.id)
+      project.members.find_by!(:user_id => reader.id).destroy!
+      assert_equal [false, 'skipped', 0, 0], native([], {}, :method => 'WIKI_EVENTS')
+      assert_equal 0, queued('python_wiki_notifications', 'project_id', project.id, reader.id)
+      assert_equal 0, queued('python_webhook_deliveries', 'webhook_id', hook.id, reader.id)
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
+
   test 'direct browser project files share storage with release files and count downloads in read mode' do
     with_file_browser do |user, project, path|
       version = Version.generate!(:project => project)
@@ -4212,7 +4437,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
-    if method.start_with?('PROJECT_') || method == 'USER_MAIL'
+    if method.start_with?('PROJECT_') || %w[USER_MAIL WIKI_EVENTS].include?(method)
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WORKER')
     end
     output, error, status = Open3.capture3(
@@ -4243,7 +4468,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
               def interrupt(self, sql, args=()):
                   if sql.lstrip().startswith(("INSERT INTO project_sprint_events", "UPDATE imports SET settings=",
-                                              "INSERT INTO python_file_notifications")):
+                                              "INSERT INTO python_file_notifications", "INSERT INTO python_wiki_notifications")):
                       raise ValueError("Simulated write failure")
                   return execute(self, sql, args)
 
@@ -4302,11 +4527,17 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               from python_core_storage import clean_one
               print(json.dumps([clean_one(app.database, app.files) for _ in range(2)]))
               return
-          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL", "DELETE_EVENTS"):
+          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL", "DELETE_EVENTS", "WIKI_EVENTS"):
               from unittest.mock import patch
               from python_core_issue_mail import queue, updates
               from python_core_webhooks import deliver_next
               with patch("smtplib.SMTP") as relay, patch("python_core_webhook_http.post", return_value="sent") as post:
+                  if method == "WIKI_EVENTS":
+                      from python_core_wiki_mail import queue as wiki
+                      notice = wiki.deliver_next(app.database, 1234)
+                      hook = deliver_next(app.database, None)
+                      print(json.dumps([notice, hook, relay.return_value.send_message.call_count, post.call_count]))
+                      return
                   if method == "DELETE_EVENTS":
                       outcomes = [deliver_next(app.database, None) for _ in range(3)]
                       print(json.dumps([*outcomes, post.call_count]))

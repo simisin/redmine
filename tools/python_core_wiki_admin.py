@@ -69,10 +69,11 @@ def _impact(db, source, item, number):
         WHERE container_type='WikiPage' AND container_id IN ({marks}) ORDER BY id
     """, ids)
     direct = sum(row["container_id"] == item["id"] for row in files)
+    key = "id" if hasattr(db, "engine") else "rowid"
     versions = bounded_rows(db, f"""
-        SELECT v.rowid,v.page_id,v.version,v.updated_on FROM wiki_content_versions v
+        SELECT v.{key},v.page_id,v.version,v.updated_on FROM wiki_content_versions v
         JOIN wiki_contents c ON c.id=v.wiki_content_id AND c.page_id=v.page_id
-        WHERE c.page_id IN ({marks}) ORDER BY v.rowid
+        WHERE c.page_id IN ({marks}) ORDER BY v.{key}
     """, ids)
     history = [row["version"] for row in versions if row["page_id"] == item["id"]]
     if number and number not in history:
