@@ -15894,6 +15894,91 @@ Last & final' WHERE id=1;
             self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki';")
             self.assertEqual(403, (await client.get(download)).status_code)
 
+    async def test_browser_wiki_multipart_files_preserve_history_and_require_fresh_form(self):
+        password, (_, _, root) = self._browser_wiki_login()
+        path = "/projects/cookbook/wiki/abc"
+        action = path + "/add_attachment"
+        headers = {"Origin": "https://redmine.example"}
+        files = [("files[]", ("one.txt", b"first file")), ("files[]", ("two.txt", b"second file"))]
+        tables = ("wiki_contents", "wiki_content_versions", "python_wiki_notifications", "python_webhook_deliveries")
+        before = [self.db.execute(f"SELECT * FROM {table}").fetchall() for table in tables]
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="edit+files", files=root) as client:
+            self.assertEqual("/login", (await client.get(action)).headers["location"])
+            await self._sign_in(client, password)
+            self.assertIn(f'href="{action}"', (await client.get(path)).text)
+            for suffix in ("/2", ".html"):
+                self.assertNotIn(action, (await client.get(path + suffix)).text)
+            self.assertEqual(200, (await client.head(action)).status_code)
+            form = await client.get(action)
+            self.assertIn('enctype="multipart/form-data"', form.text)
+            data = self._project_form_fields(form) | {"description": "  Project <notes>  "}
+            self.assertEqual(400, (await client.get(action + "?version=2")).status_code)
+            self.assertEqual(405, (await client.delete(action)).status_code)
+            for origin, extra, status in (("https://other.example", {}, 403),
+                                          (headers["Origin"], {"authenticity_token": ""}, 403),
+                                          (headers["Origin"], {"version_id": "1"}, 400),
+                                          (headers["Origin"], {"description": "invalid\u0082text"}, 400),
+                                          (headers["Origin"], {"description": "a" * 256}, 400)):
+                result = await client.post(action, data=data | extra, files=files, headers={"Origin": origin})
+                self.assertEqual(status, result.status_code)
+            saved = await client.post(action, headers=headers, data=data, files=files)
+            self.assertEqual(302, saved.status_code)
+            self.assertEqual(path, saved.headers["location"])
+            self.assertEqual(409, (await client.post(action, headers=headers, data=data, files=files)).status_code)
+            self.assertIn("Project &lt;notes&gt;", (await client.get(path)).text)
+            rows = self.db.execute("""
+                SELECT id,filename,description,author_id FROM attachments
+                WHERE container_type='WikiPage' AND container_id=2 AND filename IN ('one.txt','two.txt') ORDER BY id
+            """).fetchall()
+            self.assertEqual(2, len(rows))
+            for (aid, name, description, uid), (_, (filename, content)) in zip(rows, files):
+                self.assertEqual((filename, "Project <notes>", 21), (name, description, uid))
+                self.assertEqual(content, (await client.get(f"/attachments/download/{aid}")).content)
+            self.assertEqual(before, [self.db.execute(f"SELECT * FROM {table}").fetchall() for table in tables])
+        for mode in ("edit", "read+files"):
+            async with self._browser(browser_project_mode="read", browser_wiki_mode=mode,
+                                     files=root if mode == "read+files" else None) as client:
+                await self._sign_in(client, password)
+                self.assertNotIn(action, (await client.get(path)).text)
+                self.assertEqual(404, (await client.get(action)).status_code)
+                self.assertEqual(404, (await client.post(action, headers=headers, data=data, files=files)).status_code)
+
+    async def test_browser_wiki_multipart_files_rollback_and_recheck_page_during_upload(self):
+        password, (_, _, root) = self._browser_wiki_login()
+        self.db.executescript("INSERT INTO settings VALUES('attachment_extensions_denied','exe');")
+        path = "/projects/cookbook/wiki/abc"
+        action = path + "/add_attachment"
+        headers = {"Origin": "https://redmine.example"}
+        files = [("files[]", ("notes.txt", b"fresh notes")), ("files[]", ("bad.exe", b"fresh bytes"))]
+        before = {p for p in root.rglob("*") if p.is_file()}
+        count = self.db.execute("SELECT count(*) FROM attachments").fetchone()
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            data = self._project_form_fields(await client.get(action))
+            self.assertEqual(422, (await client.post(action, headers=headers, data=data, files=files)).status_code)
+            files[1] = ("files[]", ("second.txt", b"fresh bytes"))
+            with patch("python_core_wiki_upload._bind", side_effect=sqlite3.OperationalError):
+                self.assertEqual(503, (await client.post(action, headers=headers, data=data, files=files)).status_code)
+            request = client.build_request("POST", action, headers=headers, data=data, files=files)
+            payload = await request.aread()
+            raw_headers = {key: request.headers[key] for key in ("content-type", "content-length", "origin")}
+            self.assertEqual(400, (await client.post(action, headers=raw_headers, content=payload[:-1])).status_code)
+
+            async def change(sql):
+                yield payload[:50]
+                self.db.executescript(sql)
+                yield payload[50:]
+
+            edit = change("UPDATE wiki_contents SET version=4 WHERE page_id=2;")
+            self.assertEqual(409, (await client.post(action, headers=raw_headers, content=edit)).status_code)
+            self.db.executescript("UPDATE wiki_contents SET version=3 WHERE page_id=2;")
+            protect = change("UPDATE wiki_pages SET protected=1 WHERE id=2;")
+            self.assertEqual(403, (await client.post(action, headers=raw_headers, content=protect)).status_code)
+            self.assertEqual(403, (await client.get(action)).status_code)
+            self.assertNotIn(action, (await client.get(path)).text)
+            self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+            self.assertEqual(count, self.db.execute("SELECT count(*) FROM attachments").fetchone())
+
     async def test_browser_wiki_links_from_overview_and_roadmap(self):
         password, _ = self._browser_project_login(release=True)
         for mode in ("off", "read"):

@@ -1730,6 +1730,14 @@ save require JavaScript. On conflict, copy the draft and reopen the
 latest page before retrying. To restore an older revision, select
 **History**, **View v…** and **Restore this version**, then save.
 
+With `edit+files`, select **Add files** on the current page to attach files
+without editing the text or running JavaScript. The local session form at
+`/projects/{project}/wiki/{title}/add_attachment` accepts up to 32 files
+(64 MiB combined) with one optional description. Site limits and the
+256-attachment page limit also apply. The whole batch must pass validation.
+If the page or its attachments change during upload, reopen the form.
+Adding files alone creates no content revision, notification or page webhook.
+
 ### Browser Wiki management
 
 Set `REDMINE_PYTHON_CORE_BROWSER_WIKI_ADMIN_MODE=manage` with browser Wiki
@@ -2824,11 +2832,11 @@ Run `python3 tools/python_core_wiki_mail.py init "$DATABASE"` and repeat [webhoo
 
 ### Wiki page actions
 
-Set `REDMINE_PYTHON_CORE_WIKI_ACTION_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite copy. This mode defaults to `off` independently of Wiki reads and writes. These Rails browser actions use API credentials in the standalone service. Keep browser sessions and HTML redirects on Rails. Apply the [watcher transport requirements](#issue-watcher-writes). Check member permissions and corresponding OAuth scopes on an active project with Wiki enabled.
+Set `REDMINE_PYTHON_CORE_WIKI_ACTION_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite copy. This mode defaults to `off` independently of Wiki reads and writes. This mode controls actions with API credentials. [Browser Wiki](#browser-wiki) and [browser management](#browser-wiki-management) have independent session settings. Apply the [watcher transport requirements](#issue-watcher-writes). Check member permissions and corresponding OAuth scopes on an active project with Wiki enabled.
 
 - POST `/projects/{project}/wiki/{title}/rename` with `{"wiki_page":{"title":"New guide","wiki_id":2,"parent_title":"Manual"}}`, XML rooted at `wiki_page` or indexed form fields such as `wiki_page[title]`. Send only page metadata. A successful save returns 302 to the resulting page. Invalid titles, conflicts and invalid parents return 422 in place of the Rails form. The action never edits the content or creates a revision.
 - Require `rename_wiki_pages` for name, parent and redirect changes and on both projects for moves. A member with only `manage_wiki` can call the action to change `is_start_page` but cannot change the name or move the page. Unauthorized fields can be ignored. Check the actual destination and child pages using the [Wiki move checks](#wiki-page-writes). Removing files with `deleted_attachment_ids` requires both `view_wiki_pages` and `delete_wiki_pages_attachments` in the destination.
-- POST `/projects/{project}/wiki/{title}/add_attachment` with `{"attachments":[{"token":"ID.DIGEST","filename":"guide.txt","description":"Notes"}]}` or indexed form fields such as `attachments[1][token]` and `attachments[p0][token]`. Use `edit_wiki_pages` and [stage the files](#binary-uploads-and-attachment-writes) as the same user with attachment writes enabled. Read back with `include=attachments`. A 302 can include partial success because stale or unavailable tokens are ignored. Adding attachments alone creates no Wiki revision, notice or page update webhook. Multipart browser uploads remain on Rails.
+- POST `/projects/{project}/wiki/{title}/add_attachment` with `{"attachments":[{"token":"ID.DIGEST","filename":"guide.txt","description":"Notes"}]}` or indexed form fields such as `attachments[1][token]` and `attachments[p0][token]`. Use `edit_wiki_pages` and [stage the files](#binary-uploads-and-attachment-writes) as the same user with attachment writes enabled. Read back with `include=attachments`. A 302 can include partial success because stale or unavailable tokens are ignored. Adding attachments alone creates no Wiki revision, notice or page update webhook. For multipart uploads with a local session, use [Add files](#browser-wiki).
 - Both actions require `protect_wiki_pages` on a protected source page. Removing attachments from a protected page during a move also requires this permission at the destination. An old title redirects to the corresponding action without applying changes.
 - POST `/projects/{project}/wiki/{title}/protect` with `protected=1` or `protected=0` in the query or form. Alternatively send `{"protected":true}` or `<protected>0</protected>`. Require `protect_wiki_pages`. A successful save returns 302 to the page and can enqueue `wiki_page.updated` without a content revision.
 - DELETE `/projects/{project}/wiki/{title}/{version}` with no body or query. The numbered path also accepts a `.json` or `.xml` suffix. Require `delete_wiki_pages` and, on a protected page, `protect_wiki_pages`. A successful deletion returns 302 to the history page on the configured host. The standalone service ignores the referrer. An old title redirects without applying the action.

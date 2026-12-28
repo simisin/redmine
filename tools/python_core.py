@@ -108,6 +108,7 @@ from python_core_roadmap import roadmap_admin, roadmap_methods, roadmap_route
 from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
+from python_core_wiki_upload import WIKI_FILES_PATH, wiki_files
 from python_core_wiki_writes import change_wiki, change_wiki_action
 from python_core_wiki import WIKI_ACTION_PATH, WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 from python_core_wiki_admin import WIKI_ADMIN_PATH
@@ -516,9 +517,12 @@ class PythonCore:
             editor = WIKI_EDITOR_PATH.fullmatch(path)
             if wiki_edits and editor and editor["format"] and "off" in (self.wiki_mode, self.wiki_write_mode):
                 return await respond(404)
-        wiki_admin = WIKI_ADMIN_PATH.fullmatch(path) if use_wiki and self.browser_wiki_admin else None
+        wiki_form = WIKI_ADMIN_PATH.fullmatch(path) if use_wiki and self.browser_wiki_admin else None
+        if wiki_edits and self.browser_wiki_files and not wiki_form:
+            wiki_form = WIKI_FILES_PATH.fullmatch(path)
+        wiki_files_form = wiki_form and wiki_form.re is WIKI_FILES_PATH
         wiki_action = None
-        if not wiki_admin and self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
+        if not wiki_form and self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
@@ -643,7 +647,7 @@ class PythonCore:
         if server and not (browser or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or search_page or autocomplete or repository or related or file_page
                            or content or forum or document_upload or comment or content_reaction
-                           or wiki_stream or editor or wiki_admin or wiki_action
+                           or wiki_stream or editor or wiki_form or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or field_page or management or roadmap or gantt_save or query_form
                            or time_page or agile or issue_form
@@ -694,7 +698,7 @@ class PythonCore:
             self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files or self.browser_wiki_files
             or self.browser_content_files
         )
-        streaming = streaming or browser_upload or wiki_stream
+        streaming = streaming or browser_upload or wiki_stream or (wiki_files_form and method == "POST")
         browser_settings = use_settings and settings
         browser_members = use_members and member_page
         browser_gantt_save = gantt_save if use_gantt_preferences else None
@@ -732,7 +736,7 @@ class PythonCore:
                    or browser_upload or wiki_stream or related or repository or project or action or resource or queries
                    or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
-                   or document_upload or comment or wiki_admin or wiki_action or editor or issue_form or query_form
+                   or document_upload or comment or wiki_form or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         if repository:
@@ -750,7 +754,7 @@ class PythonCore:
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         if issue_view and not browser_issue and self.issue_mode == "off":
             return await respond(404)
-        browser_wiki = wiki_admin
+        browser_wiki = wiki_form
         if wiki_edits and editor and not editor["format"]:
             browser_wiki = editor
         elif use_wiki and wiki_view and (reader is read_wiki_view or not linked["format"]):
@@ -758,7 +762,7 @@ class PythonCore:
         browser_editor = browser_editor or search_page or browser_wiki or browser_link or (use_repository and repository)
         if wiki_view and not browser_wiki and self.wiki_mode == "off":
             return await respond(404)
-        wiki_route = wiki_stream or editor or wiki_admin or wiki_action or (linked if reader is read_wiki or wiki_view else None)
+        wiki_route = wiki_stream or editor or wiki_form or wiki_action or (linked if reader is read_wiki or wiki_view else None)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != expected and not (wiki_route and raw == encoded_wiki_path(wiki_route))):
             return await respond(404)
@@ -915,7 +919,7 @@ class PythonCore:
         elif creating and issue_form["copy"]:
             allowed = ("GET", "HEAD")
         elif browser_wiki:
-            if wiki_admin:
+            if wiki_form:
                 allowed += ("POST",)
             elif editor:
                 allowed = ("POST",) if editor["preview"] else ("GET", "HEAD", "POST")
@@ -972,7 +976,7 @@ class PythonCore:
                       or role_page or workflow_page or field_page or management or settings or category or version
                       or roadmap or file_page or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
-                      or wiki_admin or wiki_action or wiki_stream or editor
+                      or wiki_form or wiki_action or wiki_stream or editor
                       or content or forum or comment or document_upload or content_reaction
                       or (linked and reader in (read_issues, read_wiki, read_news))
                       or (linked and reader is self.attachment_reader)
@@ -1225,6 +1229,12 @@ class PythonCore:
                             news="news" in self.browser_content, issues=self.browser_issues,
                         )
                         return await respond(*browser_response(result))
+                    if wiki_files_form:
+                        result = await wiki_files(self.database, self.files, wiki_form, session, method, raw_query,
+                                                  headers, length, language, receive, self.uploads)
+                        if result is None:
+                            return
+                        return await respond(*browser_response(result, workspace=session))
                     if browser_upload or wiki_stream:
                         if self.uploads.locked():
                             return await respond(503)
