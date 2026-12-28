@@ -41,6 +41,7 @@ class BrowserForm:
     user_admin: bool = False
     group_admin: bool = False
     role_admin: bool = False
+    workflow_admin: bool = False
 
 
 def _render(editor, dashboard, messages=(), *, browser=None):
@@ -50,6 +51,8 @@ def _render(editor, dashboard, messages=(), *, browser=None):
         parts.append('<nav><a href="/my/page">My page</a></nav>')
     if browser:
         parts.append('<nav><a href="/">Home</a> <a href="/my/password">Change password</a> ')
+        if browser.workflow_admin:
+            parts.append('<a href="/workflows">Manage workflows</a> ')
         if browser.role_admin:
             parts.append('<a href="/roles">Manage roles and permissions</a> ')
         if browser.group_admin:

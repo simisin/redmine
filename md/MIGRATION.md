@@ -565,6 +565,41 @@ explicit grants. After a conflict, reload the form and review the current
 permissions. Role policy changes also invalidate open browser membership
 and group assignment forms.
 
+## Browser workflow administration
+
+Use [local sign-in](#direct-browser-accounts) on a plugin-free SQLite,
+PostgreSQL or MySQL test copy. Sign in as an administrator and open
+**Manage workflows** from the account page. These switches use the
+`REDMINE_PYTHON_CORE_BROWSER_` prefix and default to `off`. They are
+independent of OAuth and API key access. Use the
+[server writer setup](#direct-project-and-issue-writes) for changes.
+
+| Switch | Access | Additional writer operations |
+| --- | --- | --- |
+| `WORKFLOW_MODE=read` | Workflow summary, transitions, field permissions, trackers and statuses | None |
+| `WORKFLOW_MODE=edit` | Save transitions and field rules, review and copy workflows | `EDIT_WORKFLOWS` |
+| `WORKFLOW_CATALOG_MODE=edit` | Create and edit trackers and statuses, configure tracker fields | `CREATE_TRACKER`, `UPDATE_TRACKER`, `EDIT_TRACKER_FIELDS`, `CREATE_ISSUE_STATUS`, `UPDATE_ISSUE_STATUS` |
+| `WORKFLOW_DELETE_MODE=delete` | Confirm deletion of unused trackers and statuses | `DELETE_TRACKER`, `DELETE_ISSUE_STATUS` |
+| `WORKFLOW_RATIO_MODE=apply` | Apply status percentages to existing issues | `APPLY_DONE_RATIOS` |
+
+Catalog editing requires workflow editing. Deletion and progress updates
+each require catalog editing. Enable [roles](#browser-role-administration)
+separately to navigate between roles and workflows.
+
+Select trackers and roles at `/workflows/edit` or `/workflows/permissions`.
+Use **No change** to preserve differences across selections. Enter your
+current password to save. Reload the form if the selection or rules change.
+
+At `/workflows/copy`, choose a source and targets, then review the rule
+counts for each replacement. A source with zero rules clears the target.
+Matching pairs stay unchanged. Confirm only after reviewing every pair.
+The review covers up to 2,048 target combinations.
+
+Closing a status can populate missing closing dates on existing issues.
+Review the affected count before saving. Applying percentages from
+`/issue_statuses` requires status-based progress and increments the lock
+version on every affected issue. Review the count again after a conflict.
+
 ## Direct role and workflow administration
 
 Use the [dedicated writer setup](#direct-project-and-issue-writes) on an

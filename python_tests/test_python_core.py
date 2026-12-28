@@ -13302,6 +13302,154 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         modes = dict.fromkeys(("workflow_mode", "workflow_write_mode", "issue_mode"), "oauth+api-key")
         return self._role_admin_client(**(modes | options))
 
+    async def test_browser_workflow_administration_modes_and_live_scope(self):
+        password, key = self._browser_role_login(workflow=True)
+        with self.assertRaises(ValueError):
+            self._account_client(browser_workflow_mode="read")
+        for modes in ({"browser_workflow_mode": "write"}, {"browser_workflow_catalog_mode": "edit"},
+                      {"browser_workflow_delete_mode": "delete"}, {"browser_workflow_ratio_mode": "apply"},
+                      {"browser_workflow_mode": "edit", "browser_workflow_catalog_mode": "create"}):
+            with self.assertRaises(ValueError):
+                self._browser(**modes)
+        async with self._browser() as client:
+            self.assertEqual(404, (await client.get("/workflows")).status_code)
+        async with self._browser(browser_workflow_mode="read", browser_role_admin_mode="read",
+                                 workflow_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get("/workflows")).headers["location"])
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get("/workflows", headers=key)).status_code)
+            for path in ("/my/account", "/roles"):
+                self.assertIn('href="/workflows"', (await client.get(path)).text)
+            home = await client.get("/workflows")
+            self.assertIn('href="/roles"', home.text)
+            self.assertIn("Reviewer &amp; editor", home.text)
+            self.assertNotIn("/workflows/copy", home.text)
+            for path in ("/workflows", "/trackers", "/issue_statuses", "/trackers/fields",
+                         "/workflows/edit?tracker_id=1&role_id=8", "/workflows/permissions?tracker_id=1&role_id=8"):
+                view = await client.get(path)
+                self.assertEqual(200, view.status_code)
+                self.assertIn("no-store", view.headers["cache-control"])
+                self.assertNotIn("sudo_password", view.text)
+                self.assertEqual(b"", (await client.head(path)).content)
+            for path in ("/workflows/copy", "/trackers/new", "/issue_statuses/1/edit"):
+                self.assertEqual(403, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.post("/workflows/update", data={"x": "1"})).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.get("/workflows")).status_code)
+            self.assertNotIn('href="/workflows"', (await client.get("/my/account")).text)
+
+    async def test_browser_workflow_transitions_and_fields_bind_selection(self):
+        password, _ = self._browser_role_login(workflow=True)
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_workflow_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn('href="/roles"', (await client.get("/workflows")).text)
+            self.assertEqual(403, (await client.get("/trackers/new")).status_code)
+            self.assertEqual(403, (await client.post("/trackers", headers=origin, data={"x": "1"})).status_code)
+            mixed = await client.get("/workflows/edit?tracker_id=1&role_id=all")
+            self.assertIn('value="no_change" selected', mixed.text)
+            url = "/workflows/update"
+            edit = await client.get("/workflows/edit?tracker_id=1&role_id=8")
+            data = self._issue_action_form(edit, url)
+            data.update({"role_id[]": "8", "tracker_id[]": "1", "transitions[1][2][author]": ["0", "1"],
+                         "transitions[2][1][always]": "1", "sudo_password": password})
+            self.assertEqual(405, (await client.patch(url, headers=origin, data=data)).status_code)
+            self.assertEqual(403, (await client.post(url, data=data)).status_code)
+            for changes, status in (({"role_id[]": "9"}, 409), ({"tracker_id[]": "2"}, 409),
+                                    ({"used_statuses_only": "0"}, 409), ({"sudo_password": "wrong"}, 403),
+                                    ({"authenticity_token": ""}, 403), ({"transitions[0][2][author]": "1"}, 400)):
+                response = await client.post(url, headers=origin, data=data | changes)
+                self.assertEqual(status, response.status_code)
+                self.assertNotIn(password, response.text)
+            fields = "/workflows/update_permissions"
+            self.assertEqual(403, (await client.post(fields, headers=origin, data=data)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertEqual(409, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertEqual([(1, 1)], self.db.execute("SELECT author,assignee FROM workflows WHERE new_status_id=2").fetchall())
+            form = await client.get("/workflows/permissions?tracker_id=1&role_id=all")
+            policy = self._issue_action_form(form, fields)
+            policy.update({"role_id[]": ["8", "9"], "tracker_id[]": "1", "permissions[2][due_date]": "required",
+                           "sudo_password": password})
+            invalid = policy | {"permissions[2][51]": "required"}
+            self.assertEqual(400, (await client.post(fields, headers=origin, data=invalid)).status_code)
+            self.assertEqual(302, (await client.post(fields, headers=origin, data=policy)).status_code)
+            self.assertEqual([(8,), (9,)], self.db.execute(
+                "SELECT role_id FROM workflows WHERE field_name='due_date' ORDER BY role_id").fetchall())
+
+    async def test_browser_workflow_replacement_requires_a_fresh_review(self):
+        password, _ = self._browser_role_login(workflow=True)
+        origin = {"Origin": "https://redmine.example"}
+        path = "/workflows/duplicate"
+        async with self._browser(browser_workflow_mode="edit") as client:
+            await self._sign_in(client, password)
+            start = await client.get("/workflows/copy")
+            self.assertNotIn("sudo_password", start.text)
+            selection = self._issue_action_form(start, path)
+            selection.update({"source_tracker_id": "1", "source_role_id": "any", "target_role_ids[]": ["8", "9"],
+                              "target_tracker_ids[]": ["1", "2"]})
+            self.assertEqual(403, (await client.post(path, headers=origin, data=selection)).status_code)
+            preview = selection | {"preview": "1"}
+            self.assertEqual(400, (await client.post(path, headers=origin, data=preview | {"confirm": "1"})).status_code)
+            page = await client.post(path, headers=origin, data=preview)
+            self.assertIn("Reviewer &amp; editor", page.text)
+            self.assertIn("empty source", page.text)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM workflows").fetchone()[0])
+            save = selection | self._issue_action_form(page, path) | {"sudo_password": password, "confirm": "1"}
+            for change, expected in (({"target_tracker_ids[]": "2"}, 409), ({"source_role_id": "8"}, 409),
+                                     ({"confirm": "0"}, 422), ({"authenticity_token": selection["authenticity_token"]}, 403)):
+                self.assertEqual(expected, (await client.post(path, headers=origin, data=save | change)).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post(path, headers=origin, data=save)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21; UPDATE trackers SET name='Changed' WHERE id=2;")
+            self.assertEqual(409, (await client.post(path, headers=origin, data=save)).status_code)
+            preview.update(self._issue_action_form(await client.get("/workflows/copy"), path))
+            save.update(self._issue_action_form(await client.post(path, headers=origin, data=preview), path))
+            self.assertEqual(302, (await client.post(path, headers=origin, data=save)).status_code)
+            sql = "SELECT role_id,type,old_status_id,new_status_id FROM workflows WHERE tracker_id=?"
+            self.assertEqual(self.db.execute(sql, (1,)).fetchall(), self.db.execute(sql, (2,)).fetchall())
+
+    async def test_browser_workflow_catalog_controls_and_progress_scope(self):
+        password, _ = self._browser_role_login(workflow=True)
+        self.db.executescript("INSERT INTO settings VALUES('issue_done_ratio','issue_status')")
+        origin = {"Origin": "https://redmine.example"}
+        modes = {"browser_workflow_mode": "edit", "browser_workflow_catalog_mode": "edit"}
+        base = "/issue_statuses"
+        apply = base + "/update_issue_done_ratio"
+        async with self._browser(**modes) as client:
+            await self._sign_in(client, password)
+            self.assertNotIn(apply, (await client.get(base)).text)
+            self.assertEqual(403, (await client.post(apply, headers=origin, data={"confirm": "1"})).status_code)
+            edit = await client.get("/trackers/1/edit")
+            self.assertNotIn("Delete this item", edit.text)
+            denied = self._issue_action_form(edit, "/trackers/1") | {"_method": "delete", "confirm": "1"}
+            self.assertEqual(403, (await client.post("/trackers/1", headers=origin, data=denied)).status_code)
+            url = base + "/2"
+            page = await client.get(url + "/edit")
+            self.assertIn("set the closing date", page.text)
+            close = self._issue_action_form(page, url)
+            close.update({"issue_status[is_closed]": ["0", "1"], "issue_status[default_done_ratio]": "90",
+                          "sudo_password": password})
+            self.db.executescript("UPDATE issues SET lock_version=lock_version+1 WHERE id=1;")
+            self.assertEqual(409, (await client.post(url, headers=origin, data=close)).status_code)
+            self.assertIsNone(self.db.execute("SELECT closed_on FROM issues WHERE id=1").fetchone()[0])
+            close.update(self._issue_action_form(await client.get(url + "/edit"), url))
+            self.assertEqual(302, (await client.post(url, headers=origin, data=close)).status_code)
+            self.assertEqual("2025-01-02", self.db.execute("SELECT closed_on FROM issues WHERE id=1").fetchone()[0])
+        async with self._browser(**modes, browser_workflow_ratio_mode="apply", browser_workflow_delete_mode="delete") as client:
+            await self._sign_in(client, password)
+            update = self._issue_action_form(await client.get(base), apply) | {"sudo_password": password}
+            self.assertEqual(422, (await client.post(apply, headers=origin, data=update)).status_code)
+            update["confirm"] = "1"
+            self.db.executescript("UPDATE issues SET done_ratio=5 WHERE id=1;")
+            self.assertEqual(409, (await client.post(apply, headers=origin, data=update)).status_code)
+            update.update(self._issue_action_form(await client.get(base), apply))
+            self.assertEqual(302, (await client.post(apply, headers=origin, data=update)).status_code)
+            self.assertEqual((90, 2), self.db.execute("SELECT done_ratio,lock_version FROM issues WHERE id=1").fetchone())
+            url = "/trackers/1"
+            edit = await client.get(url + "/edit")
+            swapped = self._issue_action_form(edit, url) | {"_method": "delete", "confirm": "1", "sudo_password": password}
+            self.assertEqual(403, (await client.post(url, headers=origin, data=swapped)).status_code)
+
     async def test_workflow_admin_modes_and_scope(self):
         oauth, key = self._workflow_admin_credentials()
         async with self._account_client() as client:
@@ -13440,8 +13588,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status, (await client.request("DELETE", path, headers=key, data=data)).status_code)
                 self.db.executescript("DELETE FROM issue_board_limits")
 
-    def _browser_role_login(self):
-        _, key = self._role_admin_credentials()
+    def _browser_role_login(self, *, workflow=False):
+        _, key = self._workflow_admin_credentials() if workflow else self._role_admin_credentials()
         self.db.executescript("""
             ALTER TABLE users ADD COLUMN hashed_password TEXT;
             ALTER TABLE users ADD COLUMN salt TEXT;

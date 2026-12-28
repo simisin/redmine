@@ -2522,6 +2522,126 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser workflow transitions field permissions and reviewed copy persist without REST' do
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        admin.update_column(:admin, true)
+        @browser_modes = {'WORKFLOW_MODE' => 'edit', 'ROLE_ADMIN_MODE' => 'read'}
+        browser_login(admin, password)
+        assert browse('/roles').at_css('a[href="/workflows"]')
+        assert browse('/workflows').at_css('a[href="/roles"]')
+        browse('/trackers/new', :status => 403)
+        role = Role.generate!(:permissions => [:view_issues, :edit_issues])
+        scope = {'tracker_id' => '1', 'role_id' => role.id.to_s, 'used_statuses_only' => '0'}
+        query = URI.encode_www_form(scope)
+        edit = "/workflows/edit?#{query}"
+        path = '/workflows/update'
+        change = browser_fields(edit, path).merge(scope).merge(
+          'transitions[1][2][author]' => '1', 'transitions[1][2][assignee]' => '1',
+          'transitions[0][2][always]' => '1', 'sudo_password' => password
+        )
+        browse(path, change, :status => 302)
+        browse(path, change, :status => 409)
+        rules = WorkflowRule.where(:role_id => role.id, :tracker_id => 1)
+        assert_equal [[0, false, false], [1, true, true]], rules.order(:old_status_id).pluck(:old_status_id, :author, :assignee)
+        path = '/workflows/update_permissions'
+        form = browser_fields("/workflows/permissions?#{query}", path).merge(scope)
+        browse(path, form.merge('permissions[2][due_date]' => 'required', 'sudo_password' => password), :status => 302)
+        assert_equal ['required'], rules.where(:field_name => 'due_date').pluck(:rule)
+
+        path = '/workflows/duplicate'
+        preview = browser_fields('/workflows/copy', path).merge(
+          'source_tracker_id' => '1', 'source_role_id' => 'any', 'target_role_ids[]' => [role.id],
+          'target_tracker_ids[]' => ['2'], 'preview' => '1'
+        )
+        page = browse(path, preview)
+        target = WorkflowRule.where(:role_id => role.id, :tracker_id => 2)
+        assert_not target.exists?
+        fields = page.css("form[action='#{path}'] input[type=hidden]").to_h {|input| [input['name'], input['value']]}
+        fields['confirm'] = '1'
+        fields['sudo_password'] = password
+        browse(path, fields.merge('target_tracker_ids[]' => '3'), :status => 409)
+        browse(path, fields, :status => 302, :location => '/workflows/copy')
+        columns = [:old_status_id, :new_status_id, :author, :assignee, :type, :field_name, :rule]
+        assert_equal rules.order(:old_status_id).pluck(*columns), target.order(:old_status_id).pluck(*columns)
+      ensure
+        role&.destroy!
+      end
+    end
+  end
+
+  test 'direct browser workflow catalog tracks status impact and protects bulk changes' do
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0',
+                    :issue_done_ratio => 'issue_status') do
+        admin.update_column(:admin, true)
+        @browser_modes = {'WORKFLOW_MODE' => 'edit', 'WORKFLOW_CATALOG_MODE' => 'edit'}
+        browser_login(admin, password)
+        project = Project.generate!
+        sudo = {'sudo_password' => password}
+        base = '/trackers'
+        attrs = browser_fields("#{base}/new?copy=1", base).merge(sudo).merge(
+          'tracker[name]' => 'Local tracker', 'tracker[default_status_id]' => '2',
+          'tracker[project_ids][]' => [project.id], 'copy_workflow_from' => '1'
+        )
+        browse(base, attrs, :status => 302, :location => base)
+        tracker = Tracker.find_by!(:name => 'Local tracker')
+        assert_equal [project.id], tracker.project_ids
+        assert WorkflowRule.exists?(:tracker_id => tracker.id)
+        path = "#{base}/#{tracker.id}"
+        update = browser_fields("#{path}/edit", path, 'patch').merge(sudo)
+        browse(path, update.merge('tracker[private_by_default]' => '1'), :status => 302)
+        assert tracker.reload.private_by_default?
+        fields = '/trackers/fields'
+        change = browser_fields(fields).merge(sudo).merge("trackers[#{tracker.id}][core_fields][]" => %w[due_date start_date])
+        original = tracker.fields_bits
+        browse(fields, change.merge("trackers[#{tracker.id}][custom_field_ids][]" => ['0']), :status => 400)
+        assert_equal original, tracker.reload.fields_bits
+        browse(fields, change, :status => 302, :location => fields)
+        assert_equal %w[due_date start_date], Tracker.find(tracker.id).core_fields.sort
+        assert_nil browse("#{path}/edit").at_css("input[value='delete']")
+        @browser_modes['WORKFLOW_DELETE_MODE'] = 'delete'
+        delete = browser_fields("#{path}/edit", path, 'delete').merge(sudo).merge('confirm' => '1')
+        browse(path, delete, :status => 302, :location => base)
+        assert_not WorkflowRule.exists?(:tracker_id => tracker.id)
+        assert_not Tracker.exists?(tracker.id)
+
+        base = '/issue_statuses'
+        create = browser_fields("#{base}/new", base).merge(sudo).merge('issue_status[name]' => 'Local review')
+        browse(base, create, :status => 302, :location => base)
+        status = IssueStatus.find_by!(:name => 'Local review')
+        path = "#{base}/#{status.id}"
+        close = browser_fields("#{path}/edit", path, 'patch').merge(sudo).merge(
+          'issue_status[is_closed]' => '1', 'issue_status[default_done_ratio]' => '90'
+        )
+        issue = Issue.generate!
+        issue.update_columns(:status_id => status.id, :closed_on => nil)
+        browse(path, close, :status => 409)
+        assert_nil issue.reload.closed_on
+        browse(path, close.merge(browser_fields("#{path}/edit", path, 'patch')), :status => 302)
+        assert_equal issue.created_on, issue.reload.closed_on
+        apply = "#{base}/update_issue_done_ratio"
+        assert_nil browse(base).at_css("form[action='#{apply}']")
+        @browser_modes['WORKFLOW_RATIO_MODE'] = 'apply'
+        progress = browser_fields(base, apply).merge(sudo).merge('confirm' => '1')
+        version = issue.lock_version
+        browse(apply, progress, :status => 302, :location => base)
+        assert_equal 90, issue.reload[:done_ratio]
+        assert_equal version + 1, issue.lock_version
+        removal = browser_fields("#{path}/edit", path, 'delete').merge(sudo).merge('confirm' => '1')
+        browse(path, removal, :status => 422)
+        issue.destroy!
+        browse(path, removal, :status => 302, :location => base)
+        assert_not IssueStatus.exists?(status.id)
+      ensure
+        issue.destroy! if issue && !issue.destroyed?
+        status.destroy! if status && IssueStatus.exists?(status.id)
+        project&.reload&.destroy!
+        tracker.destroy! if tracker && Tracker.exists?(tracker.id)
+      end
+    end
+  end
+
   test 'direct policy workflows replace conditions and permissions and copy confirmed rules' do
     https!
     @policies = :edit

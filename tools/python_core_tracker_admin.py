@@ -9,11 +9,11 @@ from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
 from python_core_issue_policy import CORE_FIELDS
 from python_core_membership_writes import bounded_rows
-from python_core_projects import InvalidProjectQuery, ProjectNotFound
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_role_admin import READ, _check
 from python_core_time_html import _hidden, _select as multiple
 from python_core_tracker_writes import apply_ratios, delete, save, update_fields
-from python_core_workflow_forms import END, confirm, failure, form, heading, matrix
+from python_core_workflow_forms import END, admin_form, confirm, failure, heading, matrix
 from python_core_workflow_writes import MAX_CELLS, ordered_rows
 from python_core_writes import WriteResponse, identifier, unique_fields
 
@@ -37,7 +37,7 @@ def catalog_operation(route, method):
     raise InvalidProjectQuery
 
 
-def _directory(data, tracker, items, base, writable, revision):
+def _directory(data, tracker, items, base, writable, revision, session, apply_progress):
     parts = heading("Trackers" if tracker else "Issue statuses")
     if writable:
         title = "New tracker" if tracker else "New status"
@@ -58,18 +58,18 @@ def _directory(data, tracker, items, base, writable, revision):
             if tracker:
                 parts.append(f'<a href="/trackers/new?copy={key}">Copy</a>')
         parts.append("</div>")
-    if not tracker and writable and data.ratios:
-        parts += [form(RATIOS, revision), confirm("Apply status percentages to existing issues"),
+    if not tracker and writable and data.ratios and apply_progress:
+        parts += [admin_form(RATIOS, revision, session), confirm(f"Apply status percentages to {data.affected_count} issues"),
                   "<button>Update issue done ratios</button></form>"]
     return page(parts)
 
 
-def _fields(data, writable, revision):
+def _fields(data, writable, revision, session):
     if (len(CORE_FIELDS) + len(data.custom)) * len(data.trackers) > MAX_CELLS:
         raise InvalidProjectQuery
     parts = heading("Tracker fields")
     if writable:
-        parts.append(form(FIELDS, revision))
+        parts.append(admin_form(FIELDS, revision, session))
         for tid in data.trackers:
             parts.extend(_hidden(f"trackers[{tid}][{key}][]", "") for key in ("core_fields", "custom_field_ids"))
     parts.append(matrix("Field", (r["name"] for r in data.trackers.values())))
@@ -115,7 +115,7 @@ def _tracker_controls(data, row, key, source):
     return parts
 
 
-def _editor(data, tracker, items, key, base, revision, source):
+def _editor(data, tracker, items, key, base, revision, source, session, deletable):
     row = items.get(key or source, {})
     title = row["name"] if key else "New tracker" if tracker else "New status"
     prefix = "tracker" if tracker else "issue_status"
@@ -123,7 +123,7 @@ def _editor(data, tracker, items, key, base, revision, source):
     desc = escape(row.get("description") or "")
     target = f"{base}/{key}" if key else base
     position = list(items).index(key) + 1 if key else len(items) + 1
-    parts = heading(title) + [form(target, revision, "patch" if key else "post"),
+    parts = heading(title) + [admin_form(target, revision, session, "patch" if key else "post"),
              '<div class="grid"><fieldset><legend>Details</legend>',
              f'<label>Name<input required maxlength="30" name="{prefix}[name]" value="{name}"></label>',
              f'<label>Description<textarea maxlength="255" name="{prefix}[description]">{desc}</textarea></label>',
@@ -133,18 +133,29 @@ def _editor(data, tracker, items, key, base, revision, source):
     else:
         parts.extend([_hidden("issue_status[is_closed]", 0),
                       _check("issue_status[is_closed]", 1, "Closed", row.get("is_closed"))])
+        if session and key and not row["is_closed"]:
+            parts.append(f"<p>Marking this status closed will set the closing date on {data.affected_count} issues.</p>")
         if data.ratios:
             ratio = row.get("default_done_ratio")
             parts.append('<label>Default done ratio<input type="number" min="0" max="100" '
                          f'name="issue_status[default_done_ratio]" value="{ratio if ratio is not None else ""}"></label>')
     parts.append("</fieldset></div><button>Save</button></form>")
-    if key:
-        parts += [form(target, revision, "delete"), confirm("Delete this item and its workflow rules"),
+    if key and deletable:
+        parts += [admin_form(target, revision, session, "delete"), confirm("Delete this item and its workflow rules"),
                   "<button>Delete</button></form>"]
     return page(parts)
 
 
-def catalog_admin(db, data, actor, route, method, pairs, writable, token):
+def _affected_issues(data, rows):
+    digest = sha256()
+    data.affected_count = 0
+    for row in rows:
+        digest.update(repr(tuple(row)).encode())
+        data.affected_count += 1
+    data.affected = digest.hexdigest()
+
+
+def catalog_admin(db, data, actor, route, method, pairs, writable, token, session, deletable, apply_progress):
     tracker = route["catalog"] == "trackers" or bool(route["fields"])
     base = "/trackers" if tracker else "/issue_statuses"
     items = data.trackers if tracker else data.statuses
@@ -161,21 +172,22 @@ def catalog_admin(db, data, actor, route, method, pairs, writable, token):
         data.ratios = bool(db.execute("""
             SELECT 1 FROM settings WHERE name='issue_done_ratio' AND value='issue_status'
         """).fetchone())
+        if session and not data.ratios and any(name == "issue_status[default_done_ratio]" for name, _ in pairs):
+            raise ProjectUnavailable
     if route["fields"]:
         stage = "fields"
     elif route["new"] or writing and not (key or route["ratios"]):
         stage = "new"
     else:
         stage = key or "index"
-    if not tracker and writable and stage == "index" and data.ratios:
-        # Invalidate confirmation when an issue changes, enters or leaves the affected set.
-        digest = sha256()
-        for row in ordered_rows(db, """
+    if not tracker and writable and stage == "index" and data.ratios and apply_progress:
+        _affected_issues(data, ordered_rows(db, """
             SELECT i.status_id,i.done_ratio,i.lock_version,i.id FROM issues i
             JOIN issue_statuses s ON s.id=i.status_id AND s.default_done_ratio BETWEEN 0 AND 100
-        """, "i.id"):
-            digest.update(repr(tuple(row)).encode())
-        data.affected = digest.hexdigest()
+        """, "i.id"))
+    elif session and not tracker and key and not items[key]["is_closed"]:
+        _affected_issues(data, ordered_rows(db, "SELECT lock_version,id FROM issues", "id",
+                                            condition="status_id=? AND closed_on IS NULL", params=(key,)))
     revision = data.revision(actor, base, stage)
     if not writing:
         params = unique_fields(pairs)
@@ -185,10 +197,10 @@ def catalog_admin(db, data, actor, route, method, pairs, writable, token):
         if source and source not in items:
             raise ProjectNotFound
         if route["fields"]:
-            return _fields(data, writable, revision)
+            return _fields(data, writable, revision, session)
         if key or route["new"]:
-            return _editor(data, tracker, items, key, base, revision, source)
-        return _directory(data, tracker, items, base, writable, revision)
+            return _editor(data, tracker, items, key, base, revision, source, session, deletable)
+        return _directory(data, tracker, items, base, writable, revision, session, apply_progress)
     if token != revision:
         return failure("This catalog has changed. Reload the form.", 409)
     error = None
