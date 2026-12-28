@@ -9,7 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import python_core_git_application_proof as proof
-from python_catalog import WriteOperation, delivery_snapshot
+from python_catalog import WriteOperation
 from python_core_auth import _utc
 from python_core_git_evidence import iso
 from python_core_git_worker_common import require, stamp
@@ -63,7 +63,7 @@ def _receipt(db, ticket_id, aid):
     record = db.execute(f"SELECT * FROM {proof.RECONCILIATIONS} WHERE ticket_id=?", (ticket_id,)).fetchone()
     if not record:
         return dict(status="absent", ticket_id=ticket_id, application_id=aid)
-    require(record["application_id"] == aid and record["ticket_sha256"] == digest
+    require(record["ticket_id"] == ticket_id and record["application_id"] == aid and record["ticket_sha256"] == digest
             and row["run_id"] == ticket["run_id"] and row["target_digest"] == ticket["target_digest"])
     require(all(record[k] == row[k] for k in ("observed_head_sha", "binding_digest", "provider_uid")))
     latest, _ = proof.window(db, row)
@@ -149,7 +149,7 @@ def dispatch(worker, args):
         ticket_id, aid = data["ticket_id"], data["application_id"]
     else:
         ticket_id, aid = args[1], int(args[2])
-    with delivery_snapshot(worker.database) as db:
+    with worker.snapshot() as db:
         worker.check_identity()
         if action == "reconcile_receipt":
             return _receipt(db, ticket_id, aid)

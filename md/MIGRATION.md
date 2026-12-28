@@ -3906,6 +3906,35 @@ by the administrator. The same audit prerequisites and rollback procedure apply.
 --python-supervised-sqlite /srv/redmine/data/redmine.sqlite3 /srv/redmine/private/registry.json /srv/redmine/mirrors
 ```
 
+For PostgreSQL or MySQL, supply two administrator-owned files using the
+[audit configuration](#run-supervised-push-head-audits-in-python) format.
+Only `user` and `writer` differ. Use four distinct database accounts.
+
+```text
+--python-supervised-server /etc/redmine/audit.json /etc/redmine/approval.json /srv/redmine/private/registry.json /srv/redmine/mirrors
+```
+
+Both approval accounts need the audit read grants plus `repositories.url` and
+SELECT on `git_host_push_head_apply_policies`, `git_host_push_head_applications`
+and `git_host_push_head_application_reconciliations`. Grant the approval writer
+INSERT on the latter two and UPDATE on the application columns `status`,
+`attempt_count`, `last_error_code` and `updated_at`. Include USAGE on the
+corresponding PostgreSQL insert sequences. Keep checkpoint writes separate.
+
+On MySQL, run [the metadata function](../tools/mysql_git_application_guards.sql)
+once as the schema administrator in the migrated database. Grant EXECUTE on
+`python_git_application_guards` to both approval accounts and both importer
+accounts. The definer must retain visibility of the four triggers. Keep TRIGGER
+and routine management privileges away from workers. PostgreSQL workers read
+the catalog directly. Both engines require the original trigger definitions.
+Stop workers before migrations or a database restart. Verify a new approval,
+a blocked retry, a replay and a completed import on a disposable database
+before enabling schedules. The isolated Rails test
+`test/integration/api_test/python_git_application_server_test.rb` requires a
+fresh database ending in `_application_test`, `REDMINE_SERVER_TEST_PYTHON`
+and the four `REDMINE_SERVER_TEST_{APPROVAL,IMPORT}_{READER,WRITER}` variables.
+Run it alone. Its immutable ledger remains until the test database is discarded.
+
 Use the importer's registry and mirror root. Keep the registry in an owner-only
 directory with file mode 0600. A separate account owns the mirrors. Keep the
 version 2 broker, supervisor and provider accounts separate and use matching
@@ -3926,9 +3955,21 @@ If the supervised option is absent, the original Rails approval path stays activ
 
 ### Import an approved push-head application
 
-With the version 2 broker policy, the standalone SQLite worker processes an
-existing application by ID. Run it as the database owner (`rails_uid`) with
-the four worker paths above. Keep the provider UID, fetch UID, broker UID and
+With the version 2 broker policy, the standalone worker processes an
+existing application by ID. Run it as the database owner (`rails_uid`).
+Set `REDMINE_GIT_SYNC_REGISTRY`, `REDMINE_GIT_SYNC_MIRROR_ROOT` and
+`REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR`. Use `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB`
+for SQLite. On PostgreSQL or MySQL set `REDMINE_GIT_SYNC_NATIVE_DB_ENGINE`,
+`_SOCKET`, `_NAME`, `_USER` and `_WRITER` with the same full prefix. Select
+the same database as the launcher and dedicated importer roles. Both need
+the approval read grants plus SELECT on `changesets`, `changesets_issues`,
+`settings.value`, `projects.lft,rgt`, `repositories.root_url,path_encoding,extra_info`,
+`users.id,type,login`, `email_addresses.user_id,address` and `issues.id,project_id`.
+The importer writer needs the application UPDATE columns above plus `processed_at`,
+INSERT on `changesets`, `changes`, `changeset_parents` and `changesets_issues`,
+and UPDATE on `repositories.extra_info,git_host_checkpoint_ref,git_host_checkpoint_sha`.
+Include USAGE on PostgreSQL insert sequences. The importer must not create
+approvals or reconciliation records. Keep the provider UID, fetch UID, broker UID and
 resolver UID separate. The importer reads the public apply policy and the
 local mirror. It does not need a provider token or network access.
 
@@ -3948,7 +3989,9 @@ drift and expired reconciliation windows block the application. A retry uses the
 same ID and stops after three attempts. Inspect the application receipt before
 retrying an uncertain result. Never edit the queue or the audit by hand.
 Version 2 does not accept version 1 delivery or manual recovery commands.
-Unset `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB` to use the Rails importer again.
+Drain pending work, remove all `REDMINE_GIT_SYNC_NATIVE_*` variables and remove
+the supervised launcher option to return to Rails. Restart both services.
+Retain the original ledger and proof archive.
 
 ### Schedule approved private mirror imports
 

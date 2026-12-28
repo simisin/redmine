@@ -125,6 +125,40 @@ class ServerTest(unittest.TestCase):
                 self.fail("Unrelated push operation")
         connect.assert_not_called()
 
+    def test_application_requires_reconciliation_guards_before_the_first_retry(self):
+        import python_core_git_application_proof as proof
+
+        db = server.Reader(None, "postgresql", False)
+        with patch.object(proof, "_check_server_table", side_effect=[None, ValueError]) as check:
+            with self.assertRaises(ValueError):
+                proof.guards(db)
+            self.assertEqual([proof.APPLICATIONS, proof.RECONCILIATIONS],
+                             [call.args[1] for call in check.call_args_list])
+        with patch.object(proof, "_check_server_table") as check:
+            proof.guards(db)
+            proof.reconciliation_guards(db)
+            self.assertEqual(check.call_count, 2)
+
+    @patch.object(server, "_open")
+    def test_private_git_operations_have_one_worker_each(self, connect):
+        from python_catalog import _snapshot
+
+        self.assertEqual(set(WriteOperation.__members__), server.SERVER_OPERATIONS)
+        config = server.ServerDatabase("mysql", Path("/private/db"), "redmine", "reader", "writer")
+        for scope, names in server.GIT_WORKERS.items():
+            for name in names:
+                for other in (None, *server.GIT_WORKERS):
+                    if other == scope:
+                        continue
+                    with self.subTest(operation=name, other=other), self.assertRaises(ValueError), _snapshot(
+                            config, anonymous=False, record_token_use=False, operation=WriteOperation[name],
+                            git_worker=other):
+                        self.fail("Private operation accepted outside its worker")
+                    with self.assertRaises(ValueError), server.server_snapshot(
+                            config, False, WriteOperation[name], git_worker=other):
+                        self.fail("Server opened a connection for the wrong worker")
+        connect.assert_not_called()
+
     @patch.object(server, "_open")
     def test_audit_scope_cannot_be_shared_with_rest_or_other_workers(self, connect):
         from python_catalog import _snapshot

@@ -17,7 +17,8 @@ import python_core_git_application_proof as proof
 import python_core_git_reconciliation as reconciliation
 from python_catalog import WriteOperation, _snapshot
 from python_core_auth import _utc
-from python_core_git_audit import _binding, check_locks
+from python_core_git_audit import _binding, check_locks, server_paths
+from python_core_server import ServerDatabase
 from python_core_git_evidence import iso
 from python_core_git_links import _lock
 from python_core_git_worker_common import require, stamp
@@ -73,17 +74,20 @@ class Approval:
         self.roles = client.load_policy()
         require(self.roles.version == 2 and self.roles.rails_uid == os.geteuid() != 0)
         check_locks(locks)
-        self.identity = database.lstat()
+        self.identity = proof.endpoint(database)
 
     def check_identity(self):
         # Closing a second SQLite descriptor could release the live connection's locks.
-        require(os.path.samestat(self.identity, self.database.lstat()) and client.load_policy() == self.roles)
+        require(self.identity == proof.endpoint(self.database) and client.load_policy() == self.roles)
+
+    def snapshot(self, operation=None):
+        return _snapshot(self.database, anonymous=False, record_token_use=False,
+                         operation=operation, git_worker="approval")
 
     @contextmanager
     def transaction(self, rid, operation=None):
         with _lock(self.locks, rid, wait_timeout=5) as check:
-            with _snapshot(self.database, anonymous=False, record_token_use=False,
-                           operation=operation, delivery=True) as db:
+            with self.snapshot(operation) as db:
                 self.check_identity()
                 proof.guards(db)
                 yield db
@@ -103,7 +107,7 @@ class Approval:
         active = policy.load_policy()
         selected = active.binding(cid)
         saved = db.execute("""SELECT deployment_id,generation,policy_sha256 FROM git_host_push_head_apply_policies
-            WHERE git_host_connection_id=? AND enabled=1""", (cid,)).fetchone()
+            WHERE git_host_connection_id=? AND enabled=TRUE""", (cid,)).fetchone()
         require(saved and tuple(saved) == (active.deployment_id, active.generation, active.sha256)
                 and active.provider_uid not in (self.roles.fetch_uid, self.roles.broker_uid, self.roles.rails_uid,
                                                 self.roles.resolver_uid)
@@ -162,7 +166,8 @@ class Approval:
 def main():
     try:
         database, registry, mirrors, script, *args = sys.argv[1:]
-        worker = Approval(Path(database), ROOT / "tmp" / "git_host_sync_locks", Path(registry), Path(mirrors))
+        database, locks = server_paths(database, "REDMINE_GIT_APPROVAL_")
+        worker = Approval(database, locks, Path(registry), Path(mirrors))
         print(json.dumps(worker.dispatch(script, args), separators=(",", ":"), ensure_ascii=True))
         return 0
     except Exception:

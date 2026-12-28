@@ -8,6 +8,7 @@ import stat
 from datetime import UTC, datetime
 
 from python_core_auth import _utc
+from python_core_server import ServerDatabase
 from python_core_git_worker_common import require
 from tools import git_host_rails_launcher as launcher
 
@@ -28,6 +29,72 @@ PROOF_KEYS = {
 }
 
 
+def endpoint(database):
+    # Do not open another descriptor for a live SQLite database.
+    if isinstance(database, ServerDatabase):
+        path = database.socket
+        if database.engine == "postgresql":
+            path = path / ".s.PGSQL.5432"
+        info = path.lstat()
+        require(stat.S_ISSOCK(info.st_mode))
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+    info = database.lstat()
+    return info.st_dev, info.st_ino
+
+
+def _mysql_condition(column):
+    if column in {"git_host_connection_id", "repository_id", "provider_observed_at", "policy_generation",
+                  "provider_uid", "recorded_at", "created_at"}:
+        return f"NOT (NEW.{column} <=> OLD.{column})"
+    return f"NOT (CAST(NEW.{column} AS BINARY) <=> CAST(OLD.{column} AS BINARY))"
+
+
+def _server_guards(db):
+    # Each server reader is transaction-local. Check both tables even before the first retry.
+    if getattr(db, "application_guards_verified", False):
+        return
+    for table in (APPLICATIONS, RECONCILIATIONS):
+        _check_server_table(db, table)
+    db.application_guards_verified = True
+
+
+def _check_server_table(db, table):
+    # Match the two Rails migrations, including column order and bytewise text comparisons.
+    postgres = db.engine == "postgresql"
+    if postgres:
+        rows = db.execute("""SELECT t.tgname, t.tgtype, t.tgenabled, t.tgqual IS NULL,
+            cardinality(t.tgattr), t.tgnargs, l.lanname, p.prosrc
+            FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+            JOIN pg_language l ON l.oid=p.prolang
+            WHERE t.tgrelid=to_regclass(?) AND NOT t.tgisinternal""", ("public." + table,))
+        condition = " OR ".join(f"NEW.{c} IS DISTINCT FROM OLD.{c}" for c in IMMUTABLE)
+    else:
+        metadata = json.loads(db.execute("SELECT python_git_application_guards()").fetchone()[0])
+        require(type(metadata) is list and len(metadata) == 4)
+        rows = [tuple(fields[1:]) for fields in metadata if fields[0] == table]
+        condition = " OR ".join(map(_mysql_condition, IMMUTABLE))
+    expected = set()
+    for action in ("UPDATE", "DELETE"):
+        if table == APPLICATIONS:
+            name = "git_host_app_immutable" if action == "UPDATE" else "git_host_app_no_delete"
+            message = "application target immutable" if action == "UPDATE" else "application deletion forbidden"
+        else:
+            name = "git_host_reconciliation_no_" + action.lower()
+            message = "reconciliation evidence immutable"
+        body = (f"RAISE EXCEPTION '{message}';" if postgres
+                else f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}';")
+        if table == APPLICATIONS and action == "UPDATE":
+            body = f"IF {condition} THEN {body} END IF;"
+            if postgres:
+                body += " RETURN NEW;"
+        if postgres:
+            # BEFORE + ROW + UPDATE (19) or DELETE (11), enabled for ordinary sessions.
+            expected.add((name, 19 if action == "UPDATE" else 11, "O", 1, 0, 0, "plpgsql", f" BEGIN {body} END "))
+        else:
+            expected.add((name, action, "BEFORE", "ROW", f"BEGIN {body} END"))
+    require(set(rows) == expected)
+
+
 def _guard(db, table, name, action, message, condition=""):
     expected = (f"CREATE TRIGGER {name} BEFORE {action} ON {table} {condition}"
                 f"BEGIN SELECT RAISE(ABORT, '{message}'); END")
@@ -37,6 +104,8 @@ def _guard(db, table, name, action, message, condition=""):
 
 
 def guards(db):
+    if hasattr(db, "engine"):
+        return _server_guards(db)
     # Check the migration's actual trigger definitions, including every protected column.
     condition = " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in IMMUTABLE)
     _guard(db, APPLICATIONS, "git_host_app_immutable", "UPDATE", "application target immutable",
@@ -62,7 +131,12 @@ def whole_seconds(text):
 
 
 def db_now(db):
-    seconds = db.execute("SELECT CAST(strftime('%s','now') AS INTEGER)").fetchone()[0]
+    sql = {
+        "postgresql": "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+        "mysql": "SELECT UNIX_TIMESTAMP()",
+        "sqlite": "SELECT CAST(strftime('%s','now') AS INTEGER)",
+    }[getattr(db, "engine", "sqlite")]
+    seconds = db.execute(sql).fetchone()[0]
     require(type(seconds) is int and 10**9 <= seconds < 10**12)
     return datetime.fromtimestamp(seconds, UTC)
 
@@ -78,7 +152,8 @@ def insert(db, table, values):
 
 def checked_audit(db, run_id, cid, rid):
     audit = db.execute("SELECT * FROM git_host_push_head_audit_runs WHERE run_id=?", (run_id,)).fetchone()
-    require(launcher._uuid4(run_id) and audit and audit["git_host_connection_id"] == cid
+    require(launcher._uuid4(run_id) and audit and audit["run_id"] == run_id
+            and audit["git_host_connection_id"] == cid
             and audit["repository_id"] == rid and audit["authoritative"] == 0 and audit["work_present"] == 0
             and audit["classification"] == "head_diverged_at_read" and audit["checkpoint_sha"]
             and audit["provider_head_sha"])
@@ -177,6 +252,8 @@ def window(db, row):
 
 
 def reconciliation_guards(db):
+    if hasattr(db, "engine"):
+        return _server_guards(db)
     for action in ("update", "delete"):
         _guard(db, RECONCILIATIONS, f"git_host_reconciliation_no_{action}", action.upper(),
                "reconciliation evidence immutable")
