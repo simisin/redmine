@@ -346,7 +346,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
 
 
 def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
-                    personal, dashboard_mode, issue_links, time_links, project_links, user_admin=False):
+                    personal, dashboard_mode, issue_links, time_links, project_links, user_admin=False, group_admin=False):
     secret = _cookie(headers, credential)
     post = method == "POST"
     operation = WriteOperation.BROWSER_SESSION
@@ -437,7 +437,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             return _redirect(retry, replacement)
         if path == "/my/account":
             browser = BrowserForm(token, api, issue_links, time_links=time_links, project_links=project_links,
-                                  user_admin=user_admin and bool(user["admin"]))
+                                  user_admin=user_admin and bool(user["admin"]), group_admin=group_admin and bool(user["admin"]))
             return _account(db, user, fields, browser, language, host, now, dashboard_mode != "off")
         if not post:
             return _document(_form(path, token, due=due))

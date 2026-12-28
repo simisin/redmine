@@ -7,6 +7,7 @@ from python_catalog import MAX_ROWS
 from python_core_membership_writes import GrantChanges, _editable, apply_roles, bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_time_html import _hidden
+from python_core_user_editor import admin_confirmation
 from python_core_users import memberships
 from python_core_writes import identifier
 
@@ -88,7 +89,7 @@ def checkboxes(title, key, options, selected=(), protected=(), reason="inherited
     return "".join(parts)
 
 
-def project_form(db, principal_id, mid, revision, options, *, user=False):
+def project_form(db, principal_id, mid, revision, options, *, user=False, session=None):
     projects, roles = options
     kind = "users" if user else "groups"
     base = f"/{kind}/{principal_id}/memberships"
@@ -113,9 +114,11 @@ def project_form(db, principal_id, mid, revision, options, *, user=False):
             existing = {r[0] for r in bounded_rows(db, "SELECT project_id FROM members WHERE user_id=?", (principal_id,))}
         parts.append(checkboxes("Projects", "project_ids", projects, protected=existing, reason="already a member"))
     parts.extend([checkboxes("Roles", "role_ids", roles, selected, protected),
+                  admin_confirmation(session, base, revision, "put" if mid else "post"),
                   f'<div class="actions"><button type="submit">Save roles</button><a href="{back}">Cancel</a></div></form>'])
     if mid and not protected:
         parts.extend([f'<form method="post" action="{base}">', _hidden("revision", revision), _hidden("_method", "delete"),
+                      admin_confirmation(session, base, revision, "delete"),
                       '<label class="check"><input type="checkbox" required name="confirm" value="1">'
                       f'Remove this {"user" if user else "group"} from the project and revoke its grants</label>'
                       '<div><button type="submit" class="danger">Remove project</button></div></form>'])

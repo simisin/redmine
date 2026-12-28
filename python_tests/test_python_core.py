@@ -20120,6 +20120,148 @@ Last & final' WHERE id=1;
         return {key: form.split(f'name="{key}" value="')[1].split('"')[0]
                 for key in ("revision", "authenticity_token", "_method") if f'name="{key}"' in form}
 
+    def _browser_group_login(self):
+        password, key = self._browser_user_admin()
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY,container_type TEXT,container_id INTEGER,
+                filename TEXT,filesize INTEGER,author_id INTEGER);
+            CREATE TABLE IF NOT EXISTS watchers(id INTEGER PRIMARY KEY,watchable_type TEXT,watchable_id INTEGER,user_id INTEGER);
+            DELETE FROM member_roles WHERE inherited_from IS NOT NULL;
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,field_format) VALUES
+                (43,1,'GroupCustomField','Code',1,0,'string'),(44,2,'GroupCustomField','Private',0,0,'string');
+            INSERT INTO custom_values VALUES(90,'Principal',22,43,'<Code>'),(91,'Principal',22,44,'Hidden text');
+        """)
+        return password, key
+
+    async def test_browser_group_admin_visibility_and_mode_boundaries(self):
+        password, key = self._browser_group_login()
+        with self.assertRaises(ValueError):
+            self._account_client(browser_group_admin_mode="read")
+        for modes in ({"browser_group_admin_mode": "write"}, {"browser_group_delete_mode": "delete"},
+                      {"browser_group_admin_mode": "edit", "browser_group_delete_mode": "delete+files"}):
+            with self.assertRaises(ValueError):
+                self._browser(**modes)
+        async with self._browser() as client:
+            self.assertEqual(404, (await client.get("/groups")).status_code)
+        async with self._browser(browser_group_admin_mode="read", browser_user_admin_mode="read",
+                                 group_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get("/groups/22")).headers["location"])
+            await self._sign_in(client, password)
+            self.assertIn('href="/groups"', (await client.get("/my/account")).text)
+            self.assertEqual(403, (await client.get("/groups", headers=key)).status_code)
+            directory = await client.get("/groups?name=ops+qa")
+            self.assertIn("QA &amp; Ops", directory.text)
+            self.assertIn("no-store", directory.headers["cache-control"])
+            self.assertNotIn("/groups/new", directory.text)
+            self.assertIn('href="/users"', directory.text)
+            self.assertIn('href="/groups"', (await client.get("/users")).text)
+            self.assertIn("offset=1", (await client.get("/groups?limit=1")).text)
+            self.assertEqual(b"", (await client.head("/groups")).content)
+            self.assertEqual(405, (await client.post("/groups")).status_code)
+            self.assertEqual(403, (await client.get("/groups/new")).status_code)
+            self.assertNotIn("Add users", (await client.get("/groups/22/edit?tab=users")).text)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.get("/groups")).status_code)
+            self.assertEqual(403, (await client.get("/groups/22/edit")).status_code)
+            profile = await client.get("/groups/22")
+            self.assertIn("&lt;Code&gt;", profile.text)
+            self.assertNotIn("Hidden text", profile.text)
+            self.assertNotIn("Edit group", profile.text)
+            self.db.executescript("UPDATE roles SET users_visibility='members_of_visible_projects'; DELETE FROM members WHERE user_id=22;")
+            self.assertEqual(404, (await client.get("/groups/22")).status_code)
+
+    async def test_browser_group_admin_create_edit_and_delete_with_bound_files(self):
+        password, _ = self._browser_group_login()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_group_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("/groups/22/delete", (await client.get("/groups/22/edit")).text)
+            self.assertEqual(403, (await client.get("/groups/22/delete")).status_code)
+            data = self._issue_action_form(await client.get("/groups/new"), "/groups")
+            data.update({"group[name]": "New team", "group[twofa_required]": "1", "sudo_password": password})
+            self.assertEqual(403, (await client.post("/groups", data=data)).status_code)
+            for change, expected in (({"authenticity_token": ""}, 403), ({"sudo_password": "wrong"}, 403),
+                                     ({"group[name]": "QA & Ops"}, 422), ({"group[admin]": "1"}, 400)):
+                response = await client.post("/groups", headers=origin, data={**data, **change})
+                self.assertEqual(expected, response.status_code)
+                self.assertNotIn(password, response.text)
+            self.assertEqual(302, (await client.post("/groups", headers=origin, data=data)).status_code)
+            gid, required = self.db.execute("SELECT id,twofa_required FROM users WHERE lastname='New team'").fetchone()
+            self.assertEqual(1, required)
+            url = f"/groups/{gid}"
+            change = self._issue_action_form(await client.get(url + "/edit"), url)
+            change.update({"group[name]": "Updated", "group[custom_field_values][43]": "Visible", "sudo_password": password})
+            self.assertEqual(405, (await client.put(url, headers=origin, data=change)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=change)).status_code)
+            self.assertIn("Visible", (await client.get(url)).text)
+            self.assertEqual(409, (await client.post(url, headers=origin, data=change)).status_code)
+            self.assertEqual(403, (await client.post(url, headers=origin, data=dict(change, _method="delete"))).status_code)
+        root = self._field_storage()
+        target = self._field_file(root, "Group", gid, 500)
+        for mode, expected in (("delete", 503), ("delete+files", 302)):
+            async with self._browser(browser_group_admin_mode="edit", browser_group_delete_mode=mode, files=root) as client:
+                await self._sign_in(client, password)
+                self.assertEqual(403, (await client.get("/groups/14/delete")).status_code)
+                self.assertEqual(403, (await client.get("/groups/14/edit?tab=users")).status_code)
+                removal = self._issue_action_form(await client.get(url + "/delete"), url)
+                removal.update(confirm="Yes", sudo_password=password)
+                self.assertEqual(422, (await client.post(url, headers=origin, data=dict(removal, confirm="No"))).status_code)
+                self.assertEqual(expected, (await client.post(url, headers=origin, data=removal)).status_code)
+                self.assertEqual(expected == 503, target.exists())
+                self.assertEqual(expected == 503, bool(self.db.execute("SELECT 1 FROM users WHERE id=?", (gid,)).fetchone()))
+
+    async def test_browser_group_users_review_and_inheritance(self):
+        password, _ = self._browser_group_login()
+        url = "/groups/22/users"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_group_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            add = self._admin_fields(await client.get(url + "/new"), url)
+            add.update({"user_ids[]": ["21", "23"], "sudo_password": password})
+            with patch("python_core_membership_writes.MAX_VALUES", 1):
+                self.assertEqual(503, (await client.post(url, headers=origin, data=add)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM groups_users").fetchone())
+            self.assertEqual(302, (await client.post(url, headers=origin, data=add)).status_code)
+            self.assertEqual(409, (await client.post(url, headers=origin, data=add)).status_code)
+            data = self._admin_fields(await client.get("/groups/22/edit?tab=users"), url)
+            data["user_ids[]"] = "21"
+            self.assertEqual(400, (await client.post(url, headers=origin, data=dict(data, confirm="Yes"))).status_code)
+            page = await client.post(url, headers=origin, data=data)
+            review = self._admin_fields(page, url)
+            review["review"] = page.text.split('name="review" value="')[1].split('"')[0]
+            review.update({"user_ids[]": "21", "confirm": "Yes", "sudo_password": password})
+            for change, expected in (({"user_ids[]": "23"}, 409), ({"review": "0" * 64}, 403),
+                                     ({"authenticity_token": data["authenticity_token"]}, 403)):
+                response = await client.post(url, headers=origin, data={**review, **change})
+                self.assertEqual(expected, response.status_code)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=review)).status_code)
+            self.assertEqual([(22, 23)], self.db.execute("SELECT * FROM groups_users").fetchall())
+            self.assertTrue(self.db.execute("SELECT 1 FROM member_roles WHERE member_id=1 AND inherited_from IS NULL").fetchone())
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM member_roles WHERE inherited_from=1").fetchone()[0])
+
+    async def test_browser_user_group_assignment_checks_current_grants_and_policy(self):
+        password, _ = self._browser_group_login()
+        url = "/users/23"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_user_admin_mode="edit", browser_group_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            page = await client.get(url + "/edit")
+            self.assertNotIn("user[group_ids]", page.text)
+            fields = self._admin_fields(page, url)
+            fields.update({"user[group_ids][]": ["", "40"], "sudo_password": password})
+            self.assertEqual(403, (await client.post(url, headers=origin, data=fields)).status_code)
+        async with self._browser(browser_user_admin_mode="edit", browser_group_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            fields.update(self._admin_fields(await client.get(url + "/edit"), url))
+            self.db.executescript("UPDATE users SET twofa_required=1 WHERE id=40;")
+            self.assertEqual(409, (await client.post(url, headers=origin, data=fields)).status_code)
+            fields.update(self._admin_fields(await client.get(url + "/edit"), url))
+            self.assertEqual(302, (await client.post(url, headers=origin, data=fields)).status_code)
+            self.assertTrue(self.db.execute("SELECT 1 FROM groups_users WHERE group_id=40 AND user_id=23").fetchone())
+            self.assertTrue(self.db.execute("SELECT 1 FROM member_roles WHERE inherited_from=40").fetchone())
+            self.db.executescript("INSERT INTO groups_users VALUES(40,21)")
+            self.assertEqual("/login", (await client.get("/groups")).headers["location"])
+
     async def test_browser_user_admin_directory_detail_and_export(self):
         password, key = self._browser_user_admin()
         self.db.executescript("""

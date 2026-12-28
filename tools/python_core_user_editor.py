@@ -240,16 +240,16 @@ def user_field_controls(editor):
     return parts
 
 
-def admin_confirmation(session, action, revision):
+def admin_confirmation(session, action, revision, method="post"):
     if not session:
         return ""
-    return (token_input(session, form_action(action, "post", revision))
+    return (token_input(session, form_action(action, method, revision))
             + '<label>Your current password<input type="password" name="sudo_password" '
               'autocomplete="current-password" required></label>')
 
 
-def verify_admin(session, attempts, caller, action, meta):
-    session.check_form_token(form_action(action, "post", meta.get("revision", "")),
+def verify_admin(session, attempts, caller, action, meta, method="post"):
+    session.check_form_token(form_action(action, method, meta.get("revision", "")),
                              meta.get("authenticity_token", ""))
     password = meta.get("sudo_password", "")
     if not 1 <= len(password) <= 1024:
@@ -257,8 +257,9 @@ def verify_admin(session, attempts, caller, action, meta):
     status = attempts.verify(caller.user["login"], password, caller.user)
     if status != 200:
         message = "Try again later." if status == 429 else "Check your current password."
-        return page([_start("Verification failed", STYLE), f'<p role="alert">{message}</p>',
-                     '<a href="/users">Return to users</a>'], 429 if status == 429 else 403)
+        back = '<a href="/groups">Return to groups</a>' if action.startswith("/groups") else '<a href="/users">Return to users</a>'
+        return page([_start("Verification failed", STYLE), f'<p role="alert">{message}</p>', back],
+                    429 if status == 429 else 403)
 
 
 def _render(editor, messages=(), notify=False, session=None):
@@ -426,6 +427,17 @@ def edit_user(path, route, method, credential, query, headers, body, host, langu
         if old and old["status"] == 0:
             raise ProjectNotFound
         editor = _editor(db, caller, uid, old, address, groups)
+        if session and editor.groups:
+            # Recheck changes to the access and sign-in policies behind the group checkboxes.
+            digest = sha256(editor.revision.encode())
+            for row in bounded_rows(db, """
+                SELECT g.id,g.twofa_required,m.project_id,r.role_id,r.inherited_from
+                FROM users g LEFT JOIN members m ON m.user_id=g.id
+                LEFT JOIN member_roles r ON r.member_id=m.id
+                WHERE g.type='Group' ORDER BY g.id,m.id,r.id
+            """, ()):
+                digest.update(repr(tuple(row)).encode())
+            editor.revision = digest.hexdigest()
         editor.show_memberships = projects
         editor.show_emails = emails and address is not None
         if operation:

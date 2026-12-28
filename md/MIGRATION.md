@@ -612,6 +612,34 @@ Use a trusted HTTPS client with a single credential accepted by each required
 switch. Submit forms with the matching Origin and current revision. Review
 the selected users before confirming removal. Reload after HTTP 409.
 
+## Browser group administration
+
+Enable [local sign-in](#direct-browser-accounts) on a plugin-free test copy.
+These switches default to `off` and are independent of header authentication.
+Use the prefix `REDMINE_PYTHON_CORE_BROWSER_` for each switch.
+
+- `GROUP_ADMIN_MODE=read` enables signed-in group profiles subject to visibility
+  rules. Administrators can browse `/groups` and inspect members.
+- `GROUP_ADMIN_MODE=edit` adds creation, editing, custom fields, group
+  two-factor requirements where supported, and member changes. Grant
+  `CREATE_GROUP`, `UPDATE_GROUP`, `ADD_GROUP_USERS` and `REMOVE_GROUP_USERS`.
+  Built-in groups cannot be renamed or populated manually. To assign groups
+  from the account editor also enable `USER_ADMIN_MODE=edit`.
+- For deletion also grant `DELETE_GROUP` and set `GROUP_DELETE_MODE=delete`.
+  Use `delete+files` with bound storage and attachment cleanup when a group
+  owns custom field files. Built-in groups cannot be deleted.
+- For the Projects tab on users or groups, enable `PROJECT_MODE=read`,
+  `MEMBERSHIP_MODE=read` and the corresponding administrator directory.
+  Changing grants requires both the relevant administrator mode and
+  `MEMBERSHIP_MODE` set to `edit`, plus the
+  [membership writer grants](#browser-project-settings-and-members).
+  Inherited roles remain controlled by their source.
+
+Enter your own current password to save. Before removing members, review
+the selected accounts and type the displayed confirmation. Group deletion
+also requires typed confirmation. Reload stale forms before retrying.
+Use Rails for accounts that require a two-factor sign-in.
+
 ## Browser user administration
 
 Enable local browser sign-in on a disposable, plugin-free SQLite, PostgreSQL
@@ -641,8 +669,9 @@ or `edit` and restart. Both browser administration and deletion default to
   including those from earlier sessions.
 
 The administrator detail view omits the activity feed and issue counts.
-Group assignment, project grants, imports and secondary email management
-for other users still use separate authenticated tools or Rails.
+See [browser group administration](#browser-group-administration) for group
+assignment and project grants. Imports and secondary email management for
+other users still use separate authenticated tools or Rails.
 
 ## Direct user administration
 

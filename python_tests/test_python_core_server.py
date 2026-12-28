@@ -302,7 +302,7 @@ class ServerTest(unittest.TestCase):
     def test_browser_session_refresh_is_separate_from_rest_token_use(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         with patch.object(server, "_open") as connect:
-            for operation in (None, WriteOperation.DELIVER_PROJECT, WriteOperation.CREATE_GROUP, WriteOperation.DELETE_PROJECT,
+            for operation in (None, WriteOperation.DELIVER_PROJECT, WriteOperation.CREATE_ROLE, WriteOperation.DELETE_PROJECT,
                               WriteOperation.DELIVER_USERS, WriteOperation.CREATE_USER, WriteOperation.UPDATE_USER):
                 with self.assertRaisesRegex(ValueError, "Unsupported local server operation"):
                     with server.server_snapshot(config, True, operation, browser=True):
@@ -314,7 +314,9 @@ class ServerTest(unittest.TestCase):
                           WriteOperation.DELETE_TIME_ENTRY, WriteOperation.CREATE_QUERY,
                           WriteOperation.PROJECT_STATUS, WriteOperation.COPY_PROJECT, WriteOperation.SCHEDULE_PROJECT,
                           WriteOperation.CREATE_USER_FORM, WriteOperation.UPDATE_USER_FORM,
-                          WriteOperation.LOCK_USER, WriteOperation.DELETE_USER):
+                          WriteOperation.LOCK_USER, WriteOperation.DELETE_USER, WriteOperation.CREATE_GROUP,
+                          WriteOperation.UPDATE_GROUP, WriteOperation.DELETE_GROUP, WriteOperation.ADD_GROUP_USERS,
+                          WriteOperation.REMOVE_GROUP_USERS):
             browser = server.Writer(db, "mysql", True, operation, browser=True)
             browser.execute(server.SESSION_UPDATE, ("2026-01-01 01:02:03", 1))
             for sql in (server.TOKEN_UPDATE, "UPDATE tokens SET updated_on=? WHERE id=?"):

@@ -6,7 +6,6 @@ from hashlib import sha256
 from html import escape
 
 from python_catalog import MAX_ROWS, MAX_VALUES, _identity
-from python_core_auth import authenticated_snapshot
 from python_core_group_admin import PAGES, READ, STYLE, _collection, _filter, _name, _search, _user_order
 from python_core_issue_bulk_form import page
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
@@ -23,6 +22,7 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, display_name, project_row, query_parameters, visible_project,
 )
 from python_core_time_columns import CSVTooLarge, csv_document
+from python_core_user_editor import verify_admin
 from python_core_users import principal_scope
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
@@ -39,7 +39,7 @@ def member_methods(route):
     return ("POST", "PUT", "PATCH", "DELETE") if route["mid"] else ("POST",)
 
 
-def _submission(mid, method, query, headers, host, body, session=None):
+def _submission(mid, method, query, headers, host, body, session=None, *, admin=False):
     if method in READ:
         return method, None, {}, []
     if query:
@@ -49,6 +49,8 @@ def _submission(mid, method, query, headers, host, body, session=None):
     keys = {"revision", "_method", "confirm"}
     if session:
         keys.add("authenticity_token")
+        if admin:
+            keys.add("sudo_password")
     meta = unique_fields([(k, v) for k, v in fields if k in keys])
     pairs = [(k, v) for k, v in fields if k not in keys]
     if "_method" in meta:
@@ -87,15 +89,15 @@ def _change(method, meta, revision, back, save):
     return _error(error, back) if error else WriteResponse(302, location=back.encode())
 
 
-def user_projects(path, route, method, credential, query, headers, body, host, writable, grants):
+def user_projects(path, route, method, credential, query, headers, body, host, writable, grants, session=None, attempts=None):
     uid = identifier(route["id"])
     mid = identifier(route["mid"]) if route["mid"] else None
     if route["roles"] and not (writable and grants):
         raise ProjectUnavailable
     if route["roles"] and query:
         raise InvalidProjectQuery
-    method, operation, meta, pairs = _submission(mid, method, query, headers, host, body)
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    method, operation, meta, pairs = _submission(mid, method, query, headers, host, body, session, admin=True)
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         if not caller.admin:
             raise ProjectUnavailable
         user = db.execute("""
@@ -113,9 +115,13 @@ def user_projects(path, route, method, credential, query, headers, body, host, w
         options = project_options(db, mid)
         revision = _revision(db, caller, user, mid, options, user=True)
         if operation:
+            if session:
+                failure = verify_admin(session, attempts, caller, route[0], meta, method.lower())
+                if failure:
+                    return failure
             return _change(method, meta, revision, back,
                            lambda: save_projects(db, caller, uid, mid, method, pairs, options))
-        return page(parts + project_form(db, uid, mid, revision, options, user=True))
+        return page(parts + project_form(db, uid, mid, revision, options, user=True, session=session))
 
 
 def _principal(item):
