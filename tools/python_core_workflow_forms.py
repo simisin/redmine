@@ -7,6 +7,7 @@ from python_core_issue_bulk_form import page, token_input
 from python_core_projects import InvalidProjectQuery
 from python_core_role_admin import STYLE, _check
 from python_core_time_html import _hidden
+from python_core_user_editor import admin_confirmation
 from python_core_wiki_render import _start
 from python_core_writes import form_action as project_action
 
@@ -36,6 +37,10 @@ def failure(message, status=422):
 def form(url, revision, method="post"):
     return (f'<form method="post" action="{url}">' + _hidden("revision", revision)
             + (_hidden("_method", method) if method != "post" else ""))
+
+
+def admin_form(url, revision, session, method="post"):
+    return form(url, revision, method) + admin_confirmation(session, url, revision, method)
 
 
 def project_form(url, revision, session, method="post"):

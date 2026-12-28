@@ -302,7 +302,7 @@ class ServerTest(unittest.TestCase):
     def test_browser_session_refresh_is_separate_from_rest_token_use(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         with patch.object(server, "_open") as connect:
-            for operation in (None, WriteOperation.DELIVER_PROJECT, WriteOperation.EDIT_WORKFLOWS, WriteOperation.DELETE_PROJECT,
+            for operation in (None, WriteOperation.DELIVER_PROJECT, WriteOperation.CREATE_FIELD, WriteOperation.DELETE_PROJECT,
                               WriteOperation.DELIVER_USERS, WriteOperation.CREATE_USER, WriteOperation.UPDATE_USER):
                 with self.assertRaisesRegex(ValueError, "Unsupported local server operation"):
                     with server.server_snapshot(config, True, operation, browser=True):
@@ -317,7 +317,10 @@ class ServerTest(unittest.TestCase):
                           WriteOperation.LOCK_USER, WriteOperation.DELETE_USER, WriteOperation.CREATE_GROUP,
                           WriteOperation.UPDATE_GROUP, WriteOperation.DELETE_GROUP, WriteOperation.ADD_GROUP_USERS,
                           WriteOperation.REMOVE_GROUP_USERS, WriteOperation.CREATE_ROLE, WriteOperation.UPDATE_ROLE,
-                          WriteOperation.UPDATE_PERMISSIONS, WriteOperation.DELETE_ROLE):
+                          WriteOperation.UPDATE_PERMISSIONS, WriteOperation.DELETE_ROLE, WriteOperation.EDIT_WORKFLOWS,
+                          WriteOperation.CREATE_TRACKER, WriteOperation.UPDATE_TRACKER, WriteOperation.DELETE_TRACKER,
+                          WriteOperation.EDIT_TRACKER_FIELDS, WriteOperation.CREATE_ISSUE_STATUS,
+                          WriteOperation.UPDATE_ISSUE_STATUS, WriteOperation.DELETE_ISSUE_STATUS, WriteOperation.APPLY_DONE_RATIOS):
             browser = server.Writer(db, "mysql", True, operation, browser=True)
             browser.execute(server.SESSION_UPDATE, ("2026-01-01 01:02:03", 1))
             for sql in (server.TOKEN_UPDATE, "UPDATE tokens SET updated_on=? WHERE id=?"):

@@ -168,6 +168,8 @@ class PythonCore:
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_search_mode: str = "off",
                  browser_user_admin_mode: str = "off", browser_user_delete_mode: str = "off",
+                 browser_workflow_mode: str = "off", browser_workflow_catalog_mode: str = "off",
+                 browser_workflow_delete_mode: str = "off", browser_workflow_ratio_mode: str = "off",
                  browser_role_admin_mode: str = "off", browser_role_delete_mode: str = "off",
                  browser_group_admin_mode: str = "off", browser_group_delete_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
@@ -267,6 +269,22 @@ class PythonCore:
             raise ValueError("Invalid browser role deletion mode")
         if browser_role_delete_mode != "off" and browser_role_admin_mode != "edit":
             raise ValueError("Role deletion requires browser role editing")
+        if browser_workflow_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid browser workflow mode")
+        if browser_workflow_mode != "off" and self.browser_attempts is None:
+            raise ValueError("Workflow administration requires local browser authentication")
+        if browser_workflow_catalog_mode not in ("off", "edit"):
+            raise ValueError("Invalid browser workflow catalog mode")
+        if browser_workflow_catalog_mode == "edit" and browser_workflow_mode != "edit":
+            raise ValueError("Catalog changes require workflow editing")
+        if browser_workflow_delete_mode not in ("off", "delete") or browser_workflow_ratio_mode not in ("off", "apply"):
+            raise ValueError("Invalid browser workflow deletion or ratio mode")
+        if (browser_workflow_delete_mode != "off" or browser_workflow_ratio_mode != "off") and browser_workflow_catalog_mode != "edit":
+            raise ValueError("Catalog deletion and progress updates require catalog editing")
+        self.browser_workflow_mode = browser_workflow_mode
+        self.browser_workflow_catalog = browser_workflow_catalog_mode == "edit"
+        self.browser_workflow_delete = browser_workflow_delete_mode == "delete"
+        self.browser_workflow_ratios = browser_workflow_ratio_mode == "apply"
         self.browser_role_admin_mode = browser_role_admin_mode
         self.browser_role_delete_mode = browser_role_delete_mode
         if browser_dashboard_mode not in ("off", "read", "edit"):
@@ -613,7 +631,9 @@ class PythonCore:
         use_roadmap = use_projects and self.browser_roadmap_mode != "off"
         roadmap = roadmap_route(path, scope.get("query_string", b"")) if use_roadmap or self.roadmap_mode != "off" else None
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
-        workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
+        use_workflows = self.browser_workflow_mode != "off" and not header_auth
+        workflow_page = WORKFLOW_ADMIN.fullmatch(path) if use_workflows or self.workflow_mode != "off" else None
+        browser_workflows = use_workflows and workflow_page
         use_roles = self.browser_role_admin_mode != "off" and not header_auth
         role_page = ROLE_ADMIN.fullmatch(path) if use_roles or self.role_mode != "off" else None
         browser_roles = use_roles and role_page
@@ -775,7 +795,8 @@ class PythonCore:
         browser_query = use_query_session and query_form is not None
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_deletion or browser_settings or browser_members or browser_roadmap
-                          or browser_files or browser_content or content_reaction or browser_users or browser_groups or browser_roles)
+                          or browser_files or browser_content or content_reaction or browser_users or browser_groups
+                          or browser_roles or browser_workflows)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -939,6 +960,8 @@ class PythonCore:
             allowed = field_methods(field_page)
         elif workflow_page:
             allowed = workflow_methods(workflow_page)
+            if browser_workflows:
+                allowed = tuple(verb for verb in allowed if verb in ("GET", "HEAD", "POST"))
         elif role_page:
             allowed = role_methods(role_page)
             if browser_roles:
@@ -1368,11 +1391,20 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(*browser_response(result))
+                    if browser_workflows:
+                        result = await asyncio.to_thread(
+                            workflow_admin, self.database, workflow_page, method, None, raw_query, headers, bytes(payload),
+                            host=self.host, language=language, writable=self.browser_workflow_mode == "edit",
+                            session=session, attempts=self.browser_attempts, roles_enabled=use_roles,
+                            catalog_edit=self.browser_workflow_catalog, deletable=self.browser_workflow_delete,
+                            apply_progress=self.browser_workflow_ratios,
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if browser_roles:
                         result = await asyncio.to_thread(
                             role_admin, self.database, role_page, method, None, raw_query, headers, bytes(payload),
                             host=self.host, language=language, writable=self.browser_role_admin_mode == "edit",
-                            members=use_members, session=session, attempts=self.browser_attempts,
+                            members=use_members, workflows=use_workflows, session=session, attempts=self.browser_attempts,
                             deletable=self.browser_role_delete_mode == "delete",
                         )
                         return await respond(*browser_response(result, workspace=session))
@@ -1476,7 +1508,7 @@ class PythonCore:
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
                             language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
                             self.browser_issues, self.browser_time_mode != "off", bool(self.browser_projects),
-                            use_users, use_groups, use_roles,
+                            use_users, use_groups, use_roles, use_workflows,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -1965,6 +1997,10 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_workflow_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WORKFLOW_MODE", "off"),
+        browser_workflow_catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WORKFLOW_CATALOG_MODE", "off"),
+        browser_workflow_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WORKFLOW_DELETE_MODE", "off"),
+        browser_workflow_ratio_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WORKFLOW_RATIO_MODE", "off"),
         browser_role_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ROLE_ADMIN_MODE", "off"),
         browser_role_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ROLE_DELETE_MODE", "off"),
         browser_group_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GROUP_ADMIN_MODE", "off"),

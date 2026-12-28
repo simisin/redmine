@@ -34,12 +34,15 @@ def _rule_key(db):
     return "id" if isinstance(db, server.Reader) else "rowid"
 
 
-def ordered_rows(db, sql, key):
+def ordered_rows(db, sql, key, *, condition="", params=()):
     """Page a single snapshot by its unique final column, including the last partial page."""
     after = None
     while True:
-        clause = "" if after is None else f" WHERE {key}>?"
-        args = () if after is None else (after,)
+        clause = f" WHERE {condition}" if condition else ""
+        args = params
+        if after is not None:
+            clause += (" AND " if condition else " WHERE ") + f"{key}>?"
+            args = (*params, after)
         rows = db.execute(f"{sql}{clause} ORDER BY {key} LIMIT ?", (*args, server.MAX_READ_ROWS)).fetchall()
         yield from rows
         if len(rows) < server.MAX_READ_ROWS:
@@ -102,7 +105,7 @@ class WorkflowData:
                 fields[str(fid)] = (row["name"], row["is_required"], row["visible"] or fid in visible)
         return fields
 
-    def copy(self, db, tracker, role, targets, *, creating=False):
+    def replacements(self, tracker, role, targets):
         if not (tracker or role) or not targets or len(targets) > MAX_VALUES:
             raise InvalidProjectQuery
         counts = Counter((w.tracker, w.role) for w in self.rules)
@@ -110,6 +113,10 @@ class WorkflowData:
         total = len(self.rules) - sum(counts[t, r] for t, r, *_ in pairs)
         if total + sum(counts[s, a] for _, _, s, a in pairs) > MAX_RULES:
             raise InvalidProjectQuery
+        return pairs, counts
+
+    def copy(self, db, tracker, role, targets, *, creating=False):
+        pairs, _ = self.replacements(tracker, role, targets)
         for t, r, source, actor in pairs:
             if not creating:
                 db.execute("DELETE FROM workflows WHERE tracker_id=? AND role_id=?", (t, r))
