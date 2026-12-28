@@ -5,6 +5,7 @@
 require_relative '../../test_helper'
 require 'open3'
 require 'tmpdir'
+require 'redmine/git_host/db_identity'
 
 # Use isolated, committed fixtures because the Python ASGI requests open independent connections.
 class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
@@ -1751,6 +1752,103 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     https!(false)
     token&.destroy!
     user&.destroy!
+  end
+
+  %w[github gitlab bitbucket azure_devops].each do |provider|
+    test "direct Git gateway records and replays #{provider} deliveries and cascades on revocation" do
+      with_git_gateway(provider) do |_admin, connection|
+        push = ['PUSH', @git_delivery, SecureRandom.uuid]
+        event = ['EVENT', @git_delivery, SecureRandom.uuid]
+        requests = "#{@git_target}/change_requests"
+        results = gateway(['GET', @git_index], ['CREATE', @git_index, connection.repository_id],
+                          ['UNSIGNED', @git_delivery, SecureRandom.uuid], push, push, event, event,
+                          ['GET', requests], ['GET', "#{requests}/7/observation"])
+        assert_equal [200, 422, 401, 202, 200, 202, 200, 200, 200], results.map(&:first)
+        assert_equal provider, results.first.last.sole.fetch('provider')
+        assert_equal 'pending', results[-2].last.sole.dig('refresh', 'status')
+        assert_equal 'observed', results.last.last.fetch('status')
+        assert_equal '2026-12-01T10:34:56.123456Z', results.last.last.fetch('event_at')
+        assert_equal 2, connection.deliveries.count
+        delivery = connection.deliveries.find_by!(:sync_status => 'pending')
+        assert_equal ['refs/heads/main', 'b' * 40], [delivery.ref, delivery.after_sha]
+        item = connection.change_request_events.sole
+        assert_equal 7, item.number
+        assert_equal results.last.last.fetch('state'), item.state
+        refresh = GitHostChangeRequestRefreshRequest.find_by!(:git_host_change_request_event_id => item.id)
+        assert_equal Redmine::GitHost::DbIdentity.sha256(connection), refresh.db_identity_sha256
+        assert_equal 204, gateway(['DELETE', @git_target]).sole.first
+        assert_not GitHostConnection.exists?(connection.id)
+        assert_not GitHostDelivery.exists?(:git_host_connection_id => connection.id)
+        assert_not GitHostChangeRequestEvent.exists?(item.id)
+        assert_not GitHostChangeRequestRefreshRequest.exists?(refresh.id)
+        assert connection.repository.reload.git_host_reference_only
+      end
+    end
+  end
+
+  test 'direct Git gateway rolls back partial events and protects retained policy records' do
+    with_git_gateway('github') do |admin, connection|
+      event = ['EVENT', @git_delivery, SecureRandom.uuid]
+      assert_equal 503, gateway(event, :fail_event => true).sole.first
+      assert_empty connection.deliveries.reload
+      assert_empty connection.change_request_events.reload
+      with_settings(:rest_api_enabled => '0') do
+        results = gateway(['GET', @git_index], event, event)
+        assert_equal [401, 202, 200], results.map(&:first)
+      end
+      admin.update_column(:admin, false)
+      assert_equal [403, 403], gateway(['GET', @git_index], ['DELETE', @git_target]).map(&:first)
+      admin.update_column(:admin, true)
+      policy = GitHostPushHeadApplyPolicy.create!(
+        :git_host_connection => connection, :deployment_id => SecureRandom.uuid,
+        :generation => 1, :policy_sha256 => 'a' * 64, :enabled => false
+      )
+      assert_equal 409, gateway(['DELETE', @git_target]).sole.first
+      assert GitHostPushHeadApplyPolicy.exists?(policy.id)
+      assert_equal 1, connection.deliveries.reload.size
+      policy.destroy!
+      assert_equal 204, gateway(['DELETE', @git_target]).sole.first
+    end
+  end
+
+  test 'direct Git gateway requires a current snapshot and persists versioned issue link receipts' do
+    with_git_gateway('github') do |_admin, connection|
+      issue = Issue.generate!(:project => connection.project, :tracker_id => 1)
+      path = "/projects/#{connection.project.identifier}/issues/#{issue.id}/git_host_change_requests"
+      evidence = "#{@git_target}/change_requests/7/reconciliation_evidence"
+      activate = {:active => true, :command_id => SecureRandom.uuid, :connection_id => connection.id,
+                  :expected_version => 0, :number => 7}
+      link = ['POST', path, activate]
+      results = gateway(['EVENT', @git_delivery, SecureRandom.uuid], link)
+      assert_equal [202, 409], results.map(&:first)
+      assert_equal 'snapshot_required', results.last.last.fetch('error')
+      event = connection.change_request_events.sole
+      # The Rails test clock is frozen before the live gateway records the delivery.
+      now = event.latest_signal_at
+      run = connection.provider_snapshot_runs.create!(
+        :repository => connection.repository, :run_id => SecureRandom.uuid, :binding_sha256 => 'a' * 64,
+        :page_sha256 => 'b' * 64, :db_identity_sha256 => Redmine::GitHost::DbIdentity.sha256(connection),
+        :after_number => 0, :has_more => false, :item_count => 1, :recorded_at => now
+      )
+      run.snapshots.create!(
+        :git_host_connection_id => connection.id, :number => 7, :provider_state => 'open', :fetched_at => now,
+        :journal_status => 'observed', :journal_state => 'open', :journal_event_at => event.event_at, :comparison => 'same'
+      )
+      conflict = ['POST', path, activate.merge(:active => false)]
+      remove = ['POST', path, activate.merge(:active => false, :expected_version => 1, :command_id => SecureRandom.uuid)]
+      results = gateway(['GET', evidence], link, link, conflict, ['GET', path], remove, remove)
+      assert_equal [200, 200, 200, 409, 200, 200, 200], results.map(&:first)
+      assert_equal 'observed_match', results.first.last.fetch('evidence_status')
+      assert_equal 'command_conflict', results[3].last.fetch('error')
+      assert_equal 'recent', results[4].last.fetch('links').sole.fetch('observation_status')
+      assert_equal [false, true, false, true], results.values_at(1, 2, 5, 6).map {|item| item.last.fetch('replayed')}
+      assert_equal [[true, 1], [false, 2]], connection.issue_link_commands.order(:id).pluck(:result_active, :result_version)
+      assert_equal [false, 2], connection.issue_links.pluck(:active, :version).sole
+      assert_equal 204, gateway(['DELETE', @git_target]).sole.first
+      assert_empty connection.issue_link_commands.reload
+      assert_empty connection.issue_links.reload
+      assert Issue.exists?(issue.id)
+    end
   end
 
   test 'direct project administration lists active projects and validates status transitions' do
@@ -4852,6 +4950,48 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     Nokogiri::HTML(result.fetch('listing'))
   end
 
+  def with_git_gateway(provider)
+    skip 'Requires a dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    admin = User.generate!(:language => 'en', :admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    @selection_modes = %w[PROJECT]
+    @git_provider = provider
+    @git_secret = case provider
+                  when 'gitlab' then "whsec_#{Base64.strict_encode64(SecureRandom.random_bytes(32))}"
+                  when 'azure_devops' then "fixture:#{SecureRandom.hex(24)}"
+                  else SecureRandom.hex(24)
+                  end
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking repository], :tracker_ids => [1], :is_public => false)
+    repo = Repository::Git.create!(:project => project, :identifier => 'gateway', :url => '/tmp/gateway.git')
+    @git_index = "/projects/#{project.identifier}/git_host_connections"
+    result = gateway(['CREATE', @git_index, repo.id]).sole
+    assert_equal 201, result.first, provider
+    connection = GitHostConnection.find_by!(:id => result.last.fetch('id'), :repository_id => repo.id)
+    assert connection.secret == @git_secret
+    assert repo.reload.git_host_reference_only
+    @git_target = "#{@git_index}/#{connection.id}"
+    @git_delivery = result.last.fetch('delivery_path')
+    yield admin, connection
+  ensure
+    https!(false)
+    if repo
+      GitHostConnection.where(:repository_id => repo.id).each do |item|
+        item.push_head_apply_policy&.destroy!
+        item.destroy!
+      end
+    end
+    project&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  def gateway(*requests, fail_event: false)
+    key = Rails.application.key_generator.generate_key('redmine-git-host-secret-v1', 32)
+    data = {:key => Base64.strict_encode64(key), :requests => requests, :provider => @git_provider, :secret => @git_secret}
+    native([], @headers, :method => 'GIT_HOST', :payload => data, :fail_event => fail_event)
+  end
+
   def with_project_admin
     skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
 
@@ -5097,6 +5237,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
       async def run():
           paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if method == "GIT_HOST":
+              from pathlib import Path
+              sys.path.insert(0, str(Path(sys.argv[1]).parent))
+              from python_tests.git_host_server import requests
+              print(json.dumps(await requests(headers, payload, fail_event)))
+              return
           if any(re.fullmatch(r"/issues/[0-9]+[.]pdf", path) for path in paths):
               import python_core_issue_pdf
               from unittest.mock import Mock

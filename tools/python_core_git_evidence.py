@@ -85,8 +85,8 @@ def binding(db, c):
             return None, False
     bound = _boolean(c["active"]) and _boolean(c["sync_enabled"]) and db.execute("""
         SELECT 1 FROM repositories r WHERE id=? AND project_id=? AND type='Repository::Git'
-        AND git_host_reference_only=1 AND (SELECT count(*) FROM git_host_connections
-        WHERE repository_id=r.id AND active=1 AND sync_enabled=1)=1""",
+        AND git_host_reference_only=TRUE AND (SELECT count(*) FROM git_host_connections
+        WHERE repository_id=r.id AND active=TRUE AND sync_enabled=TRUE)=1""",
         (c["repository_id"], c["project_id"])).fetchone() is not None
     return hashlib.sha256(wire).hexdigest(), bound
 

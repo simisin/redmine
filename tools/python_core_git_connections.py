@@ -9,7 +9,8 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from urllib.parse import parse_qsl
 
-from python_catalog import WriteOperation
+from python_catalog import GIT_PROTECTED, WriteOperation
+from python_core_server import ServerDatabase
 from python_core_auth import authenticated_snapshot
 from python_core_git_events import GUID, ORG, SHA, parse_json, require
 from python_core_git_evidence import Refused, connection, connection_payload, manager
@@ -75,7 +76,7 @@ def _repository(db, pid, rid):
     repo = db.execute("""SELECT git_host_checkpoint_ref,git_host_checkpoint_sha FROM repositories
                          WHERE id=? AND project_id=? AND type='Repository::Git'""", (rid, pid)).fetchone()
     require(repo, 422)
-    require(not db.execute("SELECT 1 FROM git_host_connections WHERE repository_id=? AND sync_enabled=1",
+    require(not db.execute("SELECT 1 FROM git_host_connections WHERE repository_id=? AND sync_enabled=TRUE",
                            (rid,)).fetchone(), 422)
     ref, sha = repo
     if not (ref or "").strip() and not (sha or "").strip():
@@ -116,11 +117,11 @@ def create(database, credential, project, body, media, key, locks):
             if sync:
                 require(caller.admin, 403)
                 _repository(db, pid, rid)
-                db.execute("UPDATE repositories SET git_host_reference_only=1 WHERE id=? AND project_id=?", (rid, pid))
+                db.execute("UPDATE repositories SET git_host_reference_only=TRUE WHERE id=? AND project_id=?", (rid, pid))
             now = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
             cid = db.execute("""INSERT INTO git_host_connections
                 (project_id,provider,public_id,secret_ciphertext,active,sync_enabled,repository_id,provider_instance,
-                 external_repository_id,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?,?,?,?)""",
+                 external_repository_id,created_at,updated_at) VALUES(?,?,?,?,TRUE,?,?,?,?,?,?)""",
                 (pid, provider, secrets.token_hex(24), encrypt_secret(key, secret), sync, rid, host, external, now, now)
             ).lastrowid
             item = connection_payload(connection(db, pid, cid), project)
@@ -141,6 +142,10 @@ def destroy(database, credential, project, cid, locks):
             require((manager(db, caller, project), caller.uid) == (pid, uid), 403)
             require(not c["sync_enabled"] or caller.admin, 403)
             require(connection(db, pid, cid) == c, 409)
+            if isinstance(database, ServerDatabase):
+                for table in GIT_PROTECTED:
+                    if db.execute(f"SELECT 1 FROM {table} WHERE git_host_connection_id=? LIMIT 1", (cid,)).fetchone():
+                        raise Refused(409)
             try:
                 deleted = db.execute("DELETE FROM git_host_connections WHERE project_id=? AND id=?", (pid, cid))
             except sqlite3.IntegrityError as exc:

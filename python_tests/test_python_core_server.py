@@ -24,6 +24,59 @@ ENV = {"REDMINE_PYTHON_CORE_" + k: v for k, v in {
 
 
 class ServerTest(unittest.TestCase):
+    def test_git_gateway_selects_its_own_database_and_requires_a_writer_for_links(self):
+        from git_host_ingress_gateway import native_database
+        from python_core_git_host import GitHostCore
+
+        prefix = "REDMINE_GIT_HOST_NATIVE_"
+        settings = {k.replace("REDMINE_PYTHON_CORE_", prefix): v for k, v in ENV.items() if "_DB_" in k}
+        with patch.dict(os.environ, ENV, clear=True):
+            self.assertIsNone(native_database())
+            with patch.dict(os.environ, {prefix + "SQLITE_DB": "/db"}):
+                self.assertEqual(native_database(), Path("/db"))
+            for key in ("DB_NAME", "DB_UNKNOWN", "DB_WRITER"):
+                with patch.dict(os.environ, {prefix + key: "reader"}), self.assertRaises(ValueError):
+                    native_database()
+            os.environ.update(settings)
+            db = native_database()
+            self.assertEqual(db, server.configured_database())
+            self.assertEqual(db, GitHostCore(db).database)
+            with self.assertRaisesRegex(ValueError, "dedicated server writer"):
+                GitHostCore(db, link_locks=Path("/locks"))
+            with patch.dict(os.environ, {prefix + "SQLITE_DB": "/db"}), self.assertRaises(ValueError):
+                native_database()
+            os.environ[prefix + "DB_WRITER"] = "git_writer"
+            self.assertEqual(native_database().writer, "git_writer")
+
+    def test_git_revoke_requires_every_foreign_key_and_its_delete_rule(self):
+        from python_catalog import GIT_DELETE_KEYS
+
+        for engine, enabled, disabled in (("postgresql", "origin", "replica"), ("mysql", 1, 0)):
+            db = MagicMock(engine=engine)
+            db.execute.return_value.fetchone.return_value = (disabled,)
+            with self.assertRaisesRegex(ValueError, "require foreign keys"):
+                server.check_git_constraints(db, deleting=False, expected=GIT_DELETE_KEYS)
+            db.execute.return_value.fetchone.return_value = (enabled,)
+            db.execute.return_value.__iter__.return_value = list(GIT_DELETE_KEYS)
+            server.check_git_constraints(db, deleting=True, expected=GIT_DELETE_KEYS)
+            for key in GIT_DELETE_KEYS:
+                rule = "CASCADE" if key[-1] == "RESTRICT" else "RESTRICT"
+                db.execute.return_value.__iter__.return_value = list(GIT_DELETE_KEYS - {key}) + [(*key[:-1], rule)]
+                with self.subTest(engine=engine, table=key[0]), self.assertRaisesRegex(ValueError, "Incomplete"):
+                    server.check_git_constraints(db, deleting=True, expected=GIT_DELETE_KEYS)
+
+    @patch.object(server, "_open")
+    def test_git_delivery_exemption_is_limited_to_provider_requests(self, connect):
+        from python_catalog import _snapshot
+
+        config = server.ServerDatabase("postgresql", Path("/private/db"), "redmine", "reader", "writer")
+        for operation in (WriteOperation.CREATE_GIT_CONNECTION, WriteOperation.DELETE_GIT_CONNECTION,
+                          WriteOperation.LINK_GIT_REQUEST, WriteOperation.CREATE_PROJECT):
+            with self.assertRaises(ValueError), _snapshot(config, anonymous=False, record_token_use=False,
+                                                         operation=operation, delivery=True):
+                self.fail("Provider authentication cannot manage a project")
+        connect.assert_not_called()
+
     def test_configuration(self):
         with patch.dict(os.environ, ENV, clear=True):
             db = server.configured_database()

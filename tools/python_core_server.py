@@ -40,8 +40,7 @@ class ServerDatabase:
             raise ValueError("Invalid local database settings")
 
 
-def configured_database() -> Path | ServerDatabase:
-    prefix = "REDMINE_PYTHON_CORE_"
+def configured_database(*, prefix="REDMINE_PYTHON_CORE_") -> Path | ServerDatabase:
     keys = ("DB_ENGINE", "DB_SOCKET", "DB_NAME", "DB_USER")
     writer = os.environ.get(prefix + "DB_WRITER")
     if writer is None and not any(prefix + k in os.environ for k in keys):
@@ -170,7 +169,8 @@ GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_r
                  "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses",
                  "issue_categories", "versions", "issue_relations", "queries", "project_sprints",
                  "wiki_pages", "wiki_contents", "boards", "messages", "news", "comments", "documents",
-                 "custom_fields", "enumerations"}
+                 "custom_fields", "enumerations", "git_host_connections", "git_host_deliveries",
+                 "git_host_change_request_events", "git_host_change_request_issue_links"}
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_PASSWORD",
     "BROWSER_ACCOUNT", "BROWSER_DASHBOARD", "BROWSER_ADD_EMAIL", "BROWSER_TOGGLE_EMAIL", "BROWSER_DELETE_EMAIL",
@@ -192,6 +192,7 @@ SERVER_BROWSER_OPERATIONS = frozenset({
 })
 SERVER_OPERATIONS = {
     *SERVER_BROWSER_OPERATIONS,
+    "CREATE_GIT_CONNECTION", "DELETE_GIT_CONNECTION", "RECEIVE_GIT_DELIVERY", "LINK_GIT_REQUEST",
     "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
     "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
     "CREATE_USER", "UPDATE_USER", "CREATE_USER_FORM", "UPDATE_USER_FORM", "LOCK_USER", "DELETE_USER", "DELIVER_USERS",
@@ -322,6 +323,45 @@ def _begin(db, engine, writing):
 def _expected_migrations():
     root = Path(__file__).resolve().parents[1] / "db" / "migrate"
     return frozenset(int(path.name.split("_", 1)[0]) for path in root.glob("[0-9]*_*.rb"))
+
+
+def check_git_constraints(db, *, deleting, expected):
+    """Check the active session and the keys used for connection revocation."""
+    if db.engine == "postgresql":
+        if db.execute("SELECT current_setting('session_replication_role')").fetchone()[0] != "origin":
+            raise ValueError("Git host writes require foreign keys")
+        query = """
+            SELECT child.relname,src.attname,parent.relname,dst.attname,
+                   CASE fk.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'r' THEN 'RESTRICT' END
+            FROM pg_constraint fk
+            JOIN pg_class child ON child.oid=fk.conrelid
+            JOIN pg_class parent ON parent.oid=fk.confrelid
+            JOIN pg_attribute src ON src.attrelid=child.oid AND src.attnum=fk.conkey[1]
+            JOIN pg_attribute dst ON dst.attrelid=parent.oid AND dst.attnum=fk.confkey[1]
+            WHERE fk.contype='f' AND fk.convalidated AND cardinality(fk.conkey)=1
+              AND child.relnamespace='public'::regnamespace AND parent.relnamespace='public'::regnamespace
+              AND parent.relname IN ('git_host_connections','git_host_change_request_discovery_runs')
+              AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgconstraint=fk.oid AND t.tgrelid=fk.confrelid
+                          AND (t.tgtype & 8)<>0 AND t.tgenabled IN ('O','A'))
+        """
+    else:
+        if db.execute("SELECT @@SESSION.foreign_key_checks").fetchone()[0] != 1:
+            raise ValueError("Git host writes require foreign keys")
+        query = """
+            SELECT k.TABLE_NAME,k.COLUMN_NAME,k.REFERENCED_TABLE_NAME,k.REFERENCED_COLUMN_NAME,r.DELETE_RULE
+            FROM information_schema.KEY_COLUMN_USAGE k
+            JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+              ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME
+              AND r.TABLE_NAME=k.TABLE_NAME
+            WHERE k.TABLE_SCHEMA=DATABASE() AND k.REFERENCED_TABLE_SCHEMA=DATABASE()
+              AND k.REFERENCED_TABLE_NAME IN ('git_host_connections','git_host_change_request_discovery_runs')
+              AND k.ORDINAL_POSITION=1 AND NOT EXISTS (
+                  SELECT 1 FROM information_schema.KEY_COLUMN_USAGE other
+                  WHERE other.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND other.TABLE_NAME=k.TABLE_NAME
+                    AND other.CONSTRAINT_NAME=k.CONSTRAINT_NAME AND other.ORDINAL_POSITION>1)
+        """
+    if deleting and not expected.issubset(set(db.execute(query))):
+        raise ValueError("Incomplete Git host schema")
 
 
 def _check_schema(reader):

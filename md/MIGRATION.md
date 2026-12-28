@@ -4309,8 +4309,9 @@ PostgreSQL, and MySQL before widening the retry workflow.
 
 ### Native Git host journal and issue links
 
-The direct TLS gateway can run the Python core for Git host reads on plugin-free SQLite.
-Use the same local database as Puma. Set `REDMINE_GIT_HOST_NATIVE_SQLITE_DB` to its absolute
+The direct TLS gateway supports native Git host reads on plugin-free SQLite,
+PostgreSQL and MySQL. For [server databases](#postgresql-and-mysql-gateway-configuration), use the dedicated variables below.
+For SQLite, use the same local database as Puma. Set `REDMINE_GIT_HOST_NATIVE_SQLITE_DB` to its absolute
 path in the gateway and leave the legacy connections index owner off. This enables the
 connection list, the latest 100 signed change-request events with refresh results,
 the observation for a request number, and issue link listings. Set
@@ -4332,10 +4333,47 @@ reads alone, link commands still use the signed Rails path. Webhook deliveries a
 connection changes stay on Rails unless standalone mode is selected. Native failures never
 replay a request to Rails. Stop the gateway before switching databases or adding plugins.
 
+#### PostgreSQL and MySQL gateway configuration
+
+Use a disposable, fully migrated server copy without plugins. Install the
+[server drivers](#direct-postgresql-and-mysql-reads). Choose one native
+database per gateway. Leave `REDMINE_GIT_HOST_NATIVE_SQLITE_DB` unset on
+server installations. The gateway uses its own environment variables.
+
+| Variable | Value |
+| --- | --- |
+| `REDMINE_GIT_HOST_NATIVE_DB_ENGINE` | `postgresql` or `mysql` |
+| `REDMINE_GIT_HOST_NATIVE_DB_SOCKET` | Absolute local socket directory for PostgreSQL or socket file for MySQL |
+| `REDMINE_GIT_HOST_NATIVE_DB_NAME` | Migrated database name |
+| `REDMINE_GIT_HOST_NATIVE_DB_USER` | Reader with SELECT access and API token timestamp updates |
+| `REDMINE_GIT_HOST_NATIVE_DB_WRITER` | Separate account for native link writes or standalone mode |
+
+Give the writer read access, API token timestamp updates and the operations
+required by the enabled routes. Link commands use `LINK_GIT_REQUEST`.
+Standalone mode also needs `CREATE_GIT_CONNECTION`, `DELETE_GIT_CONNECTION`
+and `RECEIVE_GIT_DELIVERY`. See `tools/python_catalog.py` for the tables
+and columns. Grant sequence usage for inserts on PostgreSQL. Keep all
+foreign keys enabled. Revocation checks the connection and discovery
+constraints before deletion. Retained policies, applications, audits or
+recovery records block revocation.
+
+Use the TLS, lock and key settings below. For mixed operation, configure
+Puma for the same database and shared repository locks. Stop writers
+before switching modes. Test the gateway with the server integration
+suite using `-i /direct_Git_gateway/`. Check signed deliveries, replay,
+journal and issue links, then verify revocation against a disposable
+repository. A busy writer can return 503. Retry the original delivery
+or command with the same identifier. To revert, stop the gateway, remove
+the native settings, restore the signed Puma configuration and restart.
+
+The server gateway accepts pushes and queues refreshes. It does not run
+provider polling or mirror imports. Keep compatible Rails workers for
+those jobs until the standalone workers support server databases.
+
 #### Standalone Git host gateway
 
 Set `REDMINE_GIT_HOST_NATIVE_ONLY=1` to serve all nine operations in
-`tools/git_host_ingress_gateway.py` without Puma. Use the fully migrated plugin-free SQLite
+`tools/git_host_ingress_gateway.py` without Puma. Use the fully migrated plugin-free
 schema, native database, repository lock directory and direct TLS settings above.
 Keep the legacy index owner off and native link writes enabled. Historical evidence
 still requires its own switch. The Puma socket and shared transport key are unused.
@@ -4357,7 +4395,7 @@ The gateway verifies the original bytes again inside the write transaction, queu
 eligible pushes and records pull or merge request events with their refresh requests.
 It accepts one receipt per replay key and stores no raw request body. Existing workers
 still perform mirror updates and provider polling. Keep the signed Rails path for
-plugins or databases other than SQLite.
+plugins and unsupported databases.
 
 #### Standalone change request workers
 

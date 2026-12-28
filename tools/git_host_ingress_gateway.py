@@ -21,6 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from python_core_server import ServerDatabase, configured_database
 from python_git_host_connections_index_shadow import (
     GitHostConnectionsIndexShadowUnavailable,
     git_host_connections_index_certified_json,
@@ -110,6 +111,18 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
+def native_database() -> Path | ServerDatabase | None:
+    """Select the gateway database independently from the main Python service."""
+    prefix = "REDMINE_GIT_HOST_NATIVE_"
+    keys = {name.removeprefix(prefix) for name in os.environ if name.startswith(prefix + "DB_")}
+    if keys:
+        if keys - {"DB_ENGINE", "DB_SOCKET", "DB_NAME", "DB_USER", "DB_WRITER"}:
+            raise ValueError("Unknown native Git host database setting")
+        return configured_database(prefix=prefix)
+    path = os.environ.get(prefix + "SQLITE_DB")
+    return Path(path) if path else None
+
+
 class GitHostIngressGateway:
     def __init__(
         self,
@@ -118,7 +131,7 @@ class GitHostIngressGateway:
         puma_socket: Path | None,
         public_host: str,
         forwarder: Callable | None = None,
-        native_database: Path | None = None,
+        native_database: Path | ServerDatabase | None = None,
         native_secret_key: bytes | None = None,
         native_reconciliation: bool = False,
         native_link_locks: Path | None = None,
@@ -543,6 +556,8 @@ def main() -> None:
             "REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER_TOKEN shared with Rails, and\n"
             "REDMINE_GIT_HOST_CONNECTIONS_INDEX_SQLITE_DB set to a private absolute SQLite path.\n"
             "For plugin-free local SQLite, REDMINE_GIT_HOST_NATIVE_SQLITE_DB selects the native reads instead.\n"
+            "For PostgreSQL or MySQL set REDMINE_GIT_HOST_NATIVE_DB_ENGINE, _SOCKET, _NAME and _USER\n"
+            "under the same DB prefix. Native writes require REDMINE_GIT_HOST_NATIVE_DB_WRITER.\n"
             "Enable native link writes only with REDMINE_GIT_HOST_NATIVE_LINK_WRITES=1 and the same\n"
             "REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR as Puma. See md/MIGRATION.md for deployment limits.\n"
             "For standalone operation set REDMINE_GIT_HOST_NATIVE_ONLY=1 and REDMINE_GIT_HOST_SECRET_KEY_FILE\n"
@@ -576,14 +591,14 @@ def main() -> None:
         raise ValueError("Git host gateway TLS or listener configuration is invalid")
     require_private_file(private_key)
 
-    database = os.environ.get("REDMINE_GIT_HOST_NATIVE_SQLITE_DB")
+    database = native_database()
     locks = os.environ.get("REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR")
     writes = os.environ.get("REDMINE_GIT_HOST_NATIVE_LINK_WRITES", "1" if standalone else "0")
     if writes not in {"0", "1"} or writes == "1" and not locks:
         raise ValueError("Native issue link writes require an explicit repository lock directory")
     application = GitHostIngressGateway(
         key=key, puma_socket=puma_socket, public_host=host,
-        native_database=Path(database) if database else None, native_secret_key=secret_key,
+        native_database=database, native_secret_key=secret_key,
         native_reconciliation=bool(database) and os.environ.get("REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE") == "1",
         native_link_locks=Path(locks) if writes == "1" else None,
         connections_index_database=Path(owner_database) if owner_database else None,

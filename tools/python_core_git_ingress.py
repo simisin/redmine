@@ -89,7 +89,7 @@ def _find(db, project, public):
     row = db.execute("""SELECT c.id,c.project_id,c.public_id,c.provider,c.provider_instance,c.external_repository_id,
             c.repository_id,c.active,c.sync_enabled,c.created_at,c.secret_ciphertext
         FROM git_host_connections c JOIN projects p ON p.id=c.project_id
-        WHERE p.identifier=? AND p.status=1 AND c.public_id=? AND c.active=1
+        WHERE p.identifier=? AND p.status=1 AND c.public_id=? AND c.active=TRUE
         AND EXISTS (SELECT 1 FROM enabled_modules WHERE project_id=p.id AND name='repository')""",
                      (project, public)).fetchone()
     return row
