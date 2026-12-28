@@ -1803,17 +1803,19 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       update = {'revision' => form_revision("#{path}/edit"), 'custom_field[multiple]' => '0', 'custom_field[visible]' => '1'}
       rule = WorkflowPermission.create!(:tracker_id => 1, :role_id => 2, :old_status_id => 1,
                                         :field_name => field.id.to_s, :rule => 'required')
-      [[1, '01'], [2, 'East'], [1, 'West']].each do |id, value|
-        CustomValue.create!(:customized => Issue.find(id), :custom_field => field, :value => value)
+      # A principal sharing an issue ID must keep its own value.
+      [[Issue, 1, '01'], [Issue, 2, 'East'], [User, 1, 'East'], [Issue, 1, 'West']].each do |owner, id, value|
+        CustomValue.create!(:customized => owner.find(id), :custom_field => field, :value => value)
       end
       assert_save 409, 'PATCH', path, update
       update['revision'] = form_revision("#{path}/edit")
       assert_save 422, 'PATCH', path, update
-      assert_equal 3, field.custom_values.count
+      assert_equal 4, field.custom_values.count
       assert_save 302, 'PATCH', path, update.merge('confirm' => '1')
       assert_not field.reload.multiple?
       assert_empty field.role_ids
-      assert_equal [[1, 'West'], [2, 'East']], field.custom_values.order(:customized_id).pluck(:customized_id, :value)
+      assert_equal [['Issue', 1, 'West'], ['Issue', 2, 'East'], ['Principal', 1, 'East']],
+                   field.custom_values.order(:customized_type, :customized_id).pluck(:customized_type, :customized_id, :value)
       assert_save 302, 'DELETE', path, 'revision' => form_revision("#{path}/edit"), 'confirm' => '1'
       assert_not CustomField.exists?(field.id)
       assert_not WorkflowPermission.exists?(rule.id)
@@ -1890,6 +1892,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     with_field_admin do
       project = Project.generate!(:enabled_module_names => %w[time_tracking])
       other = Project.generate!(:enabled_module_names => %w[time_tracking])
+      sibling = TimeEntryActivity.create!(:name => 'Review')
+      sibling_child = TimeEntryActivity.create!(:name => 'Review', :project => other, :parent => sibling)
       shared = TimeEntryActivity.create!(:name => 'Testing')
       hidden = TimeEntryActivityCustomField.generate!(:visible => false, :field_format => 'string')
       CustomValue.create!(:customized => shared, :custom_field => hidden, :value => 'Private detail')
@@ -1923,6 +1927,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       assert_save 302, 'PATCH', url, 'revision' => form_revision("#{url}/edit"),
                   'enumeration[name]' => 'Quality', 'enumeration[position]' => '1'
       assert_equal ['Quality', 1], [child.reload.name, child.position]
+      # The sibling moves down, and its override must follow it rather than the edited activity.
+      assert_equal sibling.position + 1, sibling.reload.position
+      assert_equal sibling.position, sibling_child.reload.position
       @headers = member_headers
       role.update_column(:default_time_entry_activity_id, child.id)
       reset = {'revision' => form_revision(page), 'confirm' => '1'}
@@ -1940,6 +1947,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       other&.reload&.destroy!
       hidden&.destroy!
       shared&.reload&.destroy!
+      sibling&.reload&.destroy!
       role&.destroy!
       member&.destroy!
     end
