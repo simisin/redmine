@@ -47,9 +47,11 @@ class ServerTest(unittest.TestCase):
                 PythonCore(target, "redmine.example", browser_mode="local", browser_project_mode="read",
                            browser_project_file_mode="read")
             for feature in ("news", "document", "forum"):
-                with self.assertRaisesRegex(ValueError, "Unsupported server browser project feature"):
+                with self.assertRaisesRegex(ValueError, "requires browser projects"):
+                    PythonCore(target, "redmine.example", browser_mode="local", **{f"browser_{feature}_mode": "read"})
+                with self.assertRaisesRegex(ValueError, "attachment storage"):
                     PythonCore(target, "redmine.example", browser_mode="local", browser_project_mode="read",
-                               **{f"browser_{feature}_mode": "read"})
+                               **{f"browser_{feature}_mode": "edit+files"})
             with self.assertRaisesRegex(ValueError, "local browser authentication"):
                 PythonCore(target, "redmine.example", browser_issue_mode="read")
             local = {"browser_mode": "local", "browser_project_mode": "read"}
@@ -76,8 +78,9 @@ class ServerTest(unittest.TestCase):
             for key in ("account_write_mode", "account_email_mode"):
                 with self.assertRaisesRegex(ValueError, "dedicated writer"):
                     PythonCore(db, "redmine.example", account_mode="oauth+api-key", **{key: "api-key"})
-            transfers = ("download_mode", "file_write_mode", "attachment_write_mode")
-            for key in (*transfers, "time_entry_write_mode", "membership_write_mode", "group_write_mode",
+            transfers = ("download_mode", "file_write_mode", "attachment_write_mode", "document_attachment_mode")
+            for key in (*transfers, "forum_write_mode", "news_write_mode", "news_comment_mode", "document_write_mode",
+                        "time_entry_write_mode", "membership_write_mode", "group_write_mode",
                         "user_write_mode", "user_delete_mode", "role_write_mode", "workflow_write_mode", "watcher_mode"):
                 with self.assertRaisesRegex(ValueError, "dedicated writer"):
                     PythonCore(db, "redmine.example", **{key: "oauth"})
@@ -738,7 +741,7 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="https://redmine.example") as client:
                     for suffix in ("?tab=issues&tab=info", "?tab=members&tab=members", "?tab=activities",
-                                   "?tab=boards", "?tab=versions&tab=members", "/activities"):
+                                   "?tab=boards&tab=members", "?tab=versions&tab=members", "/activities"):
                         result = await client.get(settings + suffix, headers=key)
                         self.assertEqual(result.status_code, 404, suffix)
                     for suffix in ("?tab=versions", "?tab=categories", "/versions", "/categories"):
@@ -853,6 +856,30 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.get(repo, headers={**key, "Cookie": "foreign=1"})).status_code, 403)
                 self.assertEqual((await client.post(link + ".json", headers=key)).status_code, 404)
                 self.assertEqual((await client.get("/search")).status_code, 404)
+            connect.assert_not_called()
+
+    async def test_server_content_modes_separate_header_and_browser_routes(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db"), "redmine", "reader", "writer")
+        local = PythonCore(config, "redmine.example", browser_mode="local", browser_project_mode="read",
+                           browser_news_mode="edit", browser_document_mode="edit", browser_forum_mode="edit")
+        api = PythonCore(config, "redmine.example", news_mode="oauth", forum_mode="oauth", document_mode="oauth")
+        key = {"X-Redmine-API-Key": "unused"}
+        paths = ("/news/1", "/projects/demo/news", "/documents/1", "/projects/demo/documents",
+                 "/projects/demo/boards", "/projects/demo/settings?tab=boards", "/boards/1/topics/1")
+        with patch.object(server, "_open") as connect:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=local), base_url="https://redmine.example") as client:
+                for path in paths:
+                    self.assertEqual((await client.get("http://redmine.example" + path)).status_code, 403, path)
+                    self.assertEqual((await client.get(path, headers=key)).status_code, 404, path)
+                    self.assertEqual((await client.delete(path)).status_code, 405, path)
+                for path in ("/news/1/comments", "/documents/1/add_attachment"):
+                    self.assertEqual((await client.post(path, data={"x": "1"})).status_code, 404)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="https://redmine.example") as client:
+                for path in paths:
+                    self.assertEqual((await client.get(path)).status_code, 401, path)
+                    self.assertEqual((await client.get(path, headers=key)).status_code, 403, path)
+                for path in ("/news/1.json", "/documents/1.xml"):
+                    self.assertEqual((await client.delete(path, headers=key)).status_code, 405)
             connect.assert_not_called()
 
     async def test_server_wiki_methods_and_authentication_are_separate(self):

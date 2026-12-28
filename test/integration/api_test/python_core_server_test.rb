@@ -2930,6 +2930,257 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct content browser edits public news and checks stale comments and reactions' do
+    with_project_browser('NEWS_MODE' => 'edit', 'CONTENT_REACTION_MODE' => 'edit') do |user, project, base|
+      project.update_column(:is_public, true)
+      list = "#{base}/news"
+      data = browser_fields("#{list}/new", list).merge(
+        'news[title]' => 'Launch', 'news[description]' => 'Published', 'news[summary]' => 'Today'
+      )
+      browse(list, data, :origin => 'https://other.example', :status => 403)
+      assert_empty project.news
+      browse(list, data, :status => 302)
+      article = project.news.reload.sole
+      assert_equal user, article.author
+      assert article.watched_by?(user)
+      path = "/news/#{article.id}"
+      comment = "#{path}/comments?form=1"
+      reply = browser_fields(path, comment).merge('comment[comments]' => 'Confirmed')
+      browse(comment, reply, :status => 302, :location => path)
+      browse(comment, reply, :status => 409)
+      assert_equal 1, article.reload.comments_count
+      reaction = "#{path}/comments/#{article.comments.sole.id}/reaction"
+      browse(reaction, browser_fields(reaction), :status => 302)
+      assert Reaction.exists?(:reactable => article.comments.sole, :user => user)
+      data = browser_fields("#{path}/edit", path).merge('news[title]' => 'Release')
+      browse(path, data, :status => 302)
+      assert_equal 'Release', article.reload.title
+      assert_includes browse('/news.atom', :raw => true), 'Release'
+      cookie = @browser_cookie
+      @browser_cookie = nil
+      assert_includes browse(path).text, 'Confirmed'
+      assert_includes browse(list).text, 'Release'
+      @browser_cookie = cookie
+      fields = browser_fields(path, comment).merge('comment[comments]' => 'Denied')
+      project.disable_module!(:news)
+      browse(comment, fields, :status => 403)
+      assert_equal 1, article.reload.comments_count
+    end
+  end
+
+  test 'direct content browser manages document fields and bound files' do
+    skip 'Requires bound storage' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+    @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    modes = {'PROJECT_MODE' => 'read', 'DOCUMENT_MODE' => 'edit+files'}
+    with_browser_workspace('/projects', %w[documents], modes) do |_user, project|
+      list = "/projects/#{project.identifier}/documents"
+      data = browser_fields("#{list}/new", list).merge(
+        'document[title]' => 'Guide', 'document[category_id]' => '1', 'document[description]' => 'Instructions'
+      )
+      browse(list, data, :status => 302)
+      doc = project.documents.reload.sole
+      assert_includes browse(list).text, 'Guide'
+      path = "/documents/#{doc.id}"
+      data = browser_fields("#{path}/edit", path).merge('document[title]' => 'Manual', 'document[category_id]' => '2')
+      browse(path, data, :status => 302)
+      assert_equal ['Manual', 2], [doc.reload.title, doc.category_id]
+      upload = "#{path}/add_attachment?form=1"
+      data = browser_fields(path, upload).merge('batch' => [['guide.txt', 'Contents']])
+      browse(upload, data, :status => 302)
+      file = doc.attachments.reload.sole
+      assert_equal 'Contents', File.binread(stored_path(file))
+      assert_includes browse(path).text, 'guide.txt'
+      data = browser_fields(path, path, 'delete').merge('confirm' => '1')
+      @browser_modes['DOCUMENT_MODE'] = 'edit'
+      browse(path, data, :status => 403)
+      @browser_modes['DOCUMENT_MODE'] = 'edit+files'
+      browse(path, data, :status => 302)
+      assert_not Document.exists?(doc.id)
+      assert_not File.exist?(stored_path(file))
+    end
+  end
+
+  test 'direct content browser keeps forum counters and watches consistent across moves and deletion' do
+    modes = {'PROJECT_MODE' => 'read', 'FORUM_MODE' => 'edit', 'CONTENT_REACTION_MODE' => 'edit'}
+    with_browser_workspace('/projects', %w[boards], modes) do |user, project|
+      list = "/projects/#{project.identifier}/boards"
+      %w[General Planning].each do |name|
+        form = browser_fields("#{list}/new", list).merge('board[name]' => name, 'board[description]' => 'Team')
+        browse(list, form, :status => 302)
+      end
+      source, target = project.boards.reload.order(:id).to_a
+      assert_includes browse("/projects/#{project.identifier}/settings?tab=boards").text, 'Planning'
+      board = "#{list}/#{source.id}"
+      browse("#{board}/watch", browser_fields(board, "#{board}/watch").merge('watch' => '1'), :status => 302)
+      assert source.watched_by?(user)
+      create = "/boards/#{source.id}/topics/new"
+      attrs = {'message[subject]' => 'Agenda', 'message[content]' => 'Draft', 'message[sticky]' => '1'}
+      browse(create, browser_fields(create).merge(attrs), :status => 302)
+      topic = source.messages.reload.sole
+      assert topic.watched_by?(user)
+      assert_equal 1, topic.sticky
+      path = "/boards/#{source.id}/topics/#{topic.id}"
+      replies = "#{path}/replies"
+      form = browser_fields(path, replies).merge('reply[subject]' => 'Details', 'reply[content]' => 'Review')
+      browse(replies, form, :status => 302)
+      browse(replies, form, :status => 409)
+      reply = topic.reload.last_reply
+      assert_equal [1, 2, reply.id], [source.reload.topics_count, source.messages_count, source.last_message_id]
+      assert_equal 1, topic.replies_count
+      reaction = "#{path}/reaction"
+      browse(reaction, browser_fields(reaction), :status => 302)
+      edit = "#{path}/edit"
+      attrs['message[board_id]'] = target.id.to_s
+      attrs['message[locked]'] = '1'
+      browse(edit, browser_fields(edit).merge(attrs), :status => 302)
+      assert_equal [0, 0, nil], [source.reload.topics_count, source.messages_count, source.last_message_id]
+      assert_equal [1, 2, reply.id], [target.reload.topics_count, target.messages_count, target.last_message_id]
+      assert_equal target.id, reply.reload.board_id
+      assert topic.reload.locked?
+      path = "/boards/#{target.id}/topics/#{topic.id}"
+      assert_nil browse(path).at_css("form[action='#{path}/replies']")
+      destroy = "#{path}/destroy"
+      browse(destroy, browser_fields(path, destroy).merge('confirm' => '1'), :status => 302)
+      assert_equal [0, 0, nil], [target.reload.topics_count, target.messages_count, target.last_message_id]
+      assert_not Message.exists?(reply.id)
+      assert_not Reaction.exists?(:reactable => topic)
+    end
+  end
+
+  test 'direct content API manages news comments and document fields with staged attachments' do
+    enable_files
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[news documents])
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    @selection_modes = %w[NEWS NEWS_WRITE NEWS_COMMENT DOCUMENT DOCUMENT_WRITE DOCUMENT_ATTACHMENT]
+    base = "/projects/#{project.id}"
+    assert_save 204, 'POST', "#{base}/news.json", :news => {:title => 'News', :description => 'Body'}
+    article = project.news.reload.sole
+    path = "/news/#{article.id}"
+    assert_save 204, 'PATCH', "#{path}.json", :news => {:summary => 'Changed'}
+    assert_save 302, 'POST', "#{path}/comments", :comment => {:comments => 'Read'}
+    assert_equal ['Changed', 1], [article.reload.summary, article.comments_count]
+    assert_save 302, 'DELETE', "#{path}/comments/#{article.comments.sole.id}"
+    assert_equal 0, article.reload.comments_count
+    assert_save 204, 'DELETE', "#{path}.xml"
+    assert_empty project.news.reload
+
+    field = DocumentCustomField.create!(:name => 'Audience', :field_format => 'string')
+    attrs = {:title => 'Guide', :category_id => 2, :custom_fields => [{:id => field.id, :value => 'Reviewers'}]}
+    assert_save 201, 'POST', "#{base}/documents.json", :document => attrs
+    doc = project.documents.reload.sole
+    assert_equal 'Reviewers', doc.custom_field_value(field)
+    path = "/documents/#{doc.id}"
+    file = stage_file(user, 'review.txt', 'For review')
+    uploads = {:attachments => {'1' => {:token => file.token, :filename => file.filename}}}
+    assert_save 302, 'POST', "#{path}/add_attachment", uploads
+    assert_equal doc, file.reload.container
+    assert_save 400, 'POST', "#{path}/add_attachment", uploads
+    assert_save 204, 'PATCH', "#{path}.json", :document => {:title => 'Reviewed'}
+    assert_equal 'Reviewed', doc.reload.title
+    assert_save 204, 'DELETE', "#{path}.json"
+    assert_not File.exist?(stored_path(file))
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    field&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct content notices and webhooks roll back and recheck recipient permissions' do
+    skip 'Requires a separate worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    enable_files
+    user = User.generate!(:language => 'en', :admin => true, :mail_notification => 'none')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    project = Project.generate!(:enabled_module_names => %w[news documents], :is_public => false)
+    role = Role.generate!(:permissions => [:view_news, :view_documents, :use_webhooks])
+    User.add_to_project(reader, project, role)
+    hook = Webhook.new(:user => reader, :events => %w[news.created], :active => true, :url => 'https://receiver.example/news')
+    hook.save!(:validate => false)
+    hook.projects << project
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    @selection_modes = %w[NEWS NEWS_WRITE NEWS_COMMENT DOCUMENT DOCUMENT_WRITE DOCUMENT_ATTACHMENT]
+    path = "/projects/#{project.id}/news.json"
+    data = {:news => {:title => 'Update', :description => 'Launch'}}
+    with_settings(:notified_events => %w[news_added news_comment_added document_added],
+                  :protocol => 'https', :host_name => 'redmine.example', :webhooks_enabled => '1') do
+      result = native([path], @headers, :fail_event => true, :method => 'POST', :payload => data)
+      assert_equal 503, result.first['status']
+      assert_empty project.news.reload
+      assert_equal 0, queued('python_content_notifications', 'project_id', project.id, reader.id)
+      assert_save 204, 'POST', path, data
+      assert_equal 1, queued('python_content_notifications', 'project_id', project.id, reader.id)
+      assert_equal [true, 'sent', 1, 1], native([], {}, :method => 'CONTENT_EVENTS')
+      article = project.news.reload.sole
+      assert_save 302, 'POST', "/news/#{article.id}/comments", :comment => {:comments => 'Read'}
+      assert_equal [true, 'empty', 1, 0], native([], {}, :method => 'CONTENT_EVENTS')
+      assert_save 201, 'POST', "/projects/#{project.id}/documents.json", :document => {:title => 'Guide', :category_id => 1}
+      assert_equal [true, 'empty', 1, 0], native([], {}, :method => 'CONTENT_EVENTS')
+      doc = project.documents.reload.sole
+      file = stage_file(user, 'review.txt', 'Read this')
+      uploads = {:attachments => {'1' => {:token => file.token, :filename => file.filename}}}
+      assert_save 302, 'POST', "/documents/#{doc.id}/add_attachment", uploads
+      assert_equal [true, 'empty', 1, 0], native([], {}, :method => 'CONTENT_EVENTS')
+      assert_save 204, 'DELETE', "/documents/#{doc.id}.json"
+      assert_not File.exist?(stored_path(file))
+      assert_save 204, 'POST', path, data
+      project.members.find_by!(:user_id => reader.id).destroy!
+      assert_equal [false, 'skipped', 0, 0], native([], {}, :method => 'CONTENT_EVENTS')
+      assert_equal 0, queued('python_content_notifications', 'project_id', project.id, reader.id)
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
+
+  test 'direct content forum delivery checks watchers and file access' do
+    skip 'Requires a separate worker and storage' unless ENV['REDMINE_SERVER_TEST_WORKER'] && ENV['REDMINE_SERVER_TEST_FILES']
+
+    @browser_files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    modes = {'PROJECT_MODE' => 'read', 'FORUM_MODE' => 'edit+files'}
+    with_browser_workspace('/projects', %w[boards], modes) do |actor, project|
+      actor.update_column(:mail_notification, 'none')
+      project.update_column(:is_public, false)
+      reader = User.generate!(:language => 'en', :mail_notification => 'all')
+      role = Role.generate!(:permissions => [:view_messages])
+      User.add_to_project(reader, project, role)
+      board = project.boards.create!(:name => 'Release', :description => 'Status')
+      path = "/boards/#{board.id}/topics/new"
+      with_settings(:notified_events => %w[message_posted], :protocol => 'https', :host_name => 'redmine.example') do
+        data = browser_fields(path).merge('message[subject]' => 'Agenda', 'message[content]' => 'Draft',
+                                          'batch' => [['agenda.txt', 'Draft']])
+        browse(path, data, :status => 302)
+        topic = board.messages.reload.sole
+        file = topic.attachments.sole
+        assert_equal 'Draft', File.binread(stored_path(file))
+        assert_equal 1, queued('python_forum_notifications', 'record_id', topic.id, reader.id)
+        with_settings(:rest_api_enabled => '1') do
+          assert_equal [true, 'empty', 1, 0], native([], {}, :method => 'FORUM_EVENTS')
+        end
+        path = "/boards/#{board.id}/topics/#{topic.id}"
+        replies = "#{path}/replies"
+        form = browser_fields(path, replies).merge('reply[subject]' => 'Update', 'reply[content]' => 'Ready')
+        browse(replies, form, :status => 302)
+        project.members.find_by!(:user_id => reader.id).destroy!
+        with_settings(:rest_api_enabled => '1') do
+          assert_equal [false, 'empty', 0, 0], native([], {}, :method => 'FORUM_EVENTS')
+        end
+        destroy = "#{path}/destroy"
+        browse(destroy, browser_fields(path, destroy).merge('confirm' => '1'), :status => 302)
+        assert_not File.exist?(stored_path(file))
+      end
+    ensure
+      reader&.destroy!
+      role&.destroy!
+    end
+  end
+
   test 'direct browser Wiki reads Rails revisions and restores compressed server edits' do
     with_project_browser('WIKI_MODE' => 'edit', 'WIKI_ADMIN_MODE' => 'manage', 'SEARCH_MODE' => 'read') do |user, project, base|
       with_settings(:wiki_compression => 'gzip', :text_formatting => 'common_mark') do
@@ -4437,7 +4688,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         settings["REDMINE_PYTHON_CORE_#{mode}_MODE"] = 'oauth+api-key'
       end
     end
-    if method.start_with?('PROJECT_') || %w[USER_MAIL WIKI_EVENTS].include?(method)
+    if method.start_with?('PROJECT_') || %w[USER_MAIL WIKI_EVENTS CONTENT_EVENTS FORUM_EVENTS].include?(method)
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WORKER')
     end
     output, error, status = Open3.capture3(
@@ -4468,7 +4719,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
               def interrupt(self, sql, args=()):
                   if sql.lstrip().startswith(("INSERT INTO project_sprint_events", "UPDATE imports SET settings=",
-                                              "INSERT INTO python_file_notifications", "INSERT INTO python_wiki_notifications")):
+                                              "INSERT INTO python_file_notifications", "INSERT INTO python_wiki_notifications",
+                                              "INSERT INTO python_content_notifications", "INSERT INTO python_forum_notifications")):
                       raise ValueError("Simulated write failure")
                   return execute(self, sql, args)
 
@@ -4527,14 +4779,20 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               from python_core_storage import clean_one
               print(json.dumps([clean_one(app.database, app.files) for _ in range(2)]))
               return
-          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL", "DELETE_EVENTS", "WIKI_EVENTS"):
+          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL", "DELETE_EVENTS", "WIKI_EVENTS",
+                        "CONTENT_EVENTS", "FORUM_EVENTS"):
               from unittest.mock import patch
               from python_core_issue_mail import queue, updates
               from python_core_webhooks import deliver_next
               with patch("smtplib.SMTP") as relay, patch("python_core_webhook_http.post", return_value="sent") as post:
-                  if method == "WIKI_EVENTS":
-                      from python_core_wiki_mail import queue as wiki
-                      notice = wiki.deliver_next(app.database, 1234)
+                  if method in ("WIKI_EVENTS", "CONTENT_EVENTS", "FORUM_EVENTS"):
+                      if method == "WIKI_EVENTS":
+                          from python_core_wiki_mail import queue as notices
+                      elif method == "CONTENT_EVENTS":
+                          from python_core_content_mail import queue as notices
+                      else:
+                          from python_core_forum_mail import queue as notices
+                      notice = notices.deliver_next(app.database, 1234)
                       hook = deliver_next(app.database, None)
                       print(json.dumps([notice, hook, relay.return_value.send_message.call_count, post.call_count]))
                       return

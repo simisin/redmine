@@ -677,9 +677,53 @@ disable these switches together, restart and drain pending deliveries.
 Enable [search and Git history](#direct-search-and-git-history) separately.
 Enable [project and release files](#direct-project-and-release-files)
 only after binding storage. Enable the [Wiki](#direct-wiki) independently.
-Keep browser news, documents, forums and project lifecycle administration
-on Rails. Existing activity events
-can appear without enabling the corresponding editor.
+Enable [news, documents and forums](#direct-news-documents-and-forums)
+separately. Keep browser project lifecycle administration on Rails.
+Existing activity events can appear without enabling the corresponding editor.
+
+## Direct news, documents and forums
+
+On a disposable, plugin-free PostgreSQL or MySQL copy, configure
+[local project sessions](#direct-browser-projects) and the
+[renderer](#wiki-navigation-and-exports). Before enabling edits, rerun
+the offline queue initializer to create `python_content_notifications`
+and `python_forum_notifications`. Grant read access to these tables to
+the application and delivery roles. Include the existing webhook queue
+for news. Use the operation grants in `tools/python_catalog.py` and grant
+sequence usage for PostgreSQL inserts.
+
+Follow [browser content settings](#browser-news-documents-and-forums).
+Use the `REDMINE_PYTHON_CORE_` prefix for each switch. Local sessions
+can work with REST disabled. Header clients require REST and separate
+read and write modes. Keep unneeded switches off.
+
+| Area | Header modes | Writer operations |
+| --- | --- | --- |
+| News | `NEWS_MODE`, `NEWS_WRITE_MODE`, `NEWS_COMMENT_MODE` | `CREATE_NEWS`, `UPDATE_NEWS`, `DELETE_NEWS`, `CREATE_NEWS_COMMENT`, `DELETE_NEWS_COMMENT` |
+| Documents | `DOCUMENT_MODE`, `DOCUMENT_WRITE_MODE`, `DOCUMENT_ATTACHMENT_MODE` | `CREATE_DOCUMENT`, `UPDATE_DOCUMENT`, `DELETE_DOCUMENT`, `ADD_DOCUMENT_ATTACHMENTS` |
+| Forums | `FORUM_MODE`, `FORUM_WRITE_MODE` | `CREATE_BOARD`, `UPDATE_BOARD`, `DELETE_BOARD`, `FOLLOW_FORUM`, `CREATE_MESSAGE`, `UPDATE_MESSAGE`, `DELETE_MESSAGE` |
+
+For browser reactions, grant `ADD_REACTION` and `REMOVE_REACTION` with
+`BROWSER_CONTENT_REACTION_MODE=edit`. Subscriptions use `ADD_WATCHER`
+and `REMOVE_WATCHER`. For file modes, first [bind the store](#direct-time-entries-and-file-transfers).
+Grant the applicable upload operations (`UPLOAD_NEWS`, `UPLOAD_DOCUMENT`,
+`UPLOAD`), downloads and cleanup. Restart the HTTPS service after changes.
+
+With REST enabled, use separate delivery grants for `DELIVER_CONTENT`,
+`DELIVER_FORUM` and `DELIVER_WEBHOOK`. These commands each process up to
+one notice through a local test relay.
+
+```sh
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_worker python3 tools/python_core_server_queues.py content --smtp-port 2525
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_worker python3 tools/python_core_server_queues.py forum --smtp-port 2525
+```
+
+For integration tests, combine the three delivery grants on the test
+worker and use a separate bound directory per adapter. Run the server
+suite with `-i '/direct_content/'`. Verify persisted comments, board
+counters, attachments, rollback and permission changes before delivery.
+To roll back, disable the modes, restart and drain remaining mail,
+webhook and cleanup jobs before detaching storage.
 
 ## Direct Wiki
 
@@ -1655,7 +1699,8 @@ set both modes to `off` and restart.
 ### Browser news, documents and forums
 
 Enable [browser projects](#browser-projects) on a disposable, plugin-free
-SQLite copy. Configure each area separately and restart the service.
+SQLite copy or follow the [server setup](#direct-news-documents-and-forums).
+Configure each area separately and restart the service.
 
 | Variable | Pages and actions |
 | --- | --- |
@@ -2922,11 +2967,11 @@ Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` separately to bookmark projec
 
 For local login, see [browser forums](#browser-news-documents-and-forums).
 
-On a plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_FORUM_MODE` to the required HTTPS authentication mode. Use `/projects/{project}/boards` for the forum tree, `/projects/{project}/boards/{id}` for topics and `/boards/{board}/topics/{id}` for messages. A single forum opens directly. Topic pages accept `page` or a reply ID in `r`. Board sorting supports `created_on`, `updated_on` and `replies`, with pinned topics first.
+On a plugin-free SQLite or [server copy](#direct-news-documents-and-forums), set `REDMINE_PYTHON_CORE_FORUM_MODE` to the required HTTPS authentication mode. Use `/projects/{project}/boards` for the forum tree, `/projects/{project}/boards/{id}` for topics and `/boards/{board}/topics/{id}` for messages. A single forum opens directly. Topic pages accept `page` or a reply ID in `r`. Board sorting supports `created_on`, `updated_on` and `replies`, with pinned topics first.
 
 Enable `REDMINE_PYTHON_CORE_FORUM_WRITE_MODE` for same-origin forms. Forum management at `/projects/{project}/settings/boards` requires `manage_boards`. Authors need the relevant own-message grant or moderator permission to edit or delete. Moving a message moves its thread within the same project. A locked topic cannot receive replies. The editor supports quotes, a separate preview, and optional multipart files through the configured attachment write mode and bound storage. Downloads require the download mode. Each submitted text field is limited to 32 KiB. Boards and bulk operations use the standalone row limits. A topic exceeding the revision budget of 2,048 rows or 8 MiB of text per input set remains readable in pages. Use Rails for changes to such topics.
 
-Initialize the forum notification queue before enabling `message_posted`. Run one delivery at a time through the local SMTP relay.
+Initialize the forum notification queue before enabling `message_posted`. Use the [server worker](#direct-news-documents-and-forums) for PostgreSQL and MySQL. For SQLite, run one delivery at a time through the local SMTP relay.
 
 ```sh
 python3 tools/python_core_forum_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"
@@ -2939,7 +2984,7 @@ Posting subscribes the author to the topic. Delivery rechecks membership, topic 
 
 For local login, see [browser news and documents](#browser-news-documents-and-forums).
 
-On a standalone SQLite copy, enable `REDMINE_PYTHON_CORE_NEWS_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_MODE` for the required HTTPS credential type. Open `/news`, `/projects/{project}/news`, `/projects/{project}/documents`, `/news/{id}` or `/documents/{id}`. The news list supports `page` and `limit`. Documents group by category, date, title or the author of the latest attachment. The global news creation link opens a project chooser.
+On a standalone SQLite or [server copy](#direct-news-documents-and-forums), enable `REDMINE_PYTHON_CORE_NEWS_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_MODE` for the required HTTPS credential type. Open `/news`, `/projects/{project}/news`, `/projects/{project}/documents`, `/news/{id}` or `/documents/{id}`. The news list supports `page` and `limit`. Documents group by category, date, title or the author of the latest attachment. The global news creation link opens a project chooser.
 
 Enable the corresponding `NEWS_WRITE_MODE` or `DOCUMENT_WRITE_MODE` under the same prefix for record forms. The separate `NEWS_COMMENT_MODE` controls comments. Each form requires the same HTTPS origin and a current revision. The comment and attachment forms use `?form=1` to preserve the existing API paths. The standalone editor covers supported document custom fields and uses the API validation limits, including 8 KiB per submitted text value.
 
@@ -3063,7 +3108,7 @@ Inspect `state`, `message_id` and `sent_on` in `python_project_notifications`. A
 
 ### News and document writes
 
-On a disposable, plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_NEWS_WRITE_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_WRITE_MODE` to `oauth` or `oauth+api-key`. Both default to `off` independently of read access. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Use UTF-8 JSON, XML or URL-encoded fields and an explicit Content-Length up to 8 KiB. All paths accept either `.json` or `.xml`. The project must be active with the corresponding module enabled.
+On a disposable, plugin-free SQLite or [server copy](#direct-news-documents-and-forums), set `REDMINE_PYTHON_CORE_NEWS_WRITE_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_WRITE_MODE` to `oauth` or `oauth+api-key`. Both default to `off` independently of read access. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Use UTF-8 JSON, XML or URL-encoded fields and an explicit Content-Length up to 8 KiB. All paths accept either `.json` or `.xml`. The project must be active with the corresponding module enabled.
 
 | Operation | Path | Required permission | Success |
 | --- | --- | --- | --- |
@@ -3083,7 +3128,7 @@ For local sessions and multipart forms, see [browser news and documents](#browse
 
 #### News comments
 
-On a disposable plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_NEWS_COMMENT_MODE` to `oauth` or `oauth+api-key` and restart. This independent mode defaults to `off`. It adapts the two Rails browser actions to API credentials. Browser sessions and the HTML destination of each redirect still use Rails. Follow the [watcher transport requirements](#issue-watcher-writes).
+On a disposable plugin-free SQLite or [server copy](#direct-news-documents-and-forums), set `REDMINE_PYTHON_CORE_NEWS_COMMENT_MODE` to `oauth` or `oauth+api-key` and restart. This independent mode defaults to `off`. It adapts the two Rails browser actions to API credentials. Browser sessions and the HTML destination of each redirect still use Rails. Follow the [watcher transport requirements](#issue-watcher-writes).
 
 If `news_comment_added` is enabled, stop older workers and run the [mail initializer](#news-and-document-notifications) even on an existing queue. It adds nullable `comment_id` and `comment_stamp` columns in place and retains pending and in-flight rows. Use the updated worker to drain comment notifications before rolling back. An older worker cannot distinguish a reply from an article notification.
 
@@ -3127,6 +3172,8 @@ A rejected destination, connection failure or non-2xx response yields `failed`. 
 Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /content_webhooks/` with SQLite to compare the exact Rails job payloads and stored data. When testing a temporary event, use `WebhookPayload.register_model` and restore the original event list in `ensure`. Calling `acts_as_webhookable` again on a shared model duplicates commit callbacks in later tests. Other models and project-wide deletion callbacks remain separate migration work.
 
 #### News and document notifications
+
+For PostgreSQL and MySQL, use the [server queue commands](#direct-news-documents-and-forums) instead of the SQLite commands below.
 
 Use a disposable, plugin-free SQLite database with test addresses and a local SMTP capture service. Before enabling writes with `news_added`, `news_comment_added` or `document_added` in Redmine's notification settings, run the following command. It is safe to repeat.
 

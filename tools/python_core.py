@@ -186,11 +186,9 @@ class PythonCore:
         if browser_mode not in ("off", "local"):
             raise ValueError("Invalid browser authentication mode")
         if isinstance(database, ServerDatabase):
-            unsupported = (browser_news_mode, browser_document_mode, browser_forum_mode)
-            if any(mode != "off" for mode in unsupported):
-                raise ValueError("Unsupported server browser project feature")
-            transfers = (download_mode, attachment_write_mode, file_write_mode)
-            writes = (browser_mode, repository_write_mode, wiki_write_mode, wiki_action_mode,
+            transfers = (download_mode, attachment_write_mode, file_write_mode, document_attachment_mode)
+            writes = (browser_mode, news_write_mode, news_comment_mode, document_write_mode, forum_write_mode,
+                      repository_write_mode, wiki_write_mode, wiki_action_mode,
                       project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
@@ -624,8 +622,21 @@ class PythonCore:
         )
         home = self.browser_attempts is not None and path in ("/", "/robots.txt")
         browser = browser_account or browser_page or home
+        local_content = self.browser_content if use_projects else {}
+        content_reaction = (content_reaction_route(path, local_content)
+                            if self.browser_content_reaction_mode == "edit" else None)
+        content = content_route(path, scope.get("query_string", b""), local_content.get("news", self.news_mode),
+                                local_content.get("documents", self.document_mode))
+        forum = (forum_route(path, scope.get("query_string", b""))
+                 if "messages" in local_content or self.forum_mode != "off" else None)
+        browser_content = local_content.get("messages" if forum else content["module"]) if forum or content else None
+        document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
+        comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
+        if content:
+            document_upload = comment = None
         if server and not (browser or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or search_page or autocomplete or repository or related or file_page
+                           or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_admin or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
@@ -651,14 +662,6 @@ class PythonCore:
         group = GROUP_PATH.fullmatch(path)
         user = USER_PATH.fullmatch(path)
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
-        local_content = self.browser_content if use_projects else {}
-        content_reaction = (content_reaction_route(path, local_content)
-                            if self.browser_content_reaction_mode == "edit" else None)
-        content = content_route(path, scope.get("query_string", b""), local_content.get("news", self.news_mode),
-                                local_content.get("documents", self.document_mode))
-        forum = (forum_route(path, scope.get("query_string", b""))
-                 if "messages" in local_content or self.forum_mode != "off" else None)
-        browser_content = local_content.get("messages" if forum else content["module"]) if forum or content else None
         streaming = (binary or forum_upload(forum, method, headers) or content and content["upload"]
                      or file_page and method == "POST" and not file_page["id"])
         field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
@@ -676,7 +679,7 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) <= 2048 and unquote_to_bytes(raw_tab) == b"tab=members":
                 settings = None
-            elif server and not (settings or roadmap):
+            elif server and not (settings or roadmap or forum):
                 return await respond(404)
             elif settings or field_page or roadmap or forum or use_members:
                 member_page = None
@@ -706,10 +709,6 @@ class PythonCore:
         time_upload = time_multipart(time_page, method, headers)
         streaming = streaming or time_upload
         time_entry = TIME_PATH.fullmatch(path)
-        document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
-        comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
-        if content:
-            document_upload = comment = None
         browser_query = use_query_session and query_form is not None
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
@@ -972,9 +971,10 @@ class PythonCore:
                       or role_page or workflow_page or settings or category or version or roadmap or file_page or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
                       or wiki_admin or wiki_action or wiki_stream or editor
-                      or (linked and reader in (read_issues, read_wiki))
+                      or content or forum or comment or document_upload or content_reaction
+                      or (linked and reader in (read_issues, read_wiki, read_news))
                       or (linked and reader is self.attachment_reader)
-                      or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
+                      or (linked and reader is read_documents and (linked["index"] != "files" or not linked["id"]))):
                 allowed = ("GET", "HEAD")
         if method not in allowed:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
