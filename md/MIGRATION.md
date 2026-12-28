@@ -3998,7 +3998,7 @@ Retain the original ledger and proof archive.
 On a single Linux host, use the optional version 2 scheduler after the audit and
 approval steps above. It supports GitHub, GitLab.com, Bitbucket Cloud and Azure
 DevOps Services. Start with one bare branch and a matching imported checkpoint.
-Use the same plugin-free SQLite database, version 2 policies, registry, lock
+Use the same plugin-free SQLite, PostgreSQL or MySQL database, version 2 policies, registry, lock
 directory and proof permissions as the manual importer. Keep the mirror operator
 separate from the database, broker, fetch, resolver and provider accounts.
 
@@ -4010,6 +4010,29 @@ repository at `/var/lib/redmine-mirrors/41/repo.git`. Grant the database worker
 read and traversal access through the dedicated `redmine-mirror-read` group.
 Only those two accounts should belong to this group. Keep the operator's token
 outside the mirror and unreadable to the worker.
+
+The service template defaults to SQLite. For PostgreSQL or MySQL, install
+[the database override](../config/systemd/redmine-git-host-sync-server.conf.example)
+as `/etc/systemd/system/redmine-git-host-sync@41.service.d/database.conf`.
+Match the approved importer's database, reader, writer, registry and lock
+directory. Use the private socket directory for PostgreSQL or change the engine
+to `mysql` and specify the socket file. Use the MySQL metadata function and
+grants described above. Keep passwords and provider credentials out of the unit.
+The override clears the SQLite setting and removes write access to its directory.
+
+Install the packages in `requirements-python-import.txt` into the dedicated
+`REDMINE_GIT_SYNC_NATIVE_DRIVER_DIR` for the service interpreter. Use a canonical
+absolute path with root ownership and no group or other writes or symbolic
+links throughout the tree and its parents. Keep `-I -S -B` on the command line.
+The v2 worker checks the driver directory and package origin before loading
+the driver. It requires only Unix sockets. Keep the database socket and
+driver directory outside private temporary directories and home directories.
+
+Before deployment run the isolated application test above on a second fresh
+database with `REDMINE_SERVER_TEST_SCHEDULE=1`. It exercises the timer command
+with real local Git references and Unix socket frames. It simulates account
+separation, operator policy files, the driver installation ownership and remote
+transport. Check the installed units and real operator separately.
 
 Create two mode 0600 JSON files in separate mode 0700 directories owned by their
 respective service accounts. Both files must contain these exact shared fields.
@@ -4046,7 +4069,9 @@ updates to its fixed remote and a fast-forward from the checkpoint to the exact
 approved tip. If already at that commit it skips network access. A lost reply
 can therefore be retried without another fetch. A fetch refusal leaves the
 import attempt count unchanged. Stale approvals need operator review.
-An interrupted or refused import can leave the
+The scheduled worker rereads its version 2 configuration before requesting
+a fetch and after the reply. A changed configuration stops the handoff without
+charging an import attempt. An interrupted or refused import can leave the
 mirror ahead of the database. Inspect the receipt, mirror and checkpoint before
 manual recovery. For a moved remote tip, stop the timer and investigate the
 approval before proceeding. The scheduler cannot approve a new head.

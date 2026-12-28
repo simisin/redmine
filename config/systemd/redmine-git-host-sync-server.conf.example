@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Install as redmine-git-host-sync@41.service.d/database.conf after adapting the local paths.
+[Service]
+UnsetEnvironment=REDMINE_GIT_SYNC_NATIVE_SQLITE_DB
+Environment=REDMINE_GIT_SYNC_NATIVE_DB_ENGINE=postgresql
+Environment=REDMINE_GIT_SYNC_NATIVE_DB_SOCKET=/srv/redmine/socket
+Environment=REDMINE_GIT_SYNC_NATIVE_DB_NAME=redmine
+Environment=REDMINE_GIT_SYNC_NATIVE_DB_USER=import_reader
+Environment=REDMINE_GIT_SYNC_NATIVE_DB_WRITER=import_writer
+Environment=REDMINE_GIT_SYNC_NATIVE_DRIVER_DIR=/opt/redmine/import-drivers
+ReadWritePaths=
+ReadWritePaths=/var/lib/redmine/sync /opt/redmine/tmp/git_host_sync_locks
