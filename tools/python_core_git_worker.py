@@ -3,6 +3,7 @@
 """Execute one validated v1 broker request without a Rails process or provider credentials."""
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -11,7 +12,8 @@ if __name__ == "__main__":
     sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 
 from python_core_auth import _utc
-from python_catalog import WriteOperation, _snapshot, delivery_snapshot
+from python_catalog import WriteOperation, _snapshot
+from python_core_server import ServerDatabase, configured_database
 from python_core_git_links import _directory, _lock
 from python_core_git_worker_common import connection, require
 from python_core_git_worker_discovery import discover, discovered_state
@@ -27,8 +29,12 @@ HANDLERS = {
 }
 
 
+def _transaction(database, operation=None):
+    return _snapshot(database, anonymous=False, record_token_use=False, operation=operation, git_refresh=True)
+
+
 def _next(database, cid, args):
-    with delivery_snapshot(database) as db:
+    with _transaction(database) as db:
         candidate = connection(db, cid)
         if not candidate:
             return {"status": "idle"}
@@ -53,7 +59,7 @@ def dispatch(database, locks, script, args):
     cid = int(action if action.isdecimal() else args[1])
     if script == "refresh" and action == "next":
         return _next(database, cid, args)
-    with delivery_snapshot(database) as db:
+    with _transaction(database) as db:
         candidate = connection(db, cid)
         if script in ("readback", "known_audit"):
             return read(db, candidate, args) if candidate else {"status": "unavailable"}
@@ -62,7 +68,7 @@ def dispatch(database, locks, script, args):
     if action in ("lookup", "inspect_failed"):
         operation = None
     with _lock(locks, candidate["repository_id"]) as check_lock:
-        with _snapshot(database, anonymous=False, record_token_use=False, operation=operation, delivery=True) as db:
+        with _transaction(database, operation) as db:
             require(connection(db, cid) == candidate)
             result = handler(db, candidate, args)
             check_lock()
@@ -72,7 +78,16 @@ def dispatch(database, locks, script, args):
 def main():
     try:
         database, locks, script, *args = sys.argv[1:]
-        result = dispatch(Path(database), Path(locks), script, args)
+        if database == "--server":
+            database = configured_database(prefix="REDMINE_GIT_BROKER_")
+            require(isinstance(database, ServerDatabase) and database.writer)
+            # The broker validates ownership of this tree. Never process site or .pth files.
+            drivers = Path(os.environ["REDMINE_GIT_BROKER_DRIVER_DIR"])
+            require(drivers.is_absolute() and sys.flags.isolated and sys.flags.no_site)
+            sys.path.append(str(drivers))
+        else:
+            database = Path(database)
+        result = dispatch(database, Path(locks), script, args)
         print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
         return 0
     except Exception:

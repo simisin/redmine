@@ -77,6 +77,25 @@ class ServerTest(unittest.TestCase):
                 self.fail("Provider authentication cannot manage a project")
         connect.assert_not_called()
 
+    @patch.object(server, "_open")
+    def test_git_refresh_scope_is_private_and_excludes_delivery_and_token_use(self, connect):
+        from python_catalog import _snapshot
+
+        config = server.ServerDatabase("mysql", Path("/private/db"), "redmine", "reader", "worker")
+        for name in server.GIT_REFRESH_OPERATIONS:
+            for options in ({}, {"delivery": True}, {"local": True}, {"git_refresh": True, "delivery": True},
+                            {"git_refresh": True, "record_token_use": True}, {"git_refresh": True, "anonymous": True}):
+                kwargs = dict(anonymous=False, record_token_use=False, operation=WriteOperation[name])
+                with self.subTest(name=name, options=options), self.assertRaises(ValueError), _snapshot(
+                        config, **(kwargs | options)):
+                    self.fail("Invalid refresh context")
+        for operation in (WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
+                          WriteOperation.CREATE_PROJECT, WriteOperation.IMPORT_GIT_PUSH):
+            with self.assertRaises(ValueError), _snapshot(config, anonymous=False, record_token_use=False,
+                                                         operation=operation, git_refresh=True):
+                self.fail("Broker scope must not allow other writes")
+        connect.assert_not_called()
+
     def test_configuration(self):
         with patch.dict(os.environ, ENV, clear=True):
             db = server.configured_database()

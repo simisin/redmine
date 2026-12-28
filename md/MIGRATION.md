@@ -4407,22 +4407,61 @@ protocol stay unchanged. The version 2 push supervisor and mirror importer remai
 Stop the schedules before switching. Retain the root-owned installation, socket,
 policy and separate fetch and broker accounts described above. Use the same application
 UID for the gateway and broker. Only the fetch UID may read provider tokens. The
-broker must own the migrated plugin-free SQLite database and the shared repository
-lock directory. Use a system Python with the SQLite features required by the gateway.
-The worker runs through `/usr/bin/python3 -I -S -B` and uses the standard library.
+broker must own the shared repository lock directory. Set
+`REDMINE_GIT_BROKER_LOCK_DIR` on the broker service to the same canonical absolute
+path as `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR`. Choose one plugin-free backend.
+The isolated worker uses `/usr/bin/python3 -I -S -B` for both.
 
-Set these two variables on the **broker service** only, using canonical absolute paths.
+- For SQLite, use a system Python with the SQLite features required by the gateway.
+  Set `REDMINE_GIT_BROKER_SQLITE_DB` to the same broker-owned database file as
+  `REDMINE_GIT_HOST_NATIVE_SQLITE_DB`. No driver directory is required.
+- For PostgreSQL or MySQL, leave the SQLite variable unset. Set the following
+  broker service variables with the prefix `REDMINE_GIT_BROKER_`. Use the gateway's
+  migrated database and private local socket, distinct accounts for the two roles,
+  and local socket authentication. The broker never inherits application credentials
+  in the worker environment.
 
-- `REDMINE_GIT_BROKER_SQLITE_DB` points to the same file as `REDMINE_GIT_HOST_NATIVE_SQLITE_DB`.
-- `REDMINE_GIT_BROKER_LOCK_DIR` points to the same directory as `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR`.
+| Suffix | Value |
+| --- | --- |
+| `DB_ENGINE` | `postgresql` or `mysql` |
+| `DB_SOCKET` | Absolute PostgreSQL socket directory or MySQL socket file |
+| `DB_NAME` | Database name |
+| `DB_USER` | Broker reader |
+| `DB_WRITER` | Broker writer |
+| `DRIVER_DIR` | Absolute path to an isolated driver installation |
+
+Install the pinned packages in `requirements-python-import.txt` with a Python
+version matching the system interpreter into a dedicated driver directory.
+Its ancestors, directories and files must be root-owned with no group or other
+write permissions and no symlinks. The worker appends that directory without
+executing site initialization. Keep tokens, secrets and gateway keys outside it.
+
+Both roles need SELECT on `schema_migrations`, `projects`, `enabled_modules`,
+`settings.name`, `changesets` (repository_id and scmid), `repositories` (id, project_id,
+type, git_host_reference_only, git_host_checkpoint_ref and git_host_checkpoint_sha),
+`git_host_connections` (id, project_id, repository_id, provider, provider_instance,
+external_repository_id, active and sync_enabled), `git_host_deliveries` (id,
+git_host_connection_id, received_at and sync_status) and the following
+`git_host_change_request_` tables. Grant writes only to the broker writer.
+
+| Table suffix | Additional writer grants |
+| --- | --- |
+| `events` | None |
+| `provider_snapshot_runs`, `provider_snapshots`, `discovery_runs`, `discovery_items`, `discovered_state_observations` | INSERT and PostgreSQL sequence USAGE where applicable |
+| `refresh_requests` | UPDATE of status, attempt_count, next_retry_at, last_error_code, processed_at, operator_retry_count, operator_retried_at, previous_run_id, previous_error_code and run_id |
+
+The broker can process queued deliveries while REST is disabled. It cannot use
+this transaction scope to change connections, accept deliveries or update issues.
+The fetch process still handles provider requests. Keep the broker isolated from
+provider credentials and use a single repository lock directory across services.
 
 Restart the broker. On an isolated copy, compare a signed event, its queue entry,
 snapshot, discovery page and discovered state with Rails. Repeat each run UUID and
 verify the original receipt is returned. Check an empty page and a failed refresh
 before restarting schedules. A partial configuration, plugin data or invalid binding
 refuses processing. A failed Python command never retries through Rails. To switch
-back, stop schedules, remove both variables, restart the broker and verify the same
-receipts before resuming. Use Rails for other database engines or plugins.
+back, stop schedules, remove all native broker variables, restart the broker and
+verify the same receipts through Rails before resuming. Keep plugins on Rails.
 If recovery is enabled, match the verifier's lock directory on all workers.
 
 ### Explicit issue links for observed change requests

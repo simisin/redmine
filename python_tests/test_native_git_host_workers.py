@@ -96,6 +96,63 @@ class NativeWorkersTest(unittest.TestCase):
                               fetch=fetch or (lambda *_: provider_payload(b.provider)),
                               token_reader=lambda _: "synthetic", binding_recheck=lambda: b)
 
+    @patch.object(broker.os, "geteuid", return_value=1001)
+    def test_server_broker_rejects_partial_or_mixed_configuration_and_scrubs_environment(self, uid):
+        prefix = "REDMINE_GIT_BROKER_"
+        values = {"DB_ENGINE": "postgresql", "DB_USER": "reader", "DB_WRITER": "worker",
+                  "DB_NAME": "redmine", "DB_SOCKET": "/socket", "DRIVER_DIR": "/drivers", "LOCK_DIR": "/locks"}
+        policy = broker.client.Policy(1002, 1001, 1001)
+        req = dict(script="refresh", argv=["next", "41"], timeout=5, output_limit=2048)
+        runner = Mock(return_value=(0, b'{"status":"idle"}\n'))
+
+        def send(config):
+            env = {prefix + k: v for k, v in config.items()}
+            env.update(PGHOSTADDR="unused", PYTHONPATH="/untrusted", REDMINE_PYTHON_CORE_DB_USER="unrelated")
+            with patch.dict(os.environ, env, clear=True):
+                return broker.dispatch(req, policy.fetch_uid, policy, runner=runner)
+
+        with patch.object(broker, "_safe_script", return_value=True), patch.object(broker, "_check_driver_tree") as check:
+            for key in values:
+                with self.subTest(key=key), self.assertRaises(broker.client.BrokerError):
+                    send({k: v for k, v in values.items() if k != key})
+            for invalid in ({"DB_SOCKET": "relative"}, {"DB_ENGINE": "unknown"}, {"DB_WRITER": "reader"},
+                            {"DRIVER_DIR": "relative"}, {"DB_NAME": ""}, {"DB_OTHER": "unused"},
+                            {"SQLITE_DB": "/sqlite"}):
+                with self.subTest(invalid=invalid), self.assertRaises(broker.client.BrokerError):
+                    send(values | invalid)
+            runner.assert_not_called()
+            self.assertEqual({"status": "idle"}, send(values))
+            check.assert_called_once_with(Path("/drivers"), "postgresql")
+            command, env = runner.call_args.args[0], runner.call_args.kwargs["env"]
+            self.assertEqual(["/usr/bin/python3", "-I", "-S", "-B"], command[:4])
+            self.assertEqual(["--server", "/locks", "refresh", "next", "41"], command[5:])
+            self.assertEqual(broker._environment() | {prefix + k: v for k, v in values.items() if k != "LOCK_DIR"}, env)
+
+    def test_driver_tree_rejects_untrusted_ancestors_and_nested_links(self):
+        drivers = self.locks / "drivers"
+        package = drivers / "pymysql"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        with self.assertRaises(broker.client.BrokerError):
+            broker._check_driver_tree(drivers, "mysql")
+        original = Path.lstat
+
+        def owned(path):
+            info = original(path)
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+
+        with patch.object(broker.launcher, "_trusted_path"), patch.object(Path, "lstat", owned):
+            broker._check_driver_tree(drivers, "mysql")
+            child = package / "nested"
+            child.mkdir()
+            child.chmod(0o777)
+            with self.assertRaises(broker.client.BrokerError):
+                broker._check_driver_tree(drivers, "mysql")
+            child.chmod(0o755)
+            (child / "alias").symlink_to(package)
+            with self.assertRaises(broker.client.BrokerError):
+                broker._check_driver_tree(drivers, "mysql")
+
     def test_all_providers_refresh_and_replay(self):
         for name in ("github", "gitlab", "bitbucket", "azure_devops"):
             b = binding(name)

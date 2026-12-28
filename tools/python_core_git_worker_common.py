@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Shared SQLite checks for the token-inaccessible change request workers."""
+"""Shared database checks for the token-inaccessible change request workers."""
 
 from datetime import UTC, datetime
 from pathlib import Path
