@@ -488,10 +488,61 @@ def _exact_identity(value: object) -> tuple[str, str, str, str]:
     return value["run_id"], value["fingerprint"], value["nonce"], value["broker_instance"]
 
 
-def _audit_database(args: list[str]) -> Path | None:
+@dataclass(frozen=True)
+class AuditServer:
+    """Nonsecret settings selected once by the administrator, never by a socket peer."""
+
+    engine: str
+    socket: str
+    name: str
+    user: str
+    writer: str
+    driver_dir: str
+    lock_dir: str
+
+    def environment(self) -> dict[str, str]:
+        prefix = "REDMINE_GIT_AUDIT_"
+        values = {prefix + "DB_" + field.upper(): getattr(self, field)
+                  for field in ("engine", "socket", "name", "user", "writer")}
+        return {**values, prefix + "DRIVER_DIR": self.driver_dir, prefix + "LOCK_DIR": self.lock_dir}
+
+
+def _audit_server(filename: str) -> AuditServer:
+    path = Path(filename)
+    if path.anchor != "/" or str(path) != filename or ".." in path.parts:
+        raise LauncherError("runtime_untrusted")
+    try:
+        _trusted_path(path, regular=True)
+        with path.open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise LauncherError("runtime_untrusted")
+        values = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+        version = values.pop("version", None) if isinstance(values, dict) else None
+        if (type(version) is not int or version != 1
+                or any(type(v) is not str or not v or "\0" in v for v in values.values())):
+            raise LauncherError("runtime_untrusted")
+        config = AuditServer(**values)
+        if (config.engine not in {"postgresql", "mysql"} or config.user == config.writer
+                or not all(re.fullmatch(r"[a-zA-Z0-9_-]{1,63}", name)
+                           for name in (config.name, config.user, config.writer))):
+            raise LauncherError("runtime_untrusted")
+        paths = (config.socket, config.driver_dir, config.lock_dir)
+        if len(set(paths)) != len(paths) or any(
+                Path(p).anchor != "/" or ".." in Path(p).parts or not Path(p).name or str(Path(p)) != p
+                for p in paths):
+            raise LauncherError("runtime_untrusted")
+        return config
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        raise LauncherError("runtime_untrusted") from exc
+
+
+def _audit_database(args: list[str]) -> Path | AuditServer | None:
     """Only the root service command line selects the database."""
     if not args:
         return None
+    if len(args) == 2 and args[0] == "--python-audit-server":
+        return _audit_server(args[1])
     if len(args) == 2 and args[0] == "--python-audit-sqlite":
         path = Path(args[1])
         if path.is_absolute() and ".." not in path.parts and str(path) == args[1] and path.name:
@@ -499,7 +550,7 @@ def _audit_database(args: list[str]) -> Path | None:
     raise LauncherError("runtime_untrusted")
 
 
-def _worker_paths(args: list[str]) -> tuple[Path | None, tuple[Path, ...]]:
+def _worker_paths(args: list[str]) -> tuple[Path | AuditServer | None, tuple[Path, ...]]:
     if args[:1] != ["--python-supervised-sqlite"]:
         return _audit_database(args), ()
     if len(args) != 4:
@@ -511,14 +562,16 @@ def _worker_paths(args: list[str]) -> tuple[Path | None, tuple[Path, ...]]:
     return paths[0], paths[1:]
 
 
-def _audit_command(request: LaunchRequest, database: Path | None,
+def _audit_command(request: LaunchRequest, database: Path | AuditServer | None,
                    mirrors: tuple[Path, ...] = ()) -> tuple[str, ...] | None:
     from tools import git_host_rails_broker as broker
 
     if database is None:
         return None
     worker = SOURCE_ROOT / "tools" / "python_core_git_audit.py"
-    paths = (str(database),)
+    if isinstance(database, AuditServer) and mirrors:
+        raise LauncherError("runtime_untrusted")
+    paths = ("--server",) if isinstance(database, AuditServer) else (str(database),)
     if mirrors and request.script in {"apply_receipt", "apply_preflight", "apply_internal"}:
         payload = _canonical_json({"script": request.script, "argv": request.argv})
         if len(mirrors) != 2 or hashlib.sha256(payload).hexdigest() != request.fingerprint:
@@ -535,10 +588,23 @@ def _audit_command(request: LaunchRequest, database: Path | None,
     return (sys.executable, "-I", "-S", "-B", str(worker), *paths, request.script, *request.argv)
 
 
+def _worker_environment(database: Path | AuditServer | None, native: tuple[str, ...] | None) -> dict[str, str]:
+    from tools import git_host_rails_broker as broker
+
+    env = broker._environment()
+    if native is not None and isinstance(database, AuditServer):
+        try:
+            broker._check_driver_tree(Path(database.driver_dir), database.engine)
+        except broker.client.BrokerError as exc:
+            raise LauncherError("source_untrusted") from exc
+        env.update(database.environment())
+    return env
+
+
 class RootLauncherService:
     """Retain each live pidfd and cgroup until the broker retires the proof."""
 
-    audit_database: Path | None = None
+    audit_database: Path | AuditServer | None = None
     mirror_paths: tuple[Path, ...] = ()
 
     def __init__(self, rails_uid: int, journal: LaunchJournal,
@@ -599,6 +665,7 @@ class RootLauncherService:
         target_uid = self.rails_uid
         held_policy_files: list[tuple[Path, int, str, int]] = []
         native = _audit_command(request, self.audit_database, self.mirror_paths)
+        environment = _worker_environment(self.audit_database, native)
         if native is not None:
             argv = native
         elif request.script == "apply_observe":
@@ -666,7 +733,7 @@ class RootLauncherService:
         try:
             self.journal.prepare(request, request.broker_instance, self.instance, self.boot_id)
             proof = launch_isolated(
-                argv, broker._environment(), target_uid, self.cgroup_root,
+                argv, environment, target_uid, self.cgroup_root,
                 request.run_id, request.fingerprint, request.nonce,
                 timeout=request.timeout, output_limit=request.output_limit,
                 provider_gid=target_gid,

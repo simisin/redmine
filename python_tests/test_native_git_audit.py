@@ -219,6 +219,57 @@ class NativeAuditTest(unittest.TestCase):
         self.assertEqual(self.call("receipt")["status"], "reserved")
         self.assertEqual(self.binding()["status"], "ready")
 
+    def test_audit_server_requires_a_bounded_trusted_configuration(self):
+        path = self.locks / "server.json"
+        option = "--python-audit-server"
+        settings = dict(version=1, engine="postgresql", socket="/srv/private/db", name="redmine",
+                        user="reader", writer="writer", driver_dir="/srv/drivers", lock_dir="/srv/private/locks")
+        path.write_text(wire(settings))
+        with self.assertRaises(launcher.LauncherError):
+            launcher._worker_paths([option, str(path)])
+        with patch.object(launcher, "_trusted_path") as trusted:
+            for args in ([option], [option, "relative"], [option, "/etc/../settings"], [option, str(path), "extra"]):
+                with self.assertRaises(launcher.LauncherError):
+                    launcher._worker_paths(args)
+            trusted.assert_not_called()
+            server, mirrors = launcher._worker_paths([option, str(path)])
+            trusted.assert_called_once_with(path, regular=True)
+            self.assertEqual((), mirrors)
+            self.assertEqual("postgresql", server.engine)
+            malformed = [b"[]", b"\xff", b" " * 4096 + path.read_bytes(),
+                         b'{"version":1,' + path.read_bytes()[1:]]
+            malformed.extend(wire(settings | update).encode() for update in (
+                {"version": 2}, {"version": True}, {"socket": "relative"}, {"driver_dir": "/tmp/../other"},
+                {"lock_dir": "/srv/private/db"}, {"name": 1}, {"engine": "sqlite"}, {"user": "writer"},
+                {"writer": ""}, {"name": "bad name"}, {"extra": "unexpected"}))
+            malformed.extend(wire({k: v for k, v in settings.items() if k != key}).encode() for key in settings)
+            for index, raw in enumerate(malformed):
+                path.write_bytes(raw)
+                with self.subTest(case=index), self.assertRaises(launcher.LauncherError):
+                    launcher._worker_paths([option, str(path)])
+
+    def test_audit_launcher_keeps_server_settings_out_of_other_children(self):
+        config = launcher.AuditServer("mysql", "/socket", "redmine", "reader", "writer", "/drivers", "/locks")
+        launch = launcher.LaunchRequest("audit_reserve", ("reserve", *self.args), 5, 2048, *self.args[:2], "0"*32)
+        with patch.object(audit.broker, "_safe_script", return_value=True):
+            native = launcher._audit_command(launch, config)
+            self.assertEqual((sys.executable, "-I", "-S", "-B", audit.__file__, "--server",
+                              "audit_reserve", *launch.argv), native)
+            with self.assertRaises(launcher.LauncherError):
+                launcher._audit_command(launch, config, (Path("/registry"), Path("/mirrors")))
+            other = launcher.LaunchRequest("readback", ("binding", "41"), 5, 2048, *self.args[:2], "0"*32)
+            self.assertIsNone(launcher._audit_command(other, config))
+        with patch.object(audit.broker, "_check_driver_tree") as check:
+            clean = audit.broker._environment()
+            self.assertEqual(clean, launcher._worker_environment(config, None))
+            self.assertEqual(clean, launcher._worker_environment(self.database, native))
+            check.assert_not_called()
+            self.assertEqual(clean | config.environment(), launcher._worker_environment(config, native))
+            check.assert_called_once_with(Path("/drivers"), "mysql")
+            check.side_effect = audit.broker.client.BrokerError()
+            with self.assertRaises(launcher.LauncherError):
+                launcher._worker_environment(config, native)
+
     def test_launcher_only_selects_explicit_audits_and_sync_binding(self):
         option = "--python-audit-sqlite"
         self.assertIsNone(launcher._audit_database([]))

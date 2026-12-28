@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Execute a supervised v2 head audit as the SQLite owner, without provider access."""
+"""Execute a supervised v2 head audit as the database worker, without provider access."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -10,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path[:0] = [str(ROOT / "tools"), str(ROOT)]
 
-from python_catalog import WriteOperation, _boolean, _snapshot, delivery_snapshot
+from python_catalog import WriteOperation, _boolean, _snapshot
+from python_core_server import ServerDatabase, configured_database
 from python_core_auth import _utc
 from python_core_git_evidence import iso
 from python_core_git_links import RECOVERY, _directory, _lock
@@ -57,7 +59,7 @@ def _validate(identity, data):
 def _receipt(db, identity, *, reserve=False, expected=None):
     run, digest, deployment, generation = identity
     result = dict(run_id=run, request_fingerprint=digest)
-    fence = db.execute("""SELECT request_fingerprint, deployment_id, policy_generation, status
+    fence = db.execute("""SELECT request_fingerprint, deployment_id, policy_generation, status, run_id
         FROM git_host_push_head_audit_fences WHERE run_id=?""", (run,)).fetchone()
     row = db.execute("SELECT * FROM git_host_push_head_audit_runs WHERE run_id=?", (run,)).fetchone()
     if not fence:
@@ -67,12 +69,12 @@ def _receipt(db, identity, *, reserve=False, expected=None):
             VALUES(?,?,?,?,'reserved',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", identity)
         require(inserted.rowcount == 1)
         return dict(result, status="reserved")
-    require(fence[:3] == identity[1:])
+    require(fence["run_id"] == run and fence[:3] == identity[1:])
     status = fence["status"]
     if status in ("reserved", "aborted"):
         require(not row)
     else:
-        require(status == "committed" and row and not _boolean(row["authoritative"]))
+        require(status == "committed" and row and row["run_id"] == run and not _boolean(row["authoritative"]))
         require((row["request_fingerprint"], row["deployment_id"], row["policy_generation"]) == identity[1:])
         checked = row["checked_at"]
         require(checked is None or _utc(checked).microsecond == 0)
@@ -99,7 +101,7 @@ def _insert(db, identity, data):
                        (data["connection_id"],)).fetchone()[0]
     require(count < MAX_STORED)
     run, digest, deployment, generation = identity
-    values = dict(data, run_id=run, fingerprint=digest, deployment=deployment, generation=generation,
+    values = dict(data, run_id=run, fingerprint=digest, deployment=deployment, generation=generation, now=stamp(),
                   checked_at=stamp(_utc(data["checked_at"])) if data["checked_at"] is not None else None,
                   config_checked_at=stamp(_utc(data["config_checked_at"])))
     inserted = db.execute("""INSERT INTO git_host_push_head_audit_runs
@@ -111,8 +113,8 @@ def _insert(db, identity, data):
         VALUES(:run_id,:fingerprint,:deployment,:generation,:connection_id,
          :repository_id,:provider,:ref,:binding_sha256,:binding_config_sha256,:mirror_config_sha256,
          :binding_file_identity_sha256,:mirror_file_identity_sha256,:checkpoint_sha,:provider_head_sha,
-         :work_present,:classification,:checked_at,:config_checked_at,CURRENT_TIMESTAMP,0,
-         CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", values)
+         :work_present,:classification,:checked_at,:config_checked_at,:now,FALSE,
+         :now,:now)""", values)
     require(inserted.rowcount == 1)
 
 
@@ -127,18 +129,22 @@ def check_locks(locks):
     _directory(locks)
 
 
+def _transaction(database, operation=None):
+    return _snapshot(database, anonymous=False, record_token_use=False, operation=operation, git_worker="audit")
+
+
 def dispatch(database, locks, script, args):
     require(broker.valid_argv(script, args))
     check_locks(locks)
     if script == "readback":
         require(args[0] == "sync_binding")
-        with delivery_snapshot(database) as db:
+        with _transaction(database) as db:
             return _binding(db, int(args[1]), int(args[2]))
     require(script in OPERATIONS)
     identity = (*args[1:4], int(args[4]))
     operation = OPERATIONS[script]
     if script in ("audit_reserve", "audit_receipt"):
-        with _snapshot(database, anonymous=False, record_token_use=False, operation=operation, delivery=True) as db:
+        with _transaction(database, operation) as db:
             return _receipt(db, identity, reserve=script == "audit_reserve")
 
     if script == "audit_final":
@@ -151,7 +157,7 @@ def dispatch(database, locks, script, args):
         rid = int(args[5])
         target = "aborted"
     with _lock(locks, rid, wait_timeout=5) as check_lock:
-        with _snapshot(database, anonymous=False, record_token_use=False, operation=operation, delivery=True) as db:
+        with _transaction(database, operation) as db:
             changed = db.execute("""UPDATE git_host_push_head_audit_fences SET status=?
                 WHERE run_id=? AND request_fingerprint=? AND deployment_id=? AND policy_generation=?
                 AND status='reserved'""", (target, *identity))
@@ -167,7 +173,18 @@ def dispatch(database, locks, script, args):
 def main():
     try:
         database, script, *args = sys.argv[1:]
-        result = dispatch(Path(database), ROOT / "tmp" / "git_host_sync_locks", script, args)
+        if database == "--server":
+            database = configured_database(prefix="REDMINE_GIT_AUDIT_")
+            drivers = Path(os.environ["REDMINE_GIT_AUDIT_DRIVER_DIR"])
+            locks = Path(os.environ["REDMINE_GIT_AUDIT_LOCK_DIR"])
+            require(isinstance(database, ServerDatabase) and database.writer)
+            require(drivers.is_absolute() and sys.flags.isolated and sys.flags.no_site)
+            # Load the verified drivers only after the launcher has dropped privileges.
+            sys.path.append(str(drivers))
+        else:
+            database = Path(database)
+            locks = ROOT / "tmp" / "git_host_sync_locks"
+        result = dispatch(database, locks, script, args)
         print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
         return 0
     except Exception:

@@ -1785,6 +1785,57 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       end
     end
 
+    test "direct Git audit records #{provider} receipts and rolls back stale finalization" do
+      skip 'Requires audit accounts' unless ENV['REDMINE_SERVER_TEST_AUDIT_READER'] && ENV['REDMINE_SERVER_TEST_AUDIT_WRITER']
+
+      with_git_gateway(provider) do |_admin, connection|
+        run = SecureRandom.uuid
+        stale = SecureRandom.uuid
+        repo = connection.repository
+        expected = case provider
+                   when 'github', 'azure_devops'
+                     Changeset.generate!(:repository => repo, :revision => 'a' * 40, :scmid => 'a' * 40)
+                     repo.update_columns(:git_host_checkpoint_sha => 'a' * 40, :git_host_checkpoint_ref => 'refs/heads/main')
+                     provider == 'github' ? 'matching_at_read' : 'head_diverged_at_read'
+                   when 'gitlab'
+                     connection.update_column(:provider_instance, 'gitlab.com')
+                     'uninitialized'
+                   when 'bitbucket'
+                     assert_equal 202, gateway(['PUSH', @git_delivery, SecureRandom.uuid]).sole.first
+                     'queued_work'
+                   end
+        checkpoint = repo.git_host_checkpoint_sha
+        payload = [connection.id, repo.id, run, stale]
+        result = with_settings(:rest_api_enabled => '0') do
+          native([], {}, :method => 'GIT_AUDIT', :payload => payload)
+        end
+        assert_equal 'reserved', result['rollback']
+        assert_equal 'aborted', result['aborted']
+        assert_equal 'committed', result['existing']
+        assert_equal result['receipt'], result['replay']
+        assert_equal checkpoint ? [run] : [], result['observations']
+        assert_equal expected, result.dig('receipt', 'classification')
+        assert_equal Redmine::GitHost::DbIdentity.sha256(connection), result.dig('receipt', 'binding_sha256')
+        assert_equal 'aborted', GitHostPushHeadAuditFence.find_by!(:run_id => stale).status
+        fence = GitHostPushHeadAuditFence.find_by!(:run_id => run)
+        assert_predicate fence, :valid?
+        assert_equal 'committed', fence.status
+        record = GitHostPushHeadAuditRun.where(:git_host_connection_id => connection.id).sole
+        assert_predicate record, :valid?
+        assert_equal run, record.run_id
+        assert_equal expected, record.classification
+        assert_equal fence.request_fingerprint, record.request_fingerprint
+        assert_equal record.recorded_at.utc.iso8601(6), result.dig('receipt', 'recorded_at')
+        assert_equal '2026-12-14T00:00:00.000001Z', record.config_checked_at.utc.iso8601(6)
+        assert_not record.authoritative
+        assert_equal checkpoint.to_s, repo.reload.git_host_checkpoint_sha.to_s
+        assert_equal 409, gateway(['DELETE', @git_target]).sole.first
+      ensure
+        GitHostPushHeadAuditRun.where(:run_id => [run, stale]).delete_all
+        GitHostPushHeadAuditFence.where(:run_id => [run, stale]).delete_all
+      end
+    end
+
     test "direct Git push imports #{provider} history and recovers a missed commit" do
       skip 'Requires push accounts' unless ENV['REDMINE_SERVER_TEST_PUSH_READER'] && ENV['REDMINE_SERVER_TEST_PUSH_WRITER']
 
@@ -5353,6 +5404,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
       async def run():
           paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if method == "GIT_AUDIT":
+              from pathlib import Path
+              sys.path.insert(0, str(Path(sys.argv[1]).parent))
+              from python_tests.git_audit_server import exercise
+              print(json.dumps(exercise(*payload)))
+              return
           if method == "GIT_PUSH":
               from pathlib import Path
               sys.path.insert(0, str(Path(sys.argv[1]).parent))

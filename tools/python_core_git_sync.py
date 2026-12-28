@@ -82,7 +82,7 @@ class NativeSync:
     def _open(self, operation=None):
         server = isinstance(self.database, ServerDatabase)
         return _snapshot(self.database, anonymous=False, record_token_use=False, operation=operation,
-                         git_push=server, delivery=not server)
+                         git_worker="push" if server else None, delivery=not server)
 
     @contextmanager
     def _transaction(self, rid, operation=None):
