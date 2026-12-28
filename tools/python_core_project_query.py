@@ -163,11 +163,11 @@ def _condition(key, expr, args, today, fields, mine, bookmarks, statuses):
         elif key in ("id", "parent_id"):
             ids.add(identifier(value))
         elif value in (statuses if key == "status" else ("0", "1")):
-            ids.add(int(value))
+            ids.add(int(value) if key == "status" else value == "1")
         else:
             raise InvalidProjectQuery
     if not ids:
-        return "0" if op == "=" else "1"
+        return "FALSE" if op == "=" else "TRUE"
     args.extend(ids)
     return f'{column} {"NOT IN" if op == "!" else "IN"} ({_marks(ids)})'
 
@@ -214,7 +214,7 @@ def directory(db, caller, params, fmt, settings, *, admin=False):
     queries, saved = _queries(db, caller, params, settings, admin)
     fields = {f'cf_{row["id"]}': row for row in bounded_rows(db, """
         SELECT id,name,field_format,is_filter FROM custom_fields
-        WHERE type='ProjectCustomField' AND visible=1 ORDER BY position,id""", (), MAX_ROWS)}
+        WHERE type='ProjectCustomField' AND visible=TRUE ORDER BY position,id""", (), MAX_ROWS)}
     available, selected = _columns(settings, params, saved, fields)
     display = settings.get("project_list_display_type", "board")
     if saved:
@@ -255,7 +255,7 @@ def directory(db, caller, params, fmt, settings, *, admin=False):
     elif fmt == "csv":
         limit = MAX_VALUES
     offset = (page - 1) * limit if not fmt else 0
-    total = db.execute(f"SELECT count(*) FROM ({source})", args).fetchone()[0]
+    total = db.execute(f"SELECT count(*) FROM ({source}) matching_projects", args).fetchone()[0]
     if fmt == "csv" and (total > limit or total * len(selected) > 100_000):
         raise ValueError("Project directory exceeds the export limit")
     rows = []

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Built-in Redmine activity providers on one authenticated SQLite snapshot."""
+"""Built-in Redmine activity providers on one authenticated database snapshot."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -92,14 +92,14 @@ def author_filter(db, caller, params):
     return None
 
 
-def _providers(kind, access, author):
+def _providers(db, kind, access, author):
     """Yield a row projection plus the extra row-level restrictions for each provider."""
     if kind in SOURCES and not (kind == "documents" and author):
         src = SOURCES[kind]
         actor = {"changesets": "i.user_id", "documents": (
             "(SELECT a.author_id FROM attachments a WHERE a.container_type='Document' "
             "AND a.container_id=i.id ORDER BY a.created_on,a.id LIMIT 1)")}.get(kind, "i.author_id")
-        condition, args = access.visible() if kind == "issues" else ("1", [])
+        condition, args = access.visible() if kind == "issues" else ("TRUE", [])
         yield kind, f"""SELECT i.id,{src.project} project_id,{src.date} event_date,{actor} actor,{src.details}
             FROM {src.tables} WHERE {condition}""", args
 
@@ -111,7 +111,7 @@ def _providers(kind, access, author):
                    i.id issue_id,i.subject,t.name tracker,s.name status,s.is_closed
             FROM journals x JOIN issues i ON x.journalized_type='Issue' AND x.journalized_id=i.id
             JOIN trackers t ON t.id=i.tracker_id
-            LEFT JOIN issue_statuses s ON s.id=(SELECT d.value FROM journal_details d
+            LEFT JOIN issue_statuses s ON CAST(s.id AS CHAR(20))=(SELECT d.value FROM journal_details d
                 WHERE d.journal_id=x.id AND d.property='attr' AND d.prop_key='status_id' ORDER BY d.id LIMIT 1)
             WHERE {visible} AND EXISTS (SELECT 1 {journals} AND j.id=x.id)
               AND (x.notes<>'' OR s.id IS NOT NULL)""", args
@@ -124,7 +124,8 @@ def _providers(kind, access, author):
         yield "attachment", f"""SELECT a.id,{project} project_id,a.created_on event_date,a.author_id actor,
             a.filename,a.description FROM attachments a {join}""", []
     elif kind == "wiki_edits":
-        yield kind, """SELECT v.rowid id,w.project_id,v.updated_on event_date,v.author_id actor,
+        key = "id" if hasattr(db, "engine") else "rowid"
+        yield kind, f"""SELECT v.{key} id,w.project_id,v.updated_on event_date,v.author_id actor,
             v.comments description,p.id page_id,p.title,v.version FROM wiki_content_versions v
             JOIN wiki_pages p ON p.id=v.page_id JOIN wikis w ON w.id=p.wiki_id""", []
     elif kind == "time_entries":
@@ -143,8 +144,8 @@ def last_activity(db, caller, ids):
     for kind in DEFAULT:
         projects = context.allowed[kind]
         if projects:
-            for _, sql, args in _providers(kind, context.access, None):
-                query = (f"SELECT project_id,max(event_date) FROM ({sql}) "
+            for _, sql, args in _providers(db, kind, context.access, None):
+                query = (f"SELECT project_id,max(event_date) FROM ({sql}) events "
                          f"WHERE project_id IN ({_marks(projects)}) GROUP BY project_id")
                 for pid, stamp in db.execute(query, (*args, *projects)):
                     if stamp:
@@ -208,8 +209,8 @@ def events(db, context, kinds, author, language, policy, *, dates=None, limit=MA
         projects = context.allowed[kind]
         if not projects:
             continue
-        for name, sql, args in _providers(kind, context.access, author):
-            query = f"SELECT * FROM ({sql}) WHERE project_id IN ({_marks(projects)})"
+        for name, sql, args in _providers(db, kind, context.access, author):
+            query = f"SELECT * FROM ({sql}) events WHERE project_id IN ({_marks(projects)})"
             args.extend(projects)
             if author:
                 query += " AND actor=?"

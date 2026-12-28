@@ -278,8 +278,9 @@ without these extra queue tables.
 
 On an exclusive PostgreSQL or MySQL test copy, review existing project
 switches before upgrading. They now cover HTML settings as well as REST.
-Keep browser sessions on Rails. Use one HTTPS credential accepted by every
-required switch.
+For [local sessions](#direct-browser-projects), configure the browser switches
+separately. For header authentication, use one HTTPS credential accepted by
+every required switch.
 
 - Enable `REDMINE_PYTHON_CORE_PROJECT_MODE` for an active project with
   `edit_project`. Open `/projects/{key}/settings` or `/projects/{key}/edit`
@@ -301,7 +302,8 @@ required switch.
 ### Direct roadmaps and release management
 
 Use the [server connection](#direct-postgresql-and-mysql-reads) on an
-exclusive plugin-free copy. Keep browser sessions on Rails. All switches
+exclusive plugin-free copy. For [local sessions](#direct-browser-projects),
+configure browser roadmaps separately. All switches
 below use the prefix `REDMINE_PYTHON_CORE_`, default to `off` and accept
 `oauth` or `oauth+api-key` over HTTPS.
 
@@ -531,7 +533,8 @@ check the resulting memberships on child projects before retrying a request.
 
 The server adapters also serve these pages on exclusive, plugin-free copies.
 Review existing read switches before upgrading. They now cover HTML pages and
-member CSV exports as well as REST reads.
+member CSV exports as well as REST reads. For [local sessions](#direct-browser-projects),
+configure browser memberships separately.
 
 - `GROUP_MODE` enables the [administrator directory and group profiles](#group-administration-in-the-browser).
   Profiles at `/groups/{id}` follow anonymous access and principal visibility
@@ -631,15 +634,49 @@ Use `/login` for local accounts, `/my/account` for profile, password,
 addresses and keys, and `/my/page` for the [dashboard](#personal-dashboard).
 Use `read` for a fixed dashboard or `off` to hide it. These pages work
 with REST disabled except for API key management. Header authentication
-remains independent. Enable [issue pages](#direct-browser-issues) and
-[time tracking](#direct-browser-time-tracking) separately. Leave other
-browser modes off on server databases. Keep external sign-in, two-factor
-authentication, plugin traffic and the browser project directory on Rails.
+remains independent. Enable [projects](#direct-browser-projects),
+[issues](#direct-browser-issues) and [time tracking](#direct-browser-time-tracking)
+separately. Keep external sign-in, two-factor authentication and plugin
+traffic on Rails.
 
 Run the server integration suite with `-i /direct_browser/` to check the
 account flow on each isolated database. To disable these pages, set both
 switches to `off` and restart the Python service. Drain pending user mail.
 Disabling the routes does not revoke existing session rows.
+
+## Direct browser projects
+
+Start with [local accounts](#direct-browser-accounts) and a
+[dedicated writer](#direct-project-and-issue-writes) on an exclusive,
+plugin-free PostgreSQL or MySQL test copy. Set
+`REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE=read`, restart the service and
+open **Projects**. Check the board, list, saved queries, CSV and Atom
+exports, project overview and activity as a nonadministrator. Compare
+private projects and activity before and after revoking membership.
+REST can remain disabled.
+
+Use the [project modes](#browser-projects) below to enable bookmarks,
+activity preferences or creation. The remaining switches each accept
+`read` or `edit` independently and require browser projects. All switches
+use the prefix `REDMINE_PYTHON_CORE_BROWSER_` and default to `off`.
+
+| Switch | Feature | Additional writer operations for changes |
+| --- | --- | --- |
+| `PROJECT_MODE` | `read+preferences`, `read+create` or `read+preferences+create` | `SAVE_PROJECT_PREFERENCES` for preferences and `CREATE_PROJECT` for projects and subprojects |
+| `PROJECT_SETTINGS_MODE` | [Project information and issue defaults](#browser-project-settings-and-members) | `UPDATE_PROJECT` |
+| `MEMBERSHIP_MODE` | [Memberships and CSV exports](#browser-project-settings-and-members) | `CREATE_MEMBERSHIP`, `UPDATE_MEMBERSHIP`, `DELETE_MEMBERSHIP` |
+| `ROADMAP_MODE` | [Roadmap, versions and categories](#browser-roadmaps-and-release-files) | `CREATE_VERSION`, `UPDATE_VERSION`, `DELETE_VERSION`, `CLOSE_VERSIONS`, `CREATE_CATEGORY`, `UPDATE_CATEGORY`, `DELETE_CATEGORY` |
+
+Grant only the selected mutations in `WriteOperation` in
+`tools/python_catalog.py`, including PostgreSQL sequence usage for
+inserts. Preserve HTTPS Origin and form tokens. Reload after a conflict
+(409) and check inherited roles after changes. Run the server integration
+suite with `-i /direct_browser_projects/` on each adapter. To roll back,
+disable these switches together, restart and drain pending deliveries.
+
+Keep browser project files, repositories, search, Wiki, news, documents,
+forums and project lifecycle administration on Rails. Existing activity
+events can appear without enabling the corresponding editor.
 
 ## Direct browser issues
 

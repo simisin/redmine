@@ -2753,6 +2753,172 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser projects keep read-only tabs separate from edits' do
+    modes = {'PROJECT_SETTINGS_MODE' => 'read', 'MEMBERSHIP_MODE' => 'read', 'ROADMAP_MODE' => 'read'}
+    with_project_browser(modes) do |user, project, base|
+      token = Token.find_by!(:user => user, :action => 'session')
+      token.update_columns(:created_on => 3.minutes.ago, :updated_on => 2.minutes.ago)
+      before = token.updated_on
+      assert_includes browse('/projects?query_id=11').text, 'Projects as list'
+      assert_operator token.reload.updated_on, :>, before
+      overview = browse(base)
+      %w[settings settings/members settings/versions settings/categories roadmap].each do |suffix|
+        assert overview.at_css("a[href='#{base}/#{suffix}']"), suffix
+      end
+      %w[info issues members versions categories].each do |tab|
+        page = browse("#{base}/settings?tab=#{tab}")
+        assert_nil page.at_css("form[method='post'][action='#{base}']"), tab
+      end
+      browse('/projects/new', :status => 403)
+      browse("#{base}/memberships/new", :status => 403)
+      browse("#{base}/versions/new", :status => 403)
+      browse("#{base}/bookmark", {'revision' => 'old'}, :status => 403)
+      browse(base, {'_method' => 'patch', 'project[name]' => 'Denied'}, :status => 403)
+      assert_not_equal 'Denied', project.reload.name
+      token.destroy!
+      browse(base, :status => 302, :location => '/login')
+    end
+  end
+
+  test 'direct browser projects filter private data, export and persist preferences' do
+    with_project_browser('PROJECT_MODE' => 'read+preferences') do |user, project, base|
+      project.update_column(:is_public, false)
+      user.update_column(:admin, false)
+      assert_not_includes browse('/projects').text, project.name
+      assert_not_includes browse('/projects.csv', :raw => true), project.name
+      browse(base, :status => 403)
+      User.add_to_project(user, project, Role.find(1))
+      assert_includes browse('/projects?is_public=0&display_type=list&c[]=name&c[]=last_activity_date').text, project.name
+      assert_includes browse('/projects.atom', :raw => true), project.name
+      assert_includes browse("/projects/#{project.id}").text, project.name
+      bookmark = "#{base}/bookmark"
+      fields = browser_fields(base, bookmark)
+      browse(bookmark, fields, :origin => 'https://other.example.org', :status => 403)
+      browse(bookmark, fields, :status => 302, :location => base)
+      assert_equal project.id.to_s, user.pref.reload[:bookmarked_project_ids]
+      browse(bookmark, fields, :status => 409)
+      assert_includes browse('/projects?id=bookmarks').text, project.name
+      activity = "#{base}/activity"
+      data = browser_fields(activity).merge('show_issues' => '1')
+      browse(activity, data, :status => 302)
+      assert_equal ['issues'], user.pref.reload.activity_scope
+      browse(bookmark, browser_fields(base, bookmark, 'delete'), :status => 302)
+      assert_not_includes browse('/projects?id=bookmarks').text, project.name
+      project.members.find_by!(:user_id => user.id).destroy!
+      browse(activity, :status => 403)
+    end
+  end
+
+  test 'direct browser projects show scoped activity with issue, journal, time and Wiki events' do
+    with_project_browser('ISSUE_MODE' => 'read') do |user, project, base|
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :subject => 'Project activity')
+      note = Journal.create!(:journalized => issue, :user => user, :notes => 'Status change')
+      note.details.create!(:property => 'attr', :prop_key => 'status_id', :value => issue.status_id.to_s)
+      TimeEntry.create!(:project => project, :user => user, :author => user, :issue => issue, :hours => 2,
+                        :activity_id => 9, :spent_on => Date.today, :comments => 'Work recorded')
+      page = project.wiki.pages.create!(:title => 'Planning', :content => WikiContent.new(:text => 'Plan', :author => user))
+      assert page.content.versions.exists?
+      activity = "#{base}/activity"
+      filters = '?show_issues=1&show_time_entries=1&show_wiki_edits=1'
+      labels = ['Project activity', 'Status change', 'Work recorded', 'Planning']
+      [browse(activity + filters).text, browse("#{activity}.atom#{filters}", :raw => true)].each do |body|
+        labels.each {|label| assert_includes body, label}
+      end
+      assert_includes browse('/activity').text, issue.subject
+      assert_includes browse(base).text, 'Spent time'
+      assert_includes browse('/projects?display_type=list&c[]=name&c[]=last_activity_date').text, project.name
+    end
+  end
+
+  test 'direct browser projects create children and require live settings permissions' do
+    with_project_browser('PROJECT_MODE' => 'read+create', 'PROJECT_SETTINGS_MODE' => 'edit') do |user, project, _base|
+      path = '/projects'
+      new_child = "#{path}/new?parent_id=#{project.id}"
+      data = browser_fields(new_child, path).merge(
+        'project[identifier]' => 'session-child', 'project[name]' => 'Session child', 'project[is_public]' => '0',
+        'project[parent_id]' => project.id.to_s, 'project[enabled_module_names][]' => %w[issue_tracking wiki]
+      )
+      browse(path, data.except('authenticity_token'), :status => 403)
+      browse(path, data.merge('project[name]' => ''), :status => 422)
+      assert_not Project.exists?(:identifier => 'session-child')
+      child_path = "#{path}/session-child"
+      browse(path, data, :status => 302, :location => "#{child_path}/settings")
+      child = Project.find_by!(:identifier => 'session-child')
+      assert_equal project, child.parent
+      assert_not child.is_public?
+      assert_equal %w[issue_tracking wiki], child.enabled_module_names.sort
+      assert child.wiki
+      settings = "#{child_path}/settings"
+      form = browser_fields("#{settings}?tab=info", child_path).merge('tab' => 'info', 'project[description]' => 'Changed')
+      with_busy_writer {browse(child_path, form, :status => 503)}
+      browse(child_path, form, :status => 302)
+      browse(child_path, form, :status => 409)
+      assert_equal 'Changed', child.reload.description
+      trackers = browser_fields("#{settings}/issues", child_path).merge('tab' => 'issues', 'project[tracker_ids][]' => %w[1 2])
+      browse(child_path, trackers, :status => 302)
+      assert_equal [1, 2], child.reload.tracker_ids.sort
+      current = browser_fields(settings, child_path).merge('tab' => 'info', 'project[description]' => 'Denied')
+      user.update_column(:admin, false)
+      browse(child_path, current, :status => 403)
+      assert_equal 'Changed', child.reload.description
+    ensure
+      child&.reload&.destroy!
+    end
+  end
+
+  test 'direct browser projects update memberships and propagate role changes' do
+    with_project_browser('MEMBERSHIP_MODE' => 'edit') do |_user, project, base|
+      child = Project.generate_with_parent!(project, :inherit_members => true)
+      path = "#{base}/memberships"
+      browse("#{base}/settings?tab=members")
+      form = browser_fields("#{path}/new", path).merge('membership[user_ids][]' => ['2'], 'membership[role_ids][]' => ['2'])
+      browse(path, form, :status => 302)
+      member = project.members.find_by!(:user_id => 2)
+      url = "/memberships/#{member.id}"
+      assert_includes browse("#{path}.csv", :raw => true), User.find(2).lastname
+      edit = browser_fields("#{url}/edit", url, 'put').merge('membership[role_ids][]' => %w[2 3])
+      browse(url, edit, :status => 302)
+      browse(url, edit, :status => 409)
+      assert_equal [2, 3], child.members.find_by!(:user_id => 2).role_ids.sort
+      remove = browser_fields("#{url}/edit", url, 'delete').merge('confirm' => '1')
+      browse(url, remove, :status => 302)
+      assert_not Member.exists?(:project_id => [project.id, child.id], :user_id => 2)
+    ensure
+      child&.reload&.destroy!
+    end
+  end
+
+  test 'direct browser projects manage versions and categories from release pages' do
+    with_project_browser('ROADMAP_MODE' => 'edit') do |_user, project, base|
+      list = "#{base}/versions"
+      data = browser_fields("#{list}/new", list).merge('version[name]' => 'Milestone')
+      browse(list, data, :status => 302)
+      version = project.versions.find_by!(:name => 'Milestone')
+      path = "/versions/#{version.id}"
+      assert_includes browse("#{base}/roadmap").text, version.name
+      assert_includes browse(path).text, version.name
+      edit = browser_fields("#{path}/edit", path, 'patch').merge('version[effective_date]' => '2000-01-01')
+      browse(path, edit, :status => 302)
+      browse(path, edit, :status => 409)
+      close = "#{list}/close_completed"
+      bulk = browser_fields("#{base}/settings?tab=versions", close).merge('confirm' => '1')
+      browse(close, bulk, :status => 302)
+      assert_equal 'closed', version.reload.status
+      browse(path, browser_fields("#{path}/edit", path, 'delete').merge('confirm' => '1'), :status => 302)
+      assert_not Version.exists?(version.id)
+      categories = "#{base}/issue_categories"
+      create = browser_fields("#{categories}/new", categories).merge('issue_category[name]' => 'Draft')
+      browse(categories, create, :status => 302)
+      category = project.issue_categories.find_by!(:name => 'Draft')
+      item = "/issue_categories/#{category.id}"
+      change = browser_fields("#{item}/edit", item, 'patch').merge('issue_category[name]' => 'Ready')
+      browse(item, change, :status => 302)
+      assert_equal 'Ready', category.reload.name
+      browse(item, browser_fields("#{item}/edit", item, 'delete').merge('confirm' => '1'), :status => 302)
+      assert_not IssueCategory.exists?(category.id)
+    end
+  end
+
   test 'direct browser issues restrict private history and recheck note access' do
     role = nil
     with_issue_browser('JOURNAL_MODE' => 'edit', 'REACTION_MODE' => 'edit', 'ISSUE_WRITE_MODE' => 'update') do |user, project, base|
@@ -2955,12 +3121,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       assert_equal issue, file.reload.container
       detail = "/issues/#{issue.id}"
       assert browse(detail).at_css("a[href='#{link}/readme.txt']")
-      @browser_issues['ISSUE_FILE_MODE'] = 'read'
+      @browser_modes['ISSUE_FILE_MODE'] = 'read'
       edit = "#{detail}/edit"
       removal = {:issue => {:lock_version => issue.lock_version, :deleted_attachment_ids => [file.id]}}
       browse(edit, removal, :status => 403, :csrf => issue_editor_token(browse(edit)))
       assert_equal 'File contents', browse(link, :raw => true)
-      @browser_issues['ISSUE_FILE_MODE'] = 'read+write'
+      @browser_modes['ISSUE_FILE_MODE'] = 'read+write'
       browse(edit, removal, :status => 204, :csrf => issue_editor_token(browse(edit)))
       assert_not Attachment.exists?(file.id)
       assert_not File.exist?(File.join(@browser_files, file.disk_directory, file.disk_filename))
@@ -3375,7 +3541,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
   end
 
   def browser_fields(path, action=path, method=nil)
-    form = browse(path).css("form[action='#{action}']").find do |candidate|
+    form = browse(path).css("form[method='post'][action='#{action}']").find do |candidate|
       !method || candidate.at_css("input[name='_method'][value='#{method}']")
     end
     assert form, action
@@ -3391,15 +3557,29 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert @browser_cookie && @browser_cookie != challenge
   end
 
+  def with_project_browser(modes)
+    modules = %w[issue_tracking time_tracking wiki news]
+    with_browser_workspace('/projects', modules, {'PROJECT_MODE' => 'read'}.merge(modes)) do |user, project|
+      yield user, project, "/projects/#{project.identifier}"
+    end
+  end
+
   def with_issue_browser(modes={})
+    modules = %w[issue_tracking time_tracking calendar gantt]
+    with_browser_workspace('/issues', modules, {'ISSUE_MODE' => 'read'}.merge(modes)) do |user, project|
+      yield user, project, "/projects/#{project.id}/issues"
+    end
+  end
+
+  def with_browser_workspace(path, modules, modes)
     with_browser_user do |user, password|
       with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0', :reactions_enabled => '1') do
         user.update_column(:admin, true)
-        project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking calendar gantt], :tracker_ids => [1])
-        @browser_issues = {'ISSUE_MODE' => 'read'}.merge(modes)
-        browse('/issues', :status => 302, :location => '/login')
+        project = Project.generate!(:enabled_module_names => modules, :tracker_ids => [1])
+        @browser_modes = modes
+        browse(path, :status => 302, :location => '/login')
         browser_login(user, password)
-        yield user, project, "/projects/#{project.id}/issues"
+        yield user, project
       ensure
         project&.reload&.destroy!
       end
@@ -3639,7 +3819,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_BROWSER_TIME_MODE'] = @browser_time if @browser_time
       settings['REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE'] = 'edit' if @browser_queries
       settings['REDMINE_PYTHON_CORE_FILES'] = @browser_files if @browser_files
-      @browser_issues&.each {|key, value| settings["REDMINE_PYTHON_CORE_BROWSER_#{key}"] = value}
+      @browser_modes&.each {|key, value| settings["REDMINE_PYTHON_CORE_BROWSER_#{key}"] = value}
     end
     writing = !@issue_forms && !@selection_modes && !%w[GET HEAD BROWSER].include?(method) &&
               !paths.first.to_s.end_with?('/status_by') && @agile != :plan
