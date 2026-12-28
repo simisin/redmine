@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Administrative project lists and status changes on standalone SQLite."""
+"""Administrative project lists and status changes in the standalone core."""
 
 from datetime import UTC, datetime
 from html import escape
@@ -90,10 +90,10 @@ def _error(status, messages, url):
     return page(parts, status)
 
 
-def project_management(path, credential, route, method, query, language, headers, host, body, enabled):
+def project_management(path, credential, route, method, query, language, headers, host, body, enabled, *, files=None):
     action = route["action"]
     if action == "copy":
-        return copy_project(path, credential, route["key"], method, query, language, headers, host, body, enabled)
+        return copy_project(path, credential, route["key"], method, query, language, headers, host, body, enabled, files=files)
     if action:
         if "creation" not in enabled:
             raise ProjectUnavailable

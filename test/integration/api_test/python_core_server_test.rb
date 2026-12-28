@@ -1753,6 +1753,148 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct project administration lists active projects and validates status transitions' do
+    with_project_admin do |admin|
+      source = Project.generate!(:name => 'Administrative source')
+      list = '/admin/projects?set_filter=1&f%5B%5D='
+      base = "/projects/#{source.identifier}"
+      @selection_modes = %w[PROJECT_ADMIN]
+      assert_nil issue_page(list).at_css("a[href='#{base}/copy']")
+      assert_save 403, 'GET', "#{base}/copy"
+      @selection_modes << 'PROJECT_WRITE'
+      assert issue_page(list).at_css("a[href='#{base}/copy']")
+      %w[close reopen archive unarchive].zip([5, 1, 9, 1]).each do |action, status|
+        path = "#{base}/#{action}"
+        input = issue_page(list).at_css("form[action='#{path}'] input[name=revision]")
+        assert_not_nil input, path
+        assert_save 409, 'POST', path, 'revision' => 'old'
+        assert_save 302, 'POST', path, 'revision' => input['value']
+        assert_equal status, source.reload.status
+      end
+      admin.update_column(:admin, false)
+      assert_save 403, 'GET', list
+      assert_save 403, 'GET', "#{base}/copy"
+    ensure
+      source&.reload&.destroy!
+    end
+  end
+
+  test 'direct project administration copies the same selected records as Rails' do
+    with_project_admin do |admin|
+      skip 'Requires bound storage' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+      @files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+      source = Project.find(1)
+      path = '/projects/ecookbook/copy'
+      assert_equal 8, issue_page(path).css('input[type=checkbox][name="only[]"][checked]').size
+      User.current = admin
+      actual = expected = nil
+      [%w[members versions issue_categories issues queries documents boards wiki], %w[members versions], ['']].each do |groups|
+        data = {'project[name]' => 'Python copy', 'project[identifier]' => 'python-copy',
+                'revision' => form_revision(path), 'only[]' => groups}
+        result = native([path], @headers, :method => 'POST', :payload => data).first
+        assert_equal 302, result['status'], groups.inspect
+        assert_equal '/projects/python-copy/settings', result['location']
+        actual = Project.find_by!(:identifier => 'python-copy')
+        expected = Project.copy_from(source)
+        expected.assign_attributes(:name => 'Rails copy', :identifier => 'rails-copy')
+        # Compare after commit so Rails has applied its automatic watcher callbacks.
+        Mailer.with_deliveries(false) {assert expected.copy(source, :only => groups)}
+        assert_equal project_copy_state(expected.reload), project_copy_state(actual.reload), groups.inspect
+        expected.reload.destroy!
+        actual.reload.destroy!
+      end
+    ensure
+      expected.destroy! if expected&.persisted?
+      actual.destroy! if actual&.persisted?
+      User.current = nil
+    end
+  end
+
+  test 'direct project administration preserves Wiki parents and rolls back failed copy notifications' do
+    skip 'Requires a separate worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    with_project_admin do |admin|
+      reader = User.generate!(:language => 'en', :mail_notification => 'all')
+      role = Role.generate!(:permissions => [:view_wiki_pages])
+      source = Project.generate!(:enabled_module_names => %w[wiki], :is_public => false)
+      member = User.add_to_project(reader, source, role)
+      member.update_column(:mail_notification, true)
+      parent = source.wiki.pages.create!(:title => 'Parent', :content => WikiContent.new(:text => 'Root', :author => admin))
+      source.wiki.pages.create!(:title => 'Child', :parent => parent, :protected => true,
+                                :content => WikiContent.new(:text => 'Child page', :author => admin))
+      path = "/projects/#{source.identifier}/copy"
+      copy = offline = nil
+      with_settings(:notified_events => %w[wiki_content_added], :protocol => 'https', :host_name => 'redmine.example') do
+        data = {'project[name]' => 'Wiki copy', 'project[identifier]' => 'wiki-copy', 'revision' => form_revision(path),
+                'only[]' => %w[members wiki], 'notifications' => '1'}
+        result = native([path], @headers, :method => 'POST', :payload => data, :fail_event => true).first
+        assert_equal 503, result['status']
+        assert_not Project.exists?(:identifier => 'wiki-copy')
+        assert_save 302, 'POST', path, data
+        copy = Project.find_by!(:identifier => 'wiki-copy')
+        assert copy.memberships.find_by!(:user_id => reader.id).mail_notification
+        page = copy.wiki.pages.find_by!(:title => 'Child')
+        assert page.protected
+        assert_equal copy.wiki.pages.find_by!(:title => 'Parent'), page.parent
+        assert_equal 'Child page', page.content.text
+        assert_equal 2, queued('python_wiki_notifications', 'project_id', copy.id, reader.id)
+        2.times {assert_equal [true, 'empty', 1, 0], native([], {}, :method => 'WIKI_EVENTS')}
+        assert_equal 0, queued('python_wiki_notifications', 'project_id', copy.id, reader.id)
+      end
+      data = {'project[name]' => 'Offline Wiki', 'project[identifier]' => 'offline-wiki',
+              'project[enabled_module_names][]' => [''], 'only[]' => ['wiki'], 'revision' => form_revision(path)}
+      assert_save 302, 'POST', path, data
+      offline = Project.find_by!(:identifier => 'offline-wiki')
+      assert_not offline.module_enabled?(:wiki)
+      assert_equal 2, Wiki.find_by!(:project_id => offline.id).pages.count
+    ensure
+      offline&.destroy!
+      copy&.destroy!
+      source&.reload&.destroy!
+      role&.destroy!
+      reader&.destroy!
+    end
+  end
+
+  test 'direct project administration rejects stale, unbound and unauthorized copies without partial records' do
+    with_project_admin do |admin|
+      skip 'Requires bound storage' unless ENV['REDMINE_SERVER_TEST_FILES']
+
+      @files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+      source = Project.generate!(:enabled_module_names => %w[files issue_tracking], :tracker_ids => [1])
+      path = "/projects/#{source.id}/copy"
+      data = {'project[name]' => 'Stored copy', 'project[identifier]' => 'stored-copy',
+              'revision' => form_revision(path)}
+      file = stage_file(admin, 'shared.txt', 'Shared content')
+      file.update_columns(:container_type => 'Project', :container_id => source.id, :downloads => 7)
+      assert_save 409, 'POST', path, data
+      data['revision'] = form_revision(path)
+      before = Project.order(:id).pluck(:id, :lft, :rgt)
+      @files = nil
+      assert_save 403, 'POST', path, data
+      @files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+      foreign = @headers.merge('Origin' => 'https://other.example')
+      assert_equal 403, native([path], foreign, :method => 'POST', :payload => data).first['status']
+      admin.update_column(:admin, false)
+      assert_save 403, 'POST', path, data
+      admin.update_column(:admin, true)
+      assert_equal before, Project.order(:id).pluck(:id, :lft, :rgt)
+      assert_save 302, 'POST', path, data
+      copy = Project.find_by!(:identifier => 'stored-copy')
+      attachment = copy.attachments.sole
+      assert_not_equal file.id, attachment.id
+      assert_equal 0, attachment.downloads
+      assert_equal 7, file.reload.downloads
+      assert_equal stored_path(file), stored_path(attachment)
+      assert_equal 'Shared content', File.binread(stored_path(attachment))
+    ensure
+      copy&.destroy!
+      source&.reload&.destroy!
+      File.delete(stored_path(file)) if file && File.exist?(stored_path(file))
+    end
+  end
+
   test 'direct field administration checks modes, OAuth scope, origin and current permissions' do
     with_field_admin do |admin|
       paths = %w[/custom_fields /enumerations /projects/1/settings/activities /projects/1/settings?tab=activities]
@@ -4710,6 +4852,40 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     Nokogiri::HTML(result.fetch('listing'))
   end
 
+  def with_project_admin
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    @selection_modes = %w[PROJECT_ADMIN PROJECT_WRITE]
+    yield admin
+  ensure
+    https!(false)
+    admin&.destroy!
+  end
+
+  def project_copy_state(project)
+    {
+      :modules => project.enabled_module_names.sort,
+      :trackers => project.tracker_ids.sort,
+      :members => project.memberships.order(:user_id).map {|m| [m.user_id, m.mail_notification, m.role_ids.sort]},
+      :versions => project.versions.order(:name).pluck(:name, :status, :sharing),
+      :categories => project.issue_categories.order(:name).pluck(:name, :assigned_to_id),
+      :issues => project.issues.order(:subject).map do |issue|
+        [issue.subject, issue.author_id, issue.tracker_id, issue.status_id, issue.is_private,
+         issue.parent&.subject, issue.fixed_version&.name, issue.category&.name, issue.watcher_user_ids.sort]
+      end,
+      :queries => project.queries.order(:name).map {|q| [q.name, q.type, q.visibility, q.role_ids.sort]},
+      :documents => project.documents.order(:title).pluck(:title, :category_id),
+      :boards => project.boards.order(:name).map {|b| [b.name, b.parent&.name, b.messages_count]},
+      :wiki => project.wiki.pages.order(:title).map do |page|
+        [page.title, page.parent&.title, page.protected, page.content.text, page.content.version]
+      end,
+      :files => project.attachments.order(:filename).pluck(:filename, :disk_filename, :downloads)
+    }
+  end
+
   def with_field_admin
     skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
 
@@ -5071,7 +5247,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                                         "/issues/bulk_edit", "/issues/bulk_update", "/issues/bulk_delete")
                   time_form = re.fullmatch(r"(?:/(?:projects|issues)/[^/]+)?/time_entries(?:/[^.]+)?", route)
                   csv_form = route.startswith("/imports") or route.endswith("/imports/new")
-                  form = form or selection or time_form or csv_form
+                  form = form or selection or time_form or csv_form or route == "/admin/projects"
                   if form and payload is not None and not re.fullmatch(r"/projects/[^/]+/issues(?:/new)?", route):
                       incoming = {"Origin": "https://www.example.com", **headers}
                       data, files = payload, None
@@ -5115,7 +5291,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   if (selection or time_form or csv_form) and response.status_code in (200, 422):
                       results[-1]["listing"] = response.text
                   if form and response.status_code == 200:
-                      if route.endswith("/settings/activities"):
+                      if route == "/admin/projects" or route.endswith(("/settings/activities", "/copy")):
                           results[-1]["listing"] = response.text
                       if "/roadmap" in route or route.startswith("/versions/"):
                           spent = re.search(r"<p>([0-9.]+) h spent</p>", response.text)

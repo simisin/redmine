@@ -634,6 +634,7 @@ class PythonCore:
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
         if content:
             document_upload = comment = None
+        management = MANAGEMENT.fullmatch(path) if self.project_admin_mode != "off" else None
         field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
         if field_page and field_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
@@ -644,7 +645,7 @@ class PythonCore:
                            or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_admin or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
-                           or role_page or workflow_page or field_page or roadmap or gantt_save or query_form
+                           or role_page or workflow_page or field_page or management or roadmap or gantt_save or query_form
                            or time_page or agile or issue_form
                            or issue_interaction or browser_upload or delegated or subscription
                            or watcher or menu or delete_form or bulk
@@ -686,7 +687,6 @@ class PythonCore:
                 member_page = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        management = MANAGEMENT.fullmatch(path) if self.project_admin_mode != "off" else None
         deletion = deletion_route(path, method) if self.project_delete_mode != "off" else None
         if directory or management or deletion:
             settings = None
@@ -969,7 +969,7 @@ class PythonCore:
             elif not (browser or browser_project or related or issue_interaction or browser_upload or delegated or subscription
                       or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
-                      or role_page or workflow_page or field_page or settings or category or version
+                      or role_page or workflow_page or field_page or management or settings or category or version
                       or roadmap or file_page or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
                       or wiki_admin or wiki_action or wiki_stream or editor
@@ -1064,6 +1064,8 @@ class PythonCore:
                 elif deletion:
                     mode = self.project_delete_mode
                 elif management:
+                    if server and management["action"] and not _accepts(self.project_write_mode, header):
+                        return await respond(403)
                     mode = self.project_admin_mode
                 elif directory:
                     mode = self.directory_mode
@@ -1413,6 +1415,8 @@ class PythonCore:
                             "files": self.file_mode, "roadmap": self.roadmap_mode,
                         }
                         enabled = {name for name, mode in features.items() if _accepts(mode, header)}
+                        if management and server:
+                            enabled.difference_update(("deletion", "directory", "overview"))
                         if personal and self.account_edits and header == b"x-redmine-api-key":
                             enabled.add("account")
                         result = await asyncio.to_thread(
@@ -1420,6 +1424,7 @@ class PythonCore:
                             my_page if personal else dashboard,
                             self.database, credential, management or directory or overview or activity or personal,
                             method, raw_query, language, headers, self.host, bytes(payload), enabled,
+                            **({"files": storage} if management else {}),
                         )
                     elif forum:
                         options = ForumOptions(

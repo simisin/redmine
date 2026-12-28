@@ -17,6 +17,8 @@ from python_core_project_settings import _current, project_fields
 from python_core_project_tree import ProjectTree
 from python_core_project_writes import _save
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, project_row
+from python_core_server import Reader, ServerDatabase
+from python_core_storage import FileChanges
 from python_core_time_html import _hidden
 from python_core_time_policy import local_day
 from python_core_user_editor import principal_controls
@@ -35,8 +37,6 @@ DEPENDENCIES = (
     "SELECT default_issue_query_id FROM projects WHERE id=:pid",
     "SELECT * FROM custom_values WHERE customized_type='Project' AND customized_id=:pid",
     "SELECT * FROM member_roles WHERE member_id IN (SELECT id FROM members WHERE project_id=:pid)",
-    "SELECT * FROM groups_users WHERE group_id IN (SELECT user_id FROM members WHERE project_id=:pid)",
-    "SELECT * FROM queries_roles WHERE query_id IN (SELECT id FROM queries WHERE project_id=:pid)",
     "SELECT * FROM wikis WHERE project_id=:pid",
     f"SELECT * FROM wiki_contents WHERE page_id IN ({PAGES})",
     f"SELECT * FROM issue_relations WHERE issue_from_id IN ({ISSUES}) OR issue_to_id IN ({ISSUES})",
@@ -53,10 +53,13 @@ DEPENDENCIES = (
 def _inventory(db, pid):
     # Hash the reviewed rows, including dependencies not represented by the eight counts.
     remaining = 32 * 1024 * 1024
+    bindings = {"pid": pid, "limit": MAX_VALUES + 1}
 
-    def rows(sql):
+    def rows(sql, order=None):
+        if order is None:
+            order = "id" if isinstance(db, Reader) else "rowid"
         nonlocal remaining
-        for number, row in enumerate(db.execute(sql + " ORDER BY rowid LIMIT :limit", {"pid": pid, "limit": MAX_VALUES + 1})):
+        for number, row in enumerate(db.execute(sql + f" ORDER BY {order} LIMIT :limit", bindings)):
             remaining -= sum(len(v.encode()) if isinstance(v, str) else len(v) if isinstance(v, bytes) else 8 for v in row)
             if number >= MAX_VALUES or remaining < 0:
                 raise ValueError("Project copy exceeds the snapshot limit")
@@ -65,7 +68,15 @@ def _inventory(db, pid):
     sources = {key: f"SELECT * FROM {key} WHERE project_id=:pid" for key in GROUPS if key != "wiki"}
     sources["wiki"] = f"SELECT * FROM wiki_pages WHERE id IN ({PAGES})"
     counts = {key: related(rows(sql)) for key, sql in sources.items()}
-    return counts, [related(rows(sql)) for sql in DEPENDENCIES]
+    dependencies = [related(rows(sql)) for sql in DEPENDENCIES]
+    # These two join tables have no surrogate ID on Redmine databases.
+    dependencies.append(related(rows("""
+        SELECT * FROM groups_users WHERE group_id IN (SELECT user_id FROM members WHERE project_id=:pid)
+    """, "group_id,user_id")))
+    dependencies.append(related(rows("""
+        SELECT * FROM queries_roles WHERE query_id IN (SELECT id FROM queries WHERE project_id=:pid)
+    """, "query_id,role_id")))
+    return counts, dependencies
 
 
 def _state(db, caller, tree, source, now, settings):
@@ -123,7 +134,7 @@ def _input(headers, host, body):
     return meta.get("revision"), selected, meta.get("notifications") == "1", attrs
 
 
-def copy_project(path, credential, key, method, query, language, headers, host, body, enabled):
+def copy_project(path, credential, key, method, query, language, headers, host, body, enabled, *, files=None):
     if "creation" not in enabled:
         raise ProjectUnavailable
     if query:
@@ -161,6 +172,7 @@ def copy_project(path, credential, key, method, query, language, headers, host, 
             return _render(source, state, selected, notify, attrs, json.loads(result.body)["errors"], 422)
         project = json.loads(result.body)["project"]
         destination = project_row(db, str(project["id"]), caller)
-        copy_records(db, caller, source, destination, selected, notify, now, settings)
+        storage = FileChanges(path, files) if isinstance(path, ServerDatabase) else None
+        copy_records(db, caller, source, destination, selected, notify, now, settings, storage)
         target = base(destination) + "/settings" if "settings" in enabled else "/admin/projects"
         return WriteResponse(302, location=target.encode())

@@ -28,7 +28,7 @@ def _members(db, source, pid):
     for uid, mail, role in rows:
         grants.add(pid, uid, role)
         if mail:
-            db.execute("UPDATE members SET mail_notification=1 WHERE project_id=? AND user_id=?", (pid, uid))
+            db.execute("UPDATE members SET mail_notification=TRUE WHERE project_id=? AND user_id=?", (pid, uid))
 
 
 def _wiki(db, source, project, stamp, events, hooks, attach):
@@ -41,8 +41,9 @@ def _wiki(db, source, project, stamp, events, hooks, attach):
         wid = existing[0]
         db.execute("UPDATE wikis SET start_page=?,status=? WHERE id=?", (wiki["start_page"], wiki["status"], wid))
     else:
-        wid = db.execute("INSERT INTO wikis(project_id,start_page,status) VALUES(?,?,?)",
-                         (pid, wiki["start_page"], wiki["status"])).lastrowid
+        db.execute("INSERT INTO wikis(project_id,start_page,status) VALUES(?,?,?)",
+                   (pid, wiki["start_page"], wiki["status"]))
+        wid = db.execute("SELECT id FROM wikis WHERE project_id=?", (pid,)).fetchone()[0]
     pages = bounded_rows(db, """
         SELECT p.id,p.title,p.protected,p.parent_id,c.text,c.comments,c.author_id
         FROM wiki_pages p JOIN wiki_contents c ON c.page_id=p.id WHERE p.wiki_id=? ORDER BY p.id
@@ -50,7 +51,7 @@ def _wiki(db, source, project, stamp, events, hooks, attach):
     ids = {}
     for page in pages:
         new = db.execute("INSERT INTO wiki_pages(wiki_id,title,protected,created_on) VALUES(?,?,?,?)",
-                         (wid, page["title"], page["protected"], stamp)).lastrowid
+                         (wid, page["title"], bool(page["protected"]), stamp)).lastrowid
         ids[page["id"]] = new
         _revision(db, new, page["author_id"], None, page["text"], page["comments"], 1, stamp)
         attach("WikiPage", page["id"], new)
@@ -108,7 +109,7 @@ def _defaults(db, model, pid, rid, today):
     save_fields(db, model, rid, changes)
 
 
-def copy_records(db, caller, source, project, selected, notify, now, settings):
+def copy_records(db, caller, source, project, selected, notify, now, settings, storage):
     old, pid = source["id"], project["id"]
     today = local_day(db, caller.uid, now)
     stamp = now.strftime("%Y-%m-%d %H:%M:%S.%f")
@@ -120,6 +121,10 @@ def copy_records(db, caller, source, project, selected, notify, now, settings):
                             (kind, original))
         if any(not extension_allowed(name, settings) for _, name in rows):
             raise ProjectUnavailable
+        if rows and storage is not None and not db.storage_verified:
+            if storage.root is None:
+                raise ProjectUnavailable
+            storage.check(db)
         bind_attachments(db, destination, [aid for aid, _ in rows], kind=kind)
 
     attach("Project", old, pid)
