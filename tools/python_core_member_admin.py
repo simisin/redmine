@@ -10,7 +10,7 @@ from python_core_group_admin import PAGES, READ, STYLE, _collection, _filter, _n
 from python_core_issue_bulk_form import page
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_membership_writes import (
-    OPERATIONS, GrantChanges, _editable, _form, _validate_batch, apply_roles, bounded_rows,
+    OPERATIONS, GrantChanges, _editable, _form, _validate_batch, apply_roles, assignment_revision, bounded_rows,
 )
 from python_core_memberships import PRINCIPALS, membership_items
 from python_core_issues import editor_snapshot
@@ -114,6 +114,8 @@ def user_projects(path, route, method, credential, query, headers, body, host, w
             return page(parts + project_tab(db, caller, uid, writable and grants, user=user))
         options = project_options(db, mid)
         revision = _revision(db, caller, user, mid, options, user=True)
+        if session:
+            revision = assignment_revision(db, revision)
         if operation:
             if session:
                 failure = verify_admin(session, attempts, caller, route[0], meta, method.lower())
@@ -295,6 +297,8 @@ def member_admin(path, route, method, credential, query, headers, body, *, host,
             session.check_form_token(action, meta.get("authenticity_token", ""))
         roles = role_choices(db)
         revision = _revision(db, caller, project, mid, (roles, sorted(editable)))
+        if session:
+            revision = assignment_revision(db, revision)
         if operation:
             return _change(method, meta, revision, back,
                            lambda: _save(db, caller, pid, mid, member, method, pairs, editable))

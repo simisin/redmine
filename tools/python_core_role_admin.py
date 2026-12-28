@@ -7,7 +7,7 @@ from html import escape
 from urllib.parse import parse_qsl, urlencode
 
 from python_catalog import MAX_ROWS, WriteOperation
-from python_core_auth import authenticated_snapshot
+from python_core_issues import editor_snapshot
 from python_core_group_admin import STYLE
 from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
@@ -17,10 +17,11 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, query_parameters, tracker_settings,
 )
 from python_core_role_writes import (
-    ANONYMOUS, DEFAULTS, LIMITS, MODULES, NON_MEMBER, TRACKED, VISIBILITY, delete_role, save_role, update_matrix,
+    ANONYMOUS, DEFAULTS, LIMITS, MODULES, NON_MEMBER, TRACKED, VISIBILITY, delete_role, matrix_changes, save_role, update_matrix,
 )
 from python_core_time_columns import CSVTooLarge, csv_document
 from python_core_time_html import _hidden
+from python_core_user_editor import admin_confirmation, verify_admin
 from python_core_wiki_render import _start
 from python_core_workflow_writes import workflow_rules
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
@@ -65,7 +66,12 @@ def _failure(message, status=422):
     return page([_start("Roles", STYLE), f'<p role="alert">{escape(message)}</p><a href="/roles">Roles</a>'], status)
 
 
-def _report(query, roles, locale, export, writable, revision):
+def _matrix_revision(revision, selected):
+    # The form authorizes only the columns that were displayed, including unchecked ones.
+    return sha256(repr((revision, sorted(selected))).encode()).hexdigest()
+
+
+def _report(query, roles, locale, export, writable, revision, session):
     if len(query) > 8192:
         raise InvalidProjectQuery
     try:
@@ -107,6 +113,8 @@ def _report(query, roles, locale, export, writable, revision):
     if len(selected) > 32:
         return page(parts + ["<p>Select up to 32 roles to compare.</p>"])
     if writable:
+        if session:
+            revision = _matrix_revision(revision, selected)
         parts += ['<form method="post" action="/roles/permissions">', _hidden("revision", revision)]
         parts.extend(_hidden(f"permissions[{rid}][]", "") for rid in selected)
     parts.append('<div class="matrix" tabindex="0" role="region" aria-label="Permissions"><table><thead><tr>'
@@ -125,6 +133,7 @@ def _report(query, roles, locale, export, writable, revision):
         parts.append("</tr>")
     parts.append("</tbody></table></div>")
     if writable:
+        parts.append(admin_confirmation(session, "/roles/permissions", revision))
         parts.append('<button type="submit">Save permissions</button></form>')
     return page(parts)
 
@@ -156,7 +165,7 @@ def _check(key, value, title, selected):
     return f'<label class="check"><input type="checkbox" name="{key}" value="{value}"{checked}>{escape(title)}</label>'
 
 
-def _editor(db, roles, rid, source, locale, revision, trackers, activities, managed, members):
+def _editor(db, roles, rid, source, locale, revision, trackers, activities, managed, members, session, deletable):
     row = roles[rid] if rid else DEFAULTS
     parent = roles[source] if source else row
     builtin = row["builtin"]
@@ -223,7 +232,9 @@ def _editor(db, roles, rid, source, locale, revision, trackers, activities, mana
         for tid, name in trackers.items():
             parts.append(_check(field, tid, name, tid in selected.get(key, set())))
         parts.append("</div></fieldset>")
-    parts.append('</div><div class="actions"><button>Save role</button><a href="/roles">Cancel</a></div></form>')
+    parts.append('</div>')
+    parts.append(admin_confirmation(session, action, revision, "put" if rid else "post"))
+    parts.append('<div class="actions"><button>Save role</button><a href="/roles">Cancel</a></div></form>')
     if rid and not builtin:
         if members is not None:
             parts.append("<h2>Projects using this role</h2>")
@@ -235,18 +246,21 @@ def _editor(db, roles, rid, source, locale, revision, trackers, activities, mana
             """, (rid,)):
                 link = f'<a href="/projects/{pid}/settings/members">{escape(name)}</a>'
                 parts.append(f'<p>{link if members else escape(name)}</p>')
-        else:
+        elif deletable:
             parts.extend([f'<form action="{action}" method="post">', _hidden("_method", "delete"),
-                          _hidden("revision", revision), '<label class="check"><input type="checkbox" required '
+                          _hidden("revision", revision), admin_confirmation(session, action, revision, "delete"),
+                          '<label class="check"><input type="checkbox" required '
                           'name="confirm" value="1">Delete this role and its workflow rules</label>',
                           '<button class="danger">Delete role</button></form>'])
     return page(parts)
 
 
-def _submission(route, method, headers, host, body):
+def _submission(route, method, headers, host, body, session):
     check_form_request(headers, host)
     fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=4096)
     keys = {"_method", "revision", "confirm", "copy_workflow_from"}
+    if session:
+        keys.update(("authenticity_token", "sudo_password"))
     meta = unique_fields([(k, v) for k, v in fields if k in keys])
     pairs = [(k, v) for k, v in fields if k not in keys]
     if "_method" in meta:
@@ -265,10 +279,11 @@ def _submission(route, method, headers, host, body):
         operation = WriteOperation.DELETE_ROLE
     else:
         operation = WriteOperation.UPDATE_ROLE if route["id"] else WriteOperation.CREATE_ROLE
-    return operation, meta, pairs
+    return method, operation, meta, pairs
 
 
-def role_admin(path, route, method, credential, query, headers, body, *, host, language, writable, members, workflows=False):
+def role_admin(path, route, method, credential, query, headers, body, *, host, language, writable, members,
+               workflows=False, session=None, attempts=None, deletable=True):
     writing = method not in READ
     if (writing or route["edit"] or route["new"]) and not writable:
         raise ProjectUnavailable
@@ -277,10 +292,16 @@ def role_admin(path, route, method, credential, query, headers, body, *, host, l
     rid = identifier(route["id"]) if route["id"] else None
     operation = None
     if writing:
-        operation, meta, pairs = _submission(route, method, headers, host, body)
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+        method, operation, meta, pairs = _submission(route, method, headers, host, body, session)
+        if method == "DELETE" and not deletable:
+            raise ProjectUnavailable
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         if not caller.admin:
             raise ProjectUnavailable
+        if writing and session:
+            failure = verify_admin(session, attempts, caller, route[0], meta, method.lower())
+            if failure:
+                return failure
         locale = anonymous_locale(caller_language(db, caller.uid, language_settings(db)), language)
         roles = {r["id"]: dict(r) for r in bounded_rows(db, """
             SELECT id,name,builtin,position,assignable,permissions,settings,issues_visibility,users_visibility,
@@ -309,20 +330,32 @@ def role_admin(path, route, method, credential, query, headers, body, *, host, l
                 # A new role can copy the rules of any source selected at submission.
                 for rule in workflow_rules(db):
                     digest.update(repr(rule).encode())
+            elif session and deletable and not assigned and not roles[rid]["builtin"]:
+                # A deletion also removes the role's workflow, field and saved query links.
+                for rule in workflow_rules(db):
+                    if rule.role == rid:
+                        digest.update(repr(rule).encode())
+                for table, column in (("custom_fields_roles", "custom_field_id"), ("queries_roles", "query_id")):
+                    links = bounded_rows(db, f"SELECT {column} FROM {table} WHERE role_id=? ORDER BY {column}", (rid,))
+                    digest.update(repr((table, [row[0] for row in links])).encode())
         revision = digest.hexdigest()
         if not writing:
             if route["matrix"]:
-                return _report(query, roles, locale, bool(route["csv"]), writable, revision)
+                return _report(query, roles, locale, bool(route["csv"]), writable, revision, session)
             source = identifier(params["copy"]) if params.get("copy") else None
             if source and source not in roles:
                 raise ProjectNotFound
             return _editor(db, roles, rid, source, locale, revision, trackers, activities, managed,
-                           members if assigned else None)
+                           members if assigned else None, session, deletable)
+        if operation == WriteOperation.UPDATE_PERMISSIONS:
+            changes = matrix_changes(roles, pairs)
+            if session:
+                revision = _matrix_revision(revision, changes)
         if meta.get("revision") != revision:
             return _failure("Roles have changed. Reload the form and try again.", 409)
         error = None
         if operation == WriteOperation.UPDATE_PERMISSIONS:
-            update_matrix(db, roles, pairs)
+            update_matrix(db, roles, changes)
         elif operation == WriteOperation.DELETE_ROLE:
             if meta.get("confirm") != "1":
                 return _failure("Confirm deletion first.")

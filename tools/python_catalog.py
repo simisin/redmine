@@ -1117,6 +1117,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
     if operation in (WriteOperation.CREATE_USER_FORM, WriteOperation.UPDATE_USER_FORM, WriteOperation.LOCK_USER,
                      WriteOperation.DELETE_USER, WriteOperation.CREATE_GROUP, WriteOperation.UPDATE_GROUP,
                      WriteOperation.DELETE_GROUP, WriteOperation.ADD_GROUP_USERS, WriteOperation.REMOVE_GROUP_USERS,
+                     WriteOperation.CREATE_ROLE, WriteOperation.UPDATE_ROLE, WriteOperation.UPDATE_PERMISSIONS,
+                     WriteOperation.DELETE_ROLE,
                      WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
                      WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT,
                      WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from hashlib import sha256
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, WriteOperation, _boolean, _identity, document
@@ -87,6 +88,19 @@ def bounded_rows(db, sql, args, limit=MAX_VALUES):
     if len(rows) > limit:
         raise ValueError("Membership operation exceeds row limit")
     return rows
+
+
+def assignment_revision(db, revision):
+    """Expire open browser assignments when a role's effective permissions change."""
+    digest = sha256(revision.encode())
+    for sql in (
+        """SELECT id,builtin,name,assignable,permissions,settings,issues_visibility,
+                  users_visibility,time_entries_visibility,all_roles_managed FROM roles ORDER BY id""",
+        "SELECT role_id,managed_role_id FROM roles_managed_roles ORDER BY role_id,managed_role_id",
+    ):
+        for row in bounded_rows(db, sql, ()):
+            digest.update(repr(tuple(row)).encode())
+    return digest.hexdigest()
 
 
 def _editable(db, caller, project):

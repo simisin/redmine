@@ -2420,6 +2420,65 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser role administration copies workflows and saves only displayed permissions' do
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        admin.update_column(:admin, true)
+        @browser_modes = {'ROLE_ADMIN_MODE' => 'read'}
+        browser_login(admin, password)
+        assert browse('/my/account').at_css('a[href="/roles"]')
+        assert_nil browse('/roles').at_css('a[href="/roles/new"]')
+        browse('/roles/new', :status => 403)
+        @browser_modes['ROLE_ADMIN_MODE'] = 'edit'
+        sudo = {'sudo_password' => password}
+        attrs = browser_fields('/roles/new?copy=2', '/roles').merge(sudo).merge(
+          'role[name]' => 'Local planning', 'role[permissions][]' => %w[view_issues edit_issues], 'copy_workflow_from' => '2'
+        )
+        browse('/roles', attrs, :status => 302, :location => '/roles')
+        role = Role.find_by!(:name => 'Local planning')
+        count = WorkflowRule.where(:role_id => 2).count
+        assert_operator count, :>, 0
+        assert_equal count, WorkflowRule.where(:role_id => role.id).count
+        path = "/roles/#{role.id}"
+        assert_nil browse("#{path}/edit").at_css("input[value='delete']")
+        change = browser_fields("#{path}/edit", path, 'put').merge(sudo).merge(
+          'role[all_roles_managed]' => '0', 'role[managed_role_ids][]' => ['2'], 'role[assignable]' => '0',
+          'role[permissions_all_trackers][view_issues]' => '0', 'role[permissions_tracker_ids][view_issues][]' => %w[1 3],
+          'role[issues_visibility]' => 'own'
+        )
+        browse(path, change, :status => 302, :location => '/roles')
+        assert_not role.reload.assignable?
+        assert_equal 'own', role.issues_visibility
+        assert_equal [2], role.managed_role_ids
+        assert_equal [1, 3], role.permissions_tracker_ids(:view_issues).sort
+        browse(path, change, :status => 409)
+        matrix = '/roles/permissions'
+        fields = browser_fields("#{matrix}?ids[]=#{role.id}", matrix).merge(sudo)
+        fields["permissions[#{role.id}][]"] = %w[view_issues manage_members]
+        browse(matrix, fields.merge('permissions[2][]' => ['']), :status => 409)
+        assert_includes role.reload.permissions, :edit_issues
+        browse(matrix, fields, :status => 302, :location => '/roles')
+        assert_includes role.reload.permissions, :manage_members
+        assert_not_includes role.permissions, :edit_issues
+
+        @browser_modes['ROLE_DELETE_MODE'] = 'delete'
+        removal = browser_fields("#{path}/edit", path, 'delete').merge(sudo).merge('confirm' => '1')
+        project = Project.generate!
+        member = User.add_to_project(admin, project, role)
+        browse(path, removal, :status => 409)
+        assert_nil browse("#{path}/edit").at_css("input[value='delete']")
+        member.destroy!
+        removal = browser_fields("#{path}/edit", path, 'delete').merge(sudo).merge('confirm' => '1')
+        browse(path, removal, :status => 302, :location => '/roles')
+        assert_not Role.exists?(role.id)
+        assert_not WorkflowRule.exists?(:role_id => role.id)
+      ensure
+        project&.reload&.destroy!
+        role.destroy! if role && Role.exists?(role.id)
+      end
+    end
+  end
+
   test 'direct policy role forms preserve managed roles and protect builtins and assigned roles' do
     https!
     @policies = :edit
