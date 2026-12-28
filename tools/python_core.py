@@ -188,7 +188,7 @@ class PythonCore:
         if isinstance(database, ServerDatabase):
             transfers = (download_mode, attachment_write_mode, file_write_mode, document_attachment_mode)
             writes = (browser_mode, news_write_mode, news_comment_mode, document_write_mode, forum_write_mode,
-                      repository_write_mode, wiki_write_mode, wiki_action_mode,
+                      repository_write_mode, wiki_write_mode, wiki_action_mode, field_admin_write_mode,
                       project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
@@ -634,12 +634,18 @@ class PythonCore:
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
         if content:
             document_upload = comment = None
+        field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
+        if field_page and field_page["settings"] == "settings":
+            raw_tab = scope.get("query_string", b"")
+            if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) != b"tab=activities":
+                field_page = None
         if server and not (browser or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or search_page or autocomplete or repository or related or file_page
                            or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_admin or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
-                           or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
+                           or role_page or workflow_page or field_page or roadmap or gantt_save or query_form
+                           or time_page or agile or issue_form
                            or issue_interaction or browser_upload or delegated or subscription
                            or watcher or menu or delete_form or bulk
                            or path in HEALTH or path in CATALOG or any(
@@ -664,11 +670,6 @@ class PythonCore:
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
         streaming = (binary or forum_upload(forum, method, headers) or content and content["upload"]
                      or file_page and method == "POST" and not file_page["id"])
-        field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
-        if field_page and field_page["settings"] == "settings":
-            raw_tab = scope.get("query_string", b"")
-            if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) != b"tab=activities":
-                field_page = None
         browser_roadmap = use_roadmap and roadmap
         browser_files = use_files and file_page
         if browser_roadmap and roadmap["view"] == "/status_by":
@@ -679,7 +680,7 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) <= 2048 and unquote_to_bytes(raw_tab) == b"tab=members":
                 settings = None
-            elif server and not (settings or roadmap or forum):
+            elif server and not (settings or roadmap or forum or field_page):
                 return await respond(404)
             elif settings or field_page or roadmap or forum or use_members:
                 member_page = None
@@ -968,7 +969,8 @@ class PythonCore:
             elif not (browser or browser_project or related or issue_interaction or browser_upload or delegated or subscription
                       or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
-                      or role_page or workflow_page or settings or category or version or roadmap or file_page or relation or gantt_save
+                      or role_page or workflow_page or field_page or settings or category or version
+                      or roadmap or file_page or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
                       or wiki_admin or wiki_action or wiki_stream or editor
                       or content or forum or comment or document_upload or content_reaction
@@ -1465,7 +1467,7 @@ class PythonCore:
                             handler = partial(project_settings, self.database, settings, language=language,
                                               writable=_accepts(self.project_write_mode, header),
                                               roadmap=_accepts(self.roadmap_mode, header),
-                                              activities=not server and _accepts(self.field_admin_mode, header),
+                                              activities=_accepts(self.field_admin_mode, header),
                                               members=_accepts(self.membership_mode, header))
                         elif roadmap:
                             downloads = self.files is not None and _accepts(self.download_mode, header)

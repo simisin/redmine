@@ -297,7 +297,8 @@ every required switch.
   with permission to disable inheritance must confirm the change. The
   [Members tab](#direct-group-and-member-forms) has separate switches.
   [Versions and categories](#direct-roadmaps-and-release-management) use
-  the roadmap switches. Keep other tabs and unsupported fields on Rails.
+  the roadmap switches. The [Activities tab](#direct-custom-fields-and-enumerations)
+  uses the field administration switches. Keep unsupported fields on Rails.
 
 ### Direct roadmaps and release management
 
@@ -474,6 +475,42 @@ The same credential must pass the read and applicable write checks.
 For local sessions, use [browser issue settings](#direct-browser-issues).
 Run the server suite with `-i /direct_agile/` on each adapter to
 compare card order, persisted history, stale writes and WIP enforcement.
+
+## Direct custom fields and enumerations
+
+Use a separate plugin-free PostgreSQL or MySQL test copy behind HTTPS and
+the [dedicated writer](#direct-project-and-issue-writes). Enable REST.
+Set `REDMINE_PYTHON_CORE_FIELD_ADMIN_MODE` to `oauth` or `oauth+api-key`
+for HTML reads. Enable `REDMINE_PYTHON_CORE_FIELD_ADMIN_WRITE_MODE` for
+the same credentials to edit. Both switches default to `off`. Restart
+the service after changes. Browser cookies and the separate custom field
+REST switches do not enable these forms.
+
+Require administrator access, including the OAuth `admin` scope for
+bearer tokens, except for [project activities](#custom-fields-enumerations-and-project-activities).
+Delegated edits require `manage_project_activities` on a project with time
+tracking enabled. Use only the required grants in `tools/python_catalog.py`
+and include PostgreSQL sequence usage for inserts.
+
+| Area | Writer operations |
+| --- | --- |
+| Field definitions and copies | `CREATE_FIELD`, `UPDATE_FIELD`, `DELETE_FIELD` |
+| Enumeration choices on a field | `CREATE_FIELD_CHOICE`, `UPDATE_FIELD_CHOICES`, `DELETE_FIELD_CHOICE` |
+| Shared priorities, document categories and activities | `CREATE_ENUMERATION`, `UPDATE_ENUMERATION`, `DELETE_ENUMERATION` |
+| Activity overrides | `UPDATE_ACTIVITIES`, `RESET_ACTIVITIES` |
+
+Compare role, project and tracker assignments with Rails before use.
+Turning off multiple values requires confirmation when values exist.
+The editor keeps the highest value ID per owner. Back up the database
+before confirming a collapse, reassignment or removal. A reset stops
+if a role still uses the project activity. Resolve the default and retry.
+Keep unsupported formats and attachment-backed edits on Rails.
+
+Run the [server integration suite](#direct-postgresql-and-mysql-reads)
+with `REDMINE_SERVER_TEST_WRITER` and `-i /direct_field_administration/`
+on both adapters. Test stale forms, revocation, hidden values, linked
+records and blocked resets. To roll back, turn off both modes and restart.
+Disabling the editor leaves committed changes in place.
 
 ## Direct role and workflow administration
 
@@ -3000,7 +3037,7 @@ Enable both file writes and attachment writes for the same credential type on an
 
 ### Custom fields, enumerations and project activities
 
-On a disposable plugin-free SQLite copy behind a trusted HTTPS gateway, enable `REDMINE_PYTHON_CORE_FIELD_ADMIN_MODE` for HTML reads and `REDMINE_PYTHON_CORE_FIELD_ADMIN_WRITE_MODE` separately for same-origin writes. Each defaults to `off` and accepts `oauth` or `oauth+api-key`. The JSON and XML switches remain independent.
+On a disposable plugin-free SQLite or [server copy](#direct-custom-fields-and-enumerations) behind a trusted HTTPS gateway, enable `REDMINE_PYTHON_CORE_FIELD_ADMIN_MODE` for HTML reads and `REDMINE_PYTHON_CORE_FIELD_ADMIN_WRITE_MODE` separately for same-origin writes. Each defaults to `off` and accepts `oauth` or `oauth+api-key`. The JSON and XML switches remain independent.
 
 - Administrators can define and copy built-in fields at `/custom_fields`, set roles, trackers and projects, manage list defaults, and edit enumeration choices. Saved formats are immutable. Confirming a switch to single values retains the highest custom value ID per record. Review replacements before deleting a choice or a field.
 - Use `/enumerations` for shared priorities, document categories and time activities. Reassign linked records to a different item of the same type before deletion.

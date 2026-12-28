@@ -221,7 +221,7 @@ def _choices(db, data, key, option, rev, method, meta, pairs, writable):
             raise InvalidProjectQuery
         position = max((r["position"] for r in data.enums.values()), default=0) + 1
         db.execute("INSERT INTO custom_field_enumerations(custom_field_id,name,active,position) VALUES(?,?,?,?)",
-                   (key, name, active, position))
+                   (key, name, bool(active), position))
     elif method in ("PUT", "PATCH"):
         updates = {}
         flags = {f"custom_field_enumerations[{k}][active]" for k in data.enums}
@@ -235,7 +235,7 @@ def _choices(db, data, key, option, rev, method, meta, pairs, writable):
             raise InvalidProjectQuery
         for item, row in updates.items():
             db.execute("UPDATE custom_field_enumerations SET name=?,active=?,position=? WHERE id=? AND custom_field_id=?",
-                       (checked_name(row["name"], 60), flag(row["active"]), number(row["position"]), item, key))
+                       (checked_name(row["name"], 60), bool(flag(row["active"])), number(row["position"]), item, key))
     else:
         parts = heading(data.row["name"] + " values")
         if not writable:
