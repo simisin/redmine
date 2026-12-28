@@ -169,14 +169,20 @@ def _author(db, rid, author):
 
 def _link(db, repo, revision, change_id, keywords):
     for number in _references(revision.message, keywords):
-        db.execute("""INSERT INTO changesets_issues(changeset_id,issue_id)
-            SELECT ?,i.id FROM issues i JOIN projects p ON p.id=i.project_id JOIN projects owner ON owner.id=?
+        # MySQL cannot read the insert target in this nested duplicate check.
+        # The caller holds the writer lock throughout both statements.
+        eligible = db.execute("""SELECT i.id FROM issues i
+            JOIN projects p ON p.id=i.project_id JOIN projects owner ON owner.id=?
             WHERE i.id=? AND (? OR p.id=owner.id OR (p.lft<owner.lft AND p.rgt>owner.rgt)
                 OR (owner.lft<p.lft AND owner.rgt>p.rgt)) AND NOT EXISTS (
                 SELECT 1 FROM changesets_issues ci JOIN changesets cs ON ci.changeset_id=cs.id
                 JOIN repositories r ON r.id=cs.repository_id WHERE ci.issue_id=i.id AND cs.scmid=?
-                AND r.url=? AND r.root_url IS ? AND r.type='Repository::Git')""",
-            (change_id, repo["project_id"], number, keywords[1], revision.sha, repo["url"], repo["root_url"]))
+                AND r.url=? AND (r.root_url=? OR (r.root_url IS NULL AND ? IS NULL))
+                AND r.type='Repository::Git')""",
+            (repo["project_id"], number, keywords[1], revision.sha, repo["url"],
+             repo["root_url"], repo["root_url"])).fetchone()
+        if eligible:
+            db.execute("INSERT INTO changesets_issues(changeset_id,issue_id) VALUES(?,?)", (change_id, number))
 
 
 def save(db, repo, revisions, ref, head):

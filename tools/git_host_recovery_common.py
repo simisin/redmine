@@ -295,10 +295,11 @@ def rails_environment(*, registry: str | None = None, root: str | None = None) -
 
 
 def native_recovery():
-    """Select the same policy-checked SQLite worker as regular signed imports."""
-    if "REDMINE_GIT_SYNC_NATIVE_SQLITE_DB" not in os.environ:
+    """Select the same policy-checked worker as regular signed imports."""
+    from tools.git_host_sync_worker import Bridge, native_requested
+
+    if not native_requested():
         return None
-    from tools.git_host_sync_worker import Bridge
 
     backend = Bridge().native
     if backend is None or getattr(backend, "applications_only", False):

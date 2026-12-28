@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""SQLite backend for signed push inspection, import and retry."""
+"""Native backend for signed push inspection, import and retry."""
 
 import os
 import sqlite3
@@ -7,7 +7,8 @@ import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
-from python_catalog import WriteOperation, _snapshot, delivery_snapshot
+from python_catalog import WriteOperation, _snapshot
+from python_core_server import ServerDatabase
 from python_core_git_changesets import history, save
 from python_core_git_links import _directory, _lock
 from python_core_git_worker_common import connection, require, stamp
@@ -61,7 +62,7 @@ class NativeSync:
     """Retain the selection made by this worker until its guarded write."""
 
     def __init__(self, worker, database, locks, registry, mirrors):
-        require(database.is_absolute())
+        require(database.writer if isinstance(database, ServerDatabase) else database.is_absolute())
         _directory(locks)
         self.worker = worker
         self.database = database
@@ -78,26 +79,30 @@ class NativeSync:
             require(path == locked[0] and os.path.samestat(path.lstat(), os.fstat(locked[1])))
         return path
 
+    def _open(self, operation=None):
+        server = isinstance(self.database, ServerDatabase)
+        return _snapshot(self.database, anonymous=False, record_token_use=False, operation=operation,
+                         git_push=server, delivery=not server)
+
     @contextmanager
     def _transaction(self, rid, operation=None):
         with _lock(self.locks, rid) as check:
-            with _snapshot(self.database, anonymous=False, record_token_use=False,
-                           operation=operation, delivery=True) as db:
+            with self._open(operation) as db:
                 yield db
                 check()
 
     def _page(self, cursor):
         self.selected.clear()
         pending = []
-        with delivery_snapshot(self.database) as db:
+        with self._open() as db:
             rows = db.execute(f"""SELECT d.* FROM git_host_deliveries d
                 JOIN git_host_connections c ON c.id=d.git_host_connection_id
                 JOIN projects p ON p.id=c.project_id AND p.status=1
                 JOIN repositories r ON r.id=c.repository_id AND r.project_id=p.id
-                WHERE c.active=1 AND c.sync_enabled=1 AND r.type='Repository::Git' AND r.git_host_reference_only=1
+                WHERE c.active=TRUE AND c.sync_enabled=TRUE AND r.type='Repository::Git' AND r.git_host_reference_only=TRUE
                 AND EXISTS (SELECT 1 FROM enabled_modules WHERE project_id=p.id AND name='repository')
                 AND (SELECT count(*) FROM git_host_connections
-                     WHERE repository_id=r.id AND active=1 AND sync_enabled=1)=1
+                     WHERE repository_id=r.id AND active=TRUE AND sync_enabled=TRUE)=1
                 AND d.id>? AND {DUE} ORDER BY d.id LIMIT ?""", (cursor, stamp(), self.worker.PAGE_SIZE))
             for row in rows:
                 c = connection(db, row["git_host_connection_id"])
@@ -143,7 +148,7 @@ class NativeSync:
             return target
 
     def _write(self, command, delivery, value, deadline, locked):
-        with delivery_snapshot(self.database) as db:
+        with self._open() as db:
             row = db.execute("SELECT * FROM git_host_deliveries WHERE id=?", (delivery,)).fetchone()
             if not row:
                 return {"status": "skipped"}

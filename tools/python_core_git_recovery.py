@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Operator-authorized fast-forward recovery on the native SQLite importer."""
+"""Operator-authorized fast-forward recovery on the native importer."""
 
 import hashlib
 import os
@@ -14,6 +14,7 @@ from python_core_git_changesets import history, save
 from python_core_git_sync import _repo
 from python_core_git_worker_common import MAX_STORED, connection, require, stamp
 from python_core_git_worker_pages import read
+from python_core_server import ServerDatabase
 from python_project_route import _sqlite_file
 from tools import git_host_recovery_common as common
 from tools.git_host_sync_worker import LocalGit, SHA, SyncError, mirror_import_lock, single_worker_lock
@@ -25,17 +26,35 @@ AUDIT = ("repository_id", "deployment_id", "nonce", "challenge", "snapshot_befor
          "snapshot_after_sha256", "observation_sha256", "ref", "old_sha", "target_sha")
 
 
+def _database_identity(database, url):
+    if isinstance(database, ServerDatabase):
+        from python_core_import import _socket
+
+        postgres = database.engine == "postgresql"
+        path = str(database.socket)
+        require(re.fullmatch(r"/[A-Za-z0-9_./-]+", path))
+        expected = (f"postgresql:///{database.database}?host={path}&port=5432" if postgres
+                    else f"mysql2:///{database.database}?socket={path}")
+        require(url == expected)
+        _socket(database.socket, postgres)
+        endpoint = database.socket / ".s.PGSQL.5432" if postgres else database.socket
+        info = endpoint.lstat()
+        return database, info.st_dev, info.st_ino
+    path = str(database)
+    require(re.fullmatch(r"/[A-Za-z0-9_./-]+", path) and url in ("sqlite3:" + path, "sqlite3://" + path))
+    return _sqlite_file(database)
+
+
 def _deployment(sync):
     """The operator signs a deployment ID. Only the administrator selects its database."""
     identity, _ = common._admin_identity()
     config, _, verifier = common.verifier()
     launch = common._admin_file(common.LAUNCH_PATH)
     url = common.rails_environment().get("DATABASE_URL")
-    path = str(sync.database)
-    require(re.fullmatch(r"/[A-Za-z0-9_./-]+", path) and url in ("sqlite3:" + path, "sqlite3://" + path))
+    database = _database_identity(sync.database, url)
     require(config["repository_lock_dir"] == str(sync.locks))
     require(common._admin_file(common.LAUNCH_PATH) == launch and common._admin_identity()[0] == identity)
-    return identity, verifier, hashlib.sha256(launch).digest(), _sqlite_file(sync.database)
+    return identity, verifier, hashlib.sha256(launch).digest(), database
 
 
 def _state(db, cid, rid):

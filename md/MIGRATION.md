@@ -3760,27 +3760,61 @@ Issue fields, journals, time logs and remote hosts are unaffected.
 
 ### Standalone signed push import
 
-For a migrated plugin-free SQLite installation, the application worker can process
+For a migrated plugin-free SQLite, PostgreSQL or MySQL installation, the application worker can process
 signed pushes without starting Rails. Keep the existing version 1 broker policy,
 owner-only registry and separate mirror operator. Use the nonroot broker UID for
 the worker and gateway. Keep the fetch UID and mirror operator separate from the
 database owner. The worker reads a local bare mirror. Only the operator updates it.
 
-Set `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB` on the worker to the gateway database and
-`REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the same private repository lock directory.
+Set `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the same private repository lock
+directory as the gateway. Choose exactly one backend on the worker.
+
+- Set `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB` for the gateway's SQLite database.
+- For a server database, install `requirements-python-import.txt` in the trusted
+  worker environment. Set `REDMINE_GIT_SYNC_NATIVE_DB_ENGINE` to `postgresql`
+  or `mysql`. With the same `REDMINE_GIT_SYNC_NATIVE_DB_` prefix, set `SOCKET`
+  to the private PostgreSQL socket directory or the MySQL socket file, `NAME`
+  to the gateway database, and `USER` and `WRITER` to distinct local database
+  principals. Use local socket authentication. The server importer requires
+  the version 1 policy. Keep version 2 applications on their existing backend.
+
+Both server roles need SELECT on `schema_migrations`, `enabled_modules`,
+`git_host_deliveries`, `git_host_recovery_runs`, `changesets`, `changesets_issues`
+and the following columns. Isolate these worker accounts from the fetch process.
+The importer reads commit rules from settings. Treat access to the value column
+as sensitive.
+
+| Table | Columns |
+| --- | --- |
+| `settings` | name, value |
+| `projects` | id, status, lft, rgt |
+| `repositories` | id, project_id, type, url, root_url, path_encoding, extra_info, git_host_reference_only, git_host_checkpoint_ref, git_host_checkpoint_sha |
+| `git_host_connections` | id, project_id, repository_id, provider, provider_instance, external_repository_id, active, sync_enabled |
+| `users` | id, type, login |
+| `email_addresses` | user_id, address |
+| `issues` | id, project_id |
+
+The writer needs INSERT on `changesets`, `changes`, `changeset_parents` and
+`changesets_issues`, plus `git_host_recovery_runs` for manual recovery. Grant
+USAGE on the corresponding PostgreSQL sequences. Allow UPDATE of
+`repositories` (extra_info, git_host_checkpoint_ref and git_host_checkpoint_sha)
+and `git_host_deliveries` (sync_status, attempt_count, next_retry_at,
+last_error_code and processed_at). The worker has no need for issue or time
+entry writes, API tokens or the encrypted connection secret.
+
 Keep `REDMINE_GIT_SYNC_REGISTRY` and `REDMINE_GIT_SYNC_MIRROR_ROOT` configured.
 Use canonical absolute paths. Install the Python tools as trusted application code.
 These settings select the Python backend for pending inspection, targeted import,
 batch processing, automatic synchronization, missed-push inspection and manual
 recovery. A native error never retries through Rails. Keep the Rails backend
-for plugin installations or other database engines. Stop schedules before switching and unset the native database variable
-to restore the previous backend.
+for plugin installations or other database engines. Stop schedules before switching.
+Remove all worker variables prefixed with `REDMINE_GIT_SYNC_NATIVE_` to restore Rails.
 
 The importer checks the single branch, head, ancestry, registry and current binding.
 It reads at most 10,000 commits, 100,000 changed paths and 32 MiB of Git log output.
 A message over 60 KiB, unsupported serialized repository metadata or an inconsistent
-parent chain refuses the import. The SQLite write phase has a 30-second execution
-budget. Commit metadata, file changes, parent edges, issue references, repository
+parent chain refuses the import. Import batches have a 30-second SQL budget.
+Server lock acquisition and individual SQL statements retain their shorter limits. Commit metadata, file changes, parent edges, issue references, repository
 heads, checkpoint and delivery completion commit together. Reference and fix
 keywords can link issues but cannot change status or log time. An already imported
 older delivery may complete without moving the checkpoint.
@@ -3970,13 +4004,19 @@ An explicit `--fetch` allows exactly three fixed-path provider GETs: repository 
 
 The recovery commands authorize one fast-forward import from an existing checkpoint to one provider-observed branch tip. They never create a webhook delivery or run unattended. Recovery is disabled without the fixed `/etc/redmine/git-host-recovery/verification.json` public verifier, the separate confidential `rails-launch.json`, an operator signing key, and a plugin-free importer. An administrator must provision a unique deployment ID and Ed25519 key per environment. `/etc` and `/etc/redmine` must be root-owned and not group/other-writable; their recovery child directory and both fixed files must share one root or delegated administrator UID distinct from the importer. The launch file must be mode 0640, owned by that administrator and grouped to the importer EGID. The operator must not be in that group or have launch-file read access. The operator-owned 0600 manifest must bind the verifier digest, key fingerprint, deployment ID, importer UID/GID, lock directory, and administrator/launch file stat identity. The operator reads the public verifier and manifest, never Rails boot secrets.
 
-For standalone SQLite, use the version 1 worker policy and environment for signed
-push import. Both snapshot and apply use `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB`
-when set. Keep both administrator files even when no Rails process runs. The
-launch file must specify the same canonical path in `env.DATABASE_URL`, for
-example `sqlite3:/srv/redmine/production.sqlite3`. Use only ASCII letters, digits,
-slashes, underscores, dots and hyphens in the path. Leave query parameters out.
-The importer checks the launch configuration locally. The verifier must name the
+For standalone recovery, use the same version 1 worker policy and environment
+as signed push import. Both snapshot and apply require the administrator files
+even when no Rails process runs. Pin the selected database in the launch file's
+`env.DATABASE_URL` using the exact format for that backend.
+
+- `sqlite3:/srv/redmine/production.sqlite3`
+- `postgresql:///redmine?host=/srv/redmine/socket&port=5432`
+- `mysql2:///redmine?socket=/srv/redmine/socket/mysql.sock`
+
+Use the actual database name and canonical socket or file path. Use only ASCII
+letters, digits, slashes, underscores, dots and hyphens in the path. Omit
+credentials and additional parameters. Native server recovery rechecks the
+socket identity before committing. The verifier must name the
 configured lock directory. Provision it under a parent owned by a different
 user without group or other write permission. Switch all writers together while
 schedules are stopped.

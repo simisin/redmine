@@ -399,23 +399,36 @@ def bounded_output(process: subprocess.Popen[bytes], timeout: float, output_limi
         process.stdout.close()
 
 
+NATIVE_PREFIX = "REDMINE_GIT_SYNC_NATIVE_"
+
+
+def native_requested() -> bool:
+    return any(key.startswith(NATIVE_PREFIX) for key in os.environ)
+
+
 class Bridge:
     """Validate the same request and response contracts for both storage backends."""
 
     def __init__(self):
         self.native = None
-        database = os.environ.get("REDMINE_GIT_SYNC_NATIVE_SQLITE_DB")
-        if database is not None:
+        if native_requested():
             sys.path[:0] = [str(p) for p in (ROOT / "tools", ROOT) if str(p) not in sys.path]
             from tools import git_host_rails_broker_client as broker
             from python_core_git_sync import NativeSync
+            from python_core_server import ServerDatabase, configured_database
 
             try:
                 policy = broker.load_policy()
                 owner = policy.rails_uid if policy.version == 2 else policy.broker_uid
                 if policy.version not in (1, 2) or os.geteuid() != owner or owner in (0, policy.fetch_uid):
                     raise SyncError("bridge_failed")
-                options = (sys.modules[__name__], Path(database),
+                keys = {k.removeprefix(NATIVE_PREFIX) for k in os.environ if k.startswith(NATIVE_PREFIX)}
+                if keys not in ({"SQLITE_DB"}, {"DB_ENGINE", "DB_NAME", "DB_SOCKET", "DB_USER", "DB_WRITER"}):
+                    raise SyncError("bridge_failed")
+                database = configured_database(prefix=NATIVE_PREFIX)
+                if isinstance(database, ServerDatabase) and (policy.version != 1 or not database.writer):
+                    raise SyncError("bridge_failed")
+                options = (sys.modules[__name__], database,
                            Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
                            Path(os.environ["REDMINE_GIT_SYNC_REGISTRY"]),
                            MirrorRoot(Path(os.environ["REDMINE_GIT_SYNC_MIRROR_ROOT"])))

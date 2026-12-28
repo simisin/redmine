@@ -256,6 +256,32 @@ class NativePushTest(unittest.TestCase):
             with self.assertRaises(worker.SyncError):
                 self.worker().bridge.call("application_target", 1)
 
+    def test_server_selection_rejects_partial_settings_before_rails_fallback(self):
+        from tools.git_host_recovery_common import native_recovery
+
+        prefix = worker.NATIVE_PREFIX
+        config = dict(DB_ENGINE="mysql", DB_SOCKET="/private/mysql", DB_NAME="redmine",
+                      DB_USER="reader", DB_WRITER="writer")
+        env = dict(REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR=str(self.locks),
+                   REDMINE_GIT_SYNC_REGISTRY=str(self.registry),
+                   REDMINE_GIT_SYNC_MIRROR_ROOT=str(self.mirror.parent))
+        policy = broker.Policy(os.geteuid() + 1, os.geteuid(), os.getegid())
+        invalid = [{k: v for k, v in config.items() if k != key} for key in config]
+        invalid.extend(config | change for change in ({"SQLITE_DB": str(self.database)}, {"DB_WRITER": "reader"},
+                                                       {"DB_SOCKET": "relative"}, {"DB_USER": ""}, {"OTHER": "x"}))
+        with patch.object(broker, "load_policy", return_value=policy), patch.object(worker, "MirrorRoot") as mirror:
+            for fields in invalid:
+                with patch.dict(os.environ, env | {prefix + k: v for k, v in fields.items()}, clear=True):
+                    for start in (worker.Bridge, native_recovery):
+                        with self.subTest(keys=sorted(fields)), self.assertRaises(worker.SyncError):
+                            start()
+            mirror.assert_not_called()
+            with patch.dict(os.environ, env | {prefix + k: v for k, v in config.items()}, clear=True):
+                self.assertEqual("writer", worker.Bridge().native.database.writer)
+                roles = broker.Policy(os.geteuid() + 1, os.geteuid() + 2, os.getegid(), 2, os.geteuid())
+                with patch.object(broker, "load_policy", return_value=roles), self.assertRaises(worker.SyncError):
+                    worker.Bridge()
+
     def test_invalid_history_and_metadata_are_rejected(self):
         with self.assertRaises(ValueError):
             _parse(b"bad\x00", 1)
