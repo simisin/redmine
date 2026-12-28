@@ -3,6 +3,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import sysconfig
 from datetime import UTC, datetime, timedelta
@@ -96,9 +97,24 @@ def exercise(root, cid, rid, pid, action, ticket):
                 interrupted.assert_called_once()
             with worker.snapshot() as db:
                 count = db.execute("SELECT count(*) FROM changesets WHERE repository_id=?", (rid,)).fetchone()[0]
-            completed = process()
+            scheduled = None
+            if action == "schedule":
+                receipt = issue(request)
+                with worker.snapshot() as db:
+                    audit = proof.checked_audit(db, apps.RUN, cid, rid)
+                payload = [str(root), cid, rid, pid, aid, audit["binding_digest"], receipt["checkpoint_sha"],
+                           head, raw.decode("ascii")]
+                env = {k: v for k, v in os.environ.items() if k.startswith("REDMINE_GIT_SYNC_")}
+                env[prefix + "DRIVER_DIR"] = sysconfig.get_path("purelib")
+                child = subprocess.run([sys.executable, "-I", "-S", "-B", Path(__file__).with_name("git_scheduled_server.py")],
+                                       input=json.dumps(payload), env=env, text=True, stdout=subprocess.PIPE, timeout=45)
+                child.check_returncode()
+                scheduled = json.loads(child.stdout)
+                completed = scheduled["completed"]
+            else:
+                completed = process()
             return dict(reopened=reopened, replay=replay, observations=len(observations),
-                        failed=failed, count=count, completed=completed, receipt=issue(request))
+                        failed=failed, count=count, completed=completed, receipt=issue(request), scheduled=scheduled)
 
 
 if __name__ == "__main__":

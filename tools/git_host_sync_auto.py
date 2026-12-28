@@ -206,6 +206,16 @@ def run_once(
     )}
 
 
+def _scheduled_fetch(path: Path, config: AutoConfig, target: dict[str, object]) -> bool:
+    # The operator may have moved the mirror while the schedule was being changed.
+    if config.version == 2 and read_config(path) != config:
+        raise worker.SyncError("binding_mismatch")
+    updated = request_fetch(config, target)
+    if config.version == 2 and read_config(path) != config:
+        raise worker.SyncError("binding_mismatch")
+    return updated
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
@@ -228,7 +238,8 @@ def main() -> int:
         with worker.single_worker_lock(registry):
             bridge = worker.Bridge()
             result = run_once(
-                config, bridge, worker.Worker(mapping, mirrors, bridge, worker.LocalGit())
+                config, bridge, worker.Worker(mapping, mirrors, bridge, worker.LocalGit()),
+                fetch=lambda current, target: _scheduled_fetch(args.config, current, target),
             )
     except (OSError, ValueError, worker.SyncError) as exc:
         code = exc.code if isinstance(exc, worker.SyncError) else "auto_failed"

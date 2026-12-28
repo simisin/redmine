@@ -406,6 +406,30 @@ def native_requested() -> bool:
     return any(key.startswith(NATIVE_PREFIX) for key in os.environ)
 
 
+def _isolated_driver(directory: str, engine: str) -> None:
+    """Allow the isolated service to load one administrator-installed driver without site startup."""
+    from importlib.util import find_spec
+    from tools import git_host_rails_broker as broker
+
+    root = Path(directory)
+    if (not sys.flags.isolated or not sys.flags.no_site or not sys.flags.dont_write_bytecode
+            or root.anchor != "/" or not root.name or ".." in root.parts or str(root) != directory):
+        raise SyncError("bridge_failed")
+    broker._check_driver_tree(root, engine)
+    package = "psycopg" if engine == "postgresql" else "pymysql"
+    added = directory not in sys.path
+    if added:
+        sys.path.append(directory)
+    try:
+        spec = find_spec(package)
+        if spec is None or spec.origin != str(root / package / "__init__.py"):
+            raise SyncError("bridge_failed")
+    except (ImportError, ValueError, SyncError) as exc:
+        if added:
+            sys.path.remove(directory)
+        raise SyncError("bridge_failed") from exc
+
+
 class Bridge:
     """Validate the same request and response contracts for both storage backends."""
 
@@ -423,11 +447,16 @@ class Bridge:
                 if policy.version not in (1, 2) or os.geteuid() != owner or owner in (0, policy.fetch_uid):
                     raise SyncError("bridge_failed")
                 keys = {k.removeprefix(NATIVE_PREFIX) for k in os.environ if k.startswith(NATIVE_PREFIX)}
-                if keys not in ({"SQLITE_DB"}, {"DB_ENGINE", "DB_NAME", "DB_SOCKET", "DB_USER", "DB_WRITER"}):
+                server_keys = {"DB_ENGINE", "DB_NAME", "DB_SOCKET", "DB_USER", "DB_WRITER"}
+                if keys not in ({"SQLITE_DB"}, server_keys, server_keys | {"DRIVER_DIR"}):
                     raise SyncError("bridge_failed")
                 database = configured_database(prefix=NATIVE_PREFIX)
                 if isinstance(database, ServerDatabase) and not database.writer:
                     raise SyncError("bridge_failed")
+                if "DRIVER_DIR" in keys:
+                    if policy.version != 2:
+                        raise SyncError("bridge_failed")
+                    _isolated_driver(os.environ[NATIVE_PREFIX + "DRIVER_DIR"], database.engine)
                 options = (sys.modules[__name__], database,
                            Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
                            Path(os.environ["REDMINE_GIT_SYNC_REGISTRY"]),

@@ -50,7 +50,20 @@ class PythonGitApplicationServerTest < ActiveSupport::TestCase
       assert_equal app.receipt.stringify_keys.merge('status' => 'pending'), result['queued']
 
       fresh = audit(data, 'fresh')
-      result = invoke('reopen', :application_id => app.id, :target_digest => app.target_digest)
+      scheduled = ENV['REDMINE_SERVER_TEST_SCHEDULE'] == '1'
+      action = scheduled ? 'schedule' : 'reopen'
+      result = invoke(action, :application_id => app.id, :target_digest => app.target_digest)
+      if scheduled
+        run = result.fetch('scheduled')
+        assert_equal 'fetch_failed', run['lost']
+        assert_equal 'binding_mismatch', run['config']
+        assert_equal 1, run.dig('changed', 'errors')
+        assert_equal ['pending', 2], run['state']
+        assert_equal data['base'], run['checkpoint']
+        assert_equal [true, false, false, false], run['updates']
+        assert_equal 1, run['transfers']
+        assert_equal 1, run.dig('empty', 'empty')
+      end
       assert_equal 1, result['observations']
       assert_equal 'reopened', result.dig('reopened', 'status')
       assert_equal 'already_recorded', result.dig('replay', 'status')

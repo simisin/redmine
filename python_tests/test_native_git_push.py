@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -267,6 +268,8 @@ class NativePushTest(unittest.TestCase):
                    REDMINE_GIT_SYNC_MIRROR_ROOT=str(self.mirror.parent))
         policy = broker.Policy(os.geteuid() + 1, os.geteuid(), os.getegid())
         invalid = [{k: v for k, v in config.items() if k != key} for key in config]
+        invalid.extend([{"SQLITE_DB": str(self.database), "DRIVER_DIR": "/drivers"},
+                        config | {"DRIVER_DIR": "/drivers"}])
         invalid.extend(config | change for change in ({"SQLITE_DB": str(self.database)}, {"DB_WRITER": "reader"},
                                                        {"DB_SOCKET": "relative"}, {"DB_USER": ""}, {"OTHER": "x"}))
         with patch.object(broker, "load_policy", return_value=policy), patch.object(worker, "MirrorRoot") as mirror:
@@ -281,6 +284,31 @@ class NativePushTest(unittest.TestCase):
                 roles = broker.Policy(os.geteuid() + 1, os.geteuid() + 2, os.getegid(), 2, os.geteuid())
                 with patch.object(broker, "load_policy", return_value=roles), self.assertRaises(worker.SyncError):
                     worker.Bridge()
+
+    def test_isolated_server_driver_requires_a_trusted_matching_package(self):
+        from tools import git_host_rails_broker as rails
+
+        flags = dict(isolated=1, no_site=1, dont_write_bytecode=1)
+        runtime = SimpleNamespace(path=[], flags=SimpleNamespace(**flags))
+        with (patch.object(worker, "sys", runtime), patch.object(rails, "_check_driver_tree") as verify,
+              patch("importlib.util.find_spec") as lookup):
+            for flag in flags:
+                with patch.object(runtime.flags, flag, 0), self.assertRaises(worker.SyncError):
+                    worker._isolated_driver("/drivers", "mysql")
+            for path in ("", "/", "relative", "/etc/../drivers", "/drivers/"):
+                with self.assertRaises(worker.SyncError):
+                    worker._isolated_driver(path, "mysql")
+            verify.assert_not_called()
+            for result in (None, SimpleNamespace(origin="/other/pymysql/__init__.py")):
+                lookup.return_value = result
+                with self.assertRaises(worker.SyncError):
+                    worker._isolated_driver("/drivers", "mysql")
+                self.assertEqual([], runtime.path)
+            lookup.return_value = SimpleNamespace(origin="/drivers/psycopg/__init__.py")
+            for _ in range(2):
+                worker._isolated_driver("/drivers", "postgresql")
+            verify.assert_called_with(Path("/drivers"), "postgresql")
+            self.assertEqual(["/drivers"], runtime.path)
 
     def test_invalid_history_and_metadata_are_rejected(self):
         with self.assertRaises(ValueError):

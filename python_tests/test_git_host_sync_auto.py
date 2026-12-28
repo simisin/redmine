@@ -8,6 +8,7 @@ import struct
 import unittest
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -172,6 +173,19 @@ class AutoSyncTest(unittest.TestCase):
             path.chmod(0o644)
             with self.assertRaisesRegex(worker.SyncError, "config_unavailable"):
                 auto.read_config(path)
+
+    def test_scheduled_fetch_rechecks_the_binding_on_both_sides_of_ipc(self):
+        current = replace(self.config, version=2)
+        other = replace(current, ref="refs/heads/other")
+        for values, calls in (([other], 0), ([current, other], 1)):
+            with (patch.object(auto, "read_config", side_effect=values),
+                  patch.object(auto, "request_fetch") as fetch,
+                  self.assertRaisesRegex(worker.SyncError, "binding_mismatch")):
+                auto._scheduled_fetch(Path("/service.json"), current, {})
+            self.assertEqual(calls, fetch.call_count)
+        with patch.object(auto, "read_config", side_effect=AssertionError), patch.object(
+                auto, "request_fetch", return_value=True):
+            self.assertTrue(auto._scheduled_fetch(Path("/service.json"), self.config, {}))
 
     def test_unix_client_half_closes_and_checks_peer_uid(self):
         with tempfile.TemporaryDirectory() as base:
