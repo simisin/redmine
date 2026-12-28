@@ -675,9 +675,41 @@ suite with `-i /direct_browser_projects/` on each adapter. To roll back,
 disable these switches together, restart and drain pending deliveries.
 
 Enable [search and Git history](#direct-search-and-git-history) separately.
-Keep browser project files, Wiki, news, documents, forums and project
-lifecycle administration on Rails. Existing activity
-events can appear without enabling the corresponding editor.
+Enable [project and release files](#direct-project-and-release-files)
+only after binding storage. Keep browser Wiki, news, documents, forums
+and project lifecycle administration on Rails. Existing activity events
+can appear without enabling the corresponding editor.
+
+## Direct project and release files
+
+On PostgreSQL or MySQL, use a disposable, plugin-free database and
+[bind its private attachment store](#direct-time-entries-and-file-transfers).
+Enable [local browser projects](#direct-browser-projects), set
+`REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE=read` and restart.
+The default is `off`. Grant the writer `DOWNLOAD` even in read mode
+because verified project and version downloads update counters.
+Open **Files** to sort and download files. Enable the roadmap separately
+to see release links. Keep REST disabled for session-only access.
+
+For uploads and confirmed removals, set the same switch to `edit`.
+Grant `UPLOAD_FILES`, `REMOVE_FILE` and `CLEAN_ATTACHMENT`, including
+sequence usage for inserts on PostgreSQL. Check the files module,
+`view_files` and `manage_files` on the active project. Review the
+[limits and conflict handling](#browser-roadmaps-and-release-files).
+Browser uploads can queue notices with REST disabled. The separate
+`DELIVER_FILES` worker requires REST to be enabled for delivery. Shared
+bytes remain until the last reference is removed.
+
+For header-authenticated HTML forms, enable `REDMINE_PYTHON_CORE_FILE_MODE`
+for the intended credential type. Downloads require `DOWNLOAD_MODE`.
+Writes require both `FILE_WRITE_MODE` and `ATTACHMENT_WRITE_MODE` for
+that credential type, plus the file grants above. These three switches
+also use the `REDMINE_PYTHON_CORE_` prefix. Check project and version
+uploads, sorted lists, download counters and a denied removal as a
+read-only member. Run the server integration suite with
+`-i '/direct_browser_project_files|direct_project_file_forms/'` on each
+adapter. To roll back, disable the selected switches, restart and
+drain outstanding notices and cleanup jobs before detaching storage.
 
 ## Direct search and Git history
 
@@ -1010,7 +1042,7 @@ REDMINE_PYTHON_CORE_DB_WRITER=redmine_worker python3 tools/python_core_server_qu
 
 For the committed fixture tests, also set `REDMINE_SERVER_TEST_FILES`
 to a freshly bound test directory for each engine. Run with empty queues.
-The tests use real files and mock SMTP. Browser sessions, plugin storage,
+The tests use real files and mock SMTP. Plugin storage,
 legacy file digests and issue moves that would strand a custom attachment
 on a retired custom value ID remain outside direct server support.
 
@@ -1503,9 +1535,10 @@ when roadmap access is enabled. Use the group selector on the version
 page to change the report. Enable [browser Wiki](#browser-wiki) to show authorized Wiki
 content on roadmap and version pages.
 
-Before enabling project files, pair the SQLite copy and the matching
+For SQLite, pair the database copy and the matching
 `REDMINE_PYTHON_CORE_FILES` directory as described in
 [binary uploads and attachment writes](#binary-uploads-and-attachment-writes).
+For PostgreSQL or MySQL, follow the [server file setup](#direct-project-and-release-files).
 Project and version downloads update counters, including HEAD requests
 and cache hits. The file switch grants no access to issue attachments.
 Upload up to 32 files and 64 MiB total within site limits. Remove release
