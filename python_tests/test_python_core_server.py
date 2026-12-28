@@ -38,8 +38,15 @@ class ServerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dedicated writer"):
                 PythonCore(db, "redmine.example", browser_mode="local")
             target = replace(db, writer="writer")
-            with self.assertRaisesRegex(ValueError, "project pages"):
-                PythonCore(target, "redmine.example", browser_mode="local", browser_project_mode="read")
+            with self.assertRaisesRegex(ValueError, "local browser authentication"):
+                PythonCore(target, "redmine.example", browser_project_mode="read")
+            for feature in ("project_settings", "membership", "roadmap"):
+                with self.assertRaisesRegex(ValueError, "requires browser projects"):
+                    PythonCore(target, "redmine.example", browser_mode="local", **{f"browser_{feature}_mode": "edit"})
+            for feature in ("project_file", "wiki", "repository", "search", "news", "document", "forum"):
+                with self.assertRaisesRegex(ValueError, "Unsupported server browser project feature"):
+                    PythonCore(target, "redmine.example", browser_mode="local", browser_project_mode="read",
+                               **{f"browser_{feature}_mode": "read"})
             with self.assertRaisesRegex(ValueError, "local browser authentication"):
                 PythonCore(target, "redmine.example", browser_issue_mode="read")
             for mode in ("read", "edit", "edit+files"):
@@ -104,7 +111,7 @@ class ServerTest(unittest.TestCase):
     def test_time_session_refresh_is_separate_from_rest_token_use(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         with patch.object(server, "_open") as connect:
-            for operation in (None, WriteOperation.UPDATE_PROJECT, WriteOperation.CREATE_MEMBERSHIP):
+            for operation in (None, WriteOperation.PROJECT_STATUS, WriteOperation.CREATE_GROUP, WriteOperation.DELETE_PROJECT):
                 with self.assertRaisesRegex(ValueError, "Unsupported local server operation"):
                     with server.server_snapshot(config, True, operation, browser=True):
                         self.fail("Unexpected browser access")
@@ -795,6 +802,30 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.get(path, headers={"Cookie": "foreign=1"})).status_code, 403)
                 self.assertEqual((await client.post("/my/page", data={"id": "1"})).status_code, 405)
                 self.assertEqual((await client.post("/login", data={"id": "1"})).status_code, 403)
+            connect.assert_not_called()
+
+    async def test_browser_projects_check_routes_and_credentials_before_connecting(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader", "writer")
+        basic = PythonCore(config, "redmine.example", browser_mode="local", browser_project_mode="read")
+        full = PythonCore(config, "redmine.example", browser_mode="local", browser_project_mode="read+preferences+create",
+                          browser_project_settings_mode="edit", browser_membership_mode="edit", browser_roadmap_mode="edit")
+        with patch.object(server, "_open") as connect:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=basic), base_url="https://redmine.example") as client:
+                for path in ("/projects/autocomplete", "/projects/1/settings", "/projects/demo/settings/members",
+                             "/projects/demo/roadmap", "/projects/demo/files", "/projects/demo/wiki"):
+                    self.assertEqual((await client.get(path)).status_code, 404, path)
+                self.assertEqual((await client.delete("/projects/demo/bookmark")).status_code, 405)
+                self.assertEqual((await client.post("/projects.csv")).status_code, 405)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full), base_url="https://redmine.example") as client:
+                for path in ("/projects", "/projects/new", "/projects/demo", "/projects/demo/activity", "/activity.atom",
+                             "/projects/demo/settings?tab=info", "/projects/demo/settings?tab=members",
+                             "/projects/demo/roadmap", "/versions/1", "/projects/demo/settings/categories"):
+                    self.assertEqual((await client.get("http://redmine.example" + path)).status_code, 403, path)
+                    self.assertEqual((await client.get(path, headers={"Cookie": "foreign=1"})).status_code, 403, path)
+                    headers = {"Cookie": "foreign=1", "X-Redmine-API-Key": "key"}
+                    self.assertIn((await client.get(path, headers=headers)).status_code, (403, 404), path)
+                self.assertEqual((await client.patch("/projects/demo")).status_code, 405)
+                self.assertEqual((await client.delete("/memberships/1")).status_code, 405)
             connect.assert_not_called()
 
     async def test_browser_issue_modes_restrict_route_and_credential_access_before_connecting(self):

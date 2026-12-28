@@ -186,8 +186,10 @@ class PythonCore:
         if browser_mode not in ("off", "local"):
             raise ValueError("Invalid browser authentication mode")
         if isinstance(database, ServerDatabase):
-            if browser_project_mode != "off":
-                raise ValueError("Server browser sessions do not support project pages")
+            unsupported = (browser_search_mode, browser_project_file_mode, browser_wiki_mode,
+                           browser_news_mode, browser_document_mode, browser_forum_mode, browser_repository_mode)
+            if any(mode != "off" for mode in unsupported):
+                raise ValueError("Unsupported server browser project feature")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
             writes = (browser_mode, project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
@@ -503,6 +505,14 @@ class PythonCore:
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
         use_projects = bool(self.browser_projects) and not header_auth
+        directory = DIRECTORY.fullmatch(path) if use_projects or self.directory_mode != "off" else None
+        if use_projects and directory and directory["jump"]:
+            return await respond(404)
+        overview = OVERVIEW.fullmatch(path) if use_projects or self.overview_mode != "off" else None
+        if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
+            overview = None
+        activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
+        browser_project = (directory or overview or activity) if use_projects else None
         use_members = use_projects and self.browser_membership_mode != "off"
         use_settings = use_projects and self.browser_project_settings_mode != "off"
         settings = PROJECT_SETTINGS.fullmatch(path) if use_settings or self.project_mode != "off" else None
@@ -586,7 +596,7 @@ class PythonCore:
         )
         home = self.browser_attempts is not None and path in ("/", "/robots.txt")
         browser = browser_account or browser_page or home
-        if server and not (browser or wizard or project or action or binary or time_issue or download or group_users
+        if server and not (browser or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
                            or issue_interaction or browser_upload or delegated or subscription
@@ -649,9 +659,6 @@ class PythonCore:
                 member_page = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        directory = DIRECTORY.fullmatch(path) if use_projects or self.directory_mode != "off" else None
-        if use_projects and directory and directory["jump"]:
-            return await respond(404)
         management = MANAGEMENT.fullmatch(path) if self.project_admin_mode != "off" else None
         deletion = deletion_route(path, method) if self.project_delete_mode != "off" else None
         if directory or management or deletion:
@@ -664,9 +671,6 @@ class PythonCore:
         browser_link = related and use_links and not related["format"]
         if not browser_link and not api_links:
             related = None
-        overview = OVERVIEW.fullmatch(path) if use_projects or self.overview_mode != "off" else None
-        if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
-            overview = None
         browser_download = download and not header_auth and (
             self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files or self.browser_wiki_files
             or self.browser_content_files
@@ -676,8 +680,6 @@ class PythonCore:
         if use_wiki and self.browser_wiki_mode == "edit+files":
             wiki_stream = WIKI_UPLOAD_PATH.fullmatch(path)
             streaming = streaming or wiki_stream
-        activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
-        browser_project = (directory or overview or activity) if use_projects else None
         browser_settings = use_settings and settings
         browser_members = use_members and member_page
         browser_gantt_save = gantt_save if use_gantt_preferences else None
@@ -962,7 +964,7 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (browser or issue_interaction or browser_upload or delegated or subscription
+            elif not (browser or browser_project or issue_interaction or browser_upload or delegated or subscription
                       or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or relation or gantt_save

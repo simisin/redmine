@@ -63,7 +63,7 @@ def _members(db, caller, pid, language):
     if not caller.permits_scope("view_members"):
         return ""
     rows = bounded_rows(db, """
-        SELECT DISTINCT r.id,r.name,u.id FROM members m JOIN users u ON u.id=m.user_id
+        SELECT DISTINCT r.id,r.name,u.id,r.position,u.lastname,u.firstname FROM members m JOIN users u ON u.id=m.user_id
         JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
         WHERE m.project_id=? AND u.status=1 AND u.type IN ('User','Group') AND r.builtin=0
         ORDER BY r.position,r.id,u.lastname,u.firstname,u.id""", (pid,))
@@ -71,7 +71,7 @@ def _members(db, caller, pid, language):
         return ""
     people = author_resolver(db, language, caller)({r[2] for r in rows})
     roles = defaultdict(list)
-    for _, role, uid in rows:
+    for _, role, uid, *_ in rows:
         roles[role].append(people[uid]["name"])
     body = "".join(f'<dt>{escape(role)}</dt><dd>{escape(", ".join(names))}</dd>' for role, names in roles.items())
     return f"<section><h2>Members</h2><dl>{body}</dl></section>"
@@ -89,7 +89,7 @@ def _statistics(db, access, pid, policy):
             if permitted[p] is None or tid in permitted[p]:
                 trackers[tid] = name
         counts = {tid: (opened, total) for tid, opened, total in bounded_rows(db, f"""
-            SELECT i.tracker_id,sum(s.is_closed=0),count(*) FROM issues i
+            SELECT i.tracker_id,sum(CASE WHEN s.is_closed=FALSE THEN 1 ELSE 0 END),count(*) FROM issues i
             JOIN issue_statuses s ON s.id=i.status_id WHERE {visible} GROUP BY i.tracker_id""", args, MAX_ROWS)}
         parts.append("<section><h2>Issue tracking</h2><table><thead><tr><th>Tracker</th><th>Open</th>"
                      "<th>Closed</th><th>Total</th></tr></thead><tbody>")
@@ -100,8 +100,8 @@ def _statistics(db, access, pid, policy):
         parts.append("</tbody></table></section>")
     if pid in access.time_projects:
         hours, bindings = access.time_scope()
-        spent = db.execute(f"SELECT total(t.hours) FROM time_entries t WHERE {hours}", bindings).fetchone()[0]
-        estimate = db.execute(f"SELECT total(i.estimated_hours) FROM issues i WHERE {visible}", args).fetchone()[0]
+        spent = db.execute(f"SELECT coalesce(sum(t.hours),0.0) FROM time_entries t WHERE {hours}", bindings).fetchone()[0]
+        estimate = db.execute(f"SELECT coalesce(sum(i.estimated_hours),0.0) FROM issues i WHERE {visible}", args).fetchone()[0]
         parts.append(f"<section><h2>Time tracking</h2><dl><dt>Estimated time</dt><dd>{hours_text(estimate, policy)}</dd>"
                      f"<dt>Spent time</dt><dd>{hours_text(spent, policy)}</dd></dl></section>")
     return "".join(parts)
