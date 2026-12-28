@@ -170,20 +170,23 @@ def dispatch(database, locks, script, args):
             return result
 
 
+def server_paths(database, prefix):
+    if database != "--server":
+        return Path(database), ROOT / "tmp" / "git_host_sync_locks"
+    database = configured_database(prefix=prefix)
+    drivers = Path(os.environ[prefix + "DRIVER_DIR"])
+    locks = Path(os.environ[prefix + "LOCK_DIR"])
+    require(isinstance(database, ServerDatabase) and database.writer)
+    require(drivers.is_absolute() and sys.flags.isolated and sys.flags.no_site)
+    # Load the verified drivers only after the launcher has dropped privileges.
+    sys.path.append(str(drivers))
+    return database, locks
+
+
 def main():
     try:
         database, script, *args = sys.argv[1:]
-        if database == "--server":
-            database = configured_database(prefix="REDMINE_GIT_AUDIT_")
-            drivers = Path(os.environ["REDMINE_GIT_AUDIT_DRIVER_DIR"])
-            locks = Path(os.environ["REDMINE_GIT_AUDIT_LOCK_DIR"])
-            require(isinstance(database, ServerDatabase) and database.writer)
-            require(drivers.is_absolute() and sys.flags.isolated and sys.flags.no_site)
-            # Load the verified drivers only after the launcher has dropped privileges.
-            sys.path.append(str(drivers))
-        else:
-            database = Path(database)
-            locks = ROOT / "tmp" / "git_host_sync_locks"
+        database, locks = server_paths(database, "REDMINE_GIT_AUDIT_")
         result = dispatch(database, locks, script, args)
         print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
         return 0

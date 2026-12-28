@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import socket
 import sqlite3
 import sys
 import unittest
@@ -162,7 +163,7 @@ class ApprovalTest(unittest.TestCase):
         self.observed["checked_at"] = utc(self.now - timedelta(minutes=3))
         with self.assertRaises(ValueError):
             self.issue()
-        with reconcile.delivery_snapshot(self.repo.database) as db:
+        with self.worker.snapshot() as db:
             digest = approval._binding(db, 41, 10)["binding_sha256"]
         for change, restore, params in (
             ("UPDATE git_host_push_head_audit_runs SET binding_digest='bad'",
@@ -245,7 +246,7 @@ class ApprovalTest(unittest.TestCase):
 
         with patch.object(push.worker.LocalGit, "verify_push", replace), self.assertRaises(ValueError):
             self.issue(retry=True)
-        with reconcile.delivery_snapshot(self.repo.database) as db:
+        with self.worker.snapshot() as db:
             self.assertEqual(db.execute(f"SELECT status FROM {proof.APPLICATIONS}").fetchone()[0], "blocked")
             self.assertIsNone(db.execute(f"SELECT id FROM {proof.RECONCILIATIONS}").fetchone())
 
@@ -294,6 +295,59 @@ class ApprovalTest(unittest.TestCase):
         self.db.executescript("DROP TRIGGER git_host_reconciliation_no_update;")
         with self.assertRaises(ValueError):
             self.issue(retry=True)
+
+    def test_server_endpoints_are_pinned_through_approval(self):
+        from python_core_server import ServerDatabase
+
+        path = self.repo.locks / "db.sock"
+        database = ServerDatabase("mysql", path, "redmine", "reader", "writer")
+        with socket.socket(socket.AF_UNIX) as first, socket.socket(socket.AF_UNIX) as second:
+            first.bind(str(path))
+            worker = approval.Approval(database, self.repo.locks, self.repo.registry, self.repo.mirror.parent)
+            worker.check_identity()
+            path.unlink()
+            second.bind(str(path))
+            with self.assertRaises(ValueError):
+                worker.check_identity()
+
+    def test_supervised_server_separates_audit_and_approval_roles(self):
+        root = self.repo.locks
+        audit, config = root / "audit", root / "approval"
+        settings = dict(version=1, engine="mysql", socket="/srv/socket", name="redmine", user="reader",
+                        writer="writer", driver_dir="/srv/drivers", lock_dir="/srv/locks")
+        audit.write_bytes(canonical(settings))
+        other = settings | dict(user="approver", writer="approval_writer")
+        paths = ["--python-supervised-server", str(audit), str(config), "/registry", "/mirrors"]
+        with patch.object(launcher, "_trusted_path"):
+            for update in (dict(user="writer"), dict(name="other"), dict(lock_dir="/other"), dict(socket="/other")):
+                config.write_bytes(canonical(other | update))
+                with self.assertRaises(launcher.LauncherError):
+                    launcher._worker_paths(paths)
+            config.write_bytes(canonical(other))
+            database, mirrors = launcher._worker_paths(paths)
+            for bad in (paths[:-1], paths + ["/extra"], paths[:-1] + ["/registry"]):
+                with self.assertRaises(launcher.LauncherError):
+                    launcher._worker_paths(bad)
+
+        args = ("receipt", RUN, "41", "10")
+        digest = hashlib.sha256(canonical(dict(script="apply_receipt", argv=args))).hexdigest()
+        request = launcher.LaunchRequest("apply_receipt", args, 10, 8192, RUN, digest, "f"*32)
+        read = launcher.LaunchRequest("readback", ("sync_binding", "41", "10"), 5, 2048, RUN, digest, "f"*32)
+        with patch.object(broker, "_safe_script", return_value=True), patch.object(broker, "_check_driver_tree"):
+            command = launcher._audit_command(request, database, mirrors)
+            self.assertEqual(command[4:], (approval.__file__, "--server", "/registry", "/mirrors",
+                                           "apply_receipt", *args))
+            self.assertEqual(launcher._worker_environment(database, command),
+                             broker._environment() | database.approval.environment("REDMINE_GIT_APPROVAL_"))
+            audit_command = launcher._audit_command(read, database, mirrors)
+            self.assertEqual(launcher._worker_environment(database, audit_command),
+                             broker._environment() | database.audit.environment())
+            self.assertEqual(broker._environment(), launcher._worker_environment(database, None))
+            for bad in (command[:4], (*command[:4], "/other", "--server"), (*command[:5], "/db")):
+                with self.assertRaises(launcher.LauncherError):
+                    launcher._worker_environment(database, bad)
+            with self.assertRaises(launcher.LauncherError):
+                launcher._worker_environment(database.audit, command)
 
     def test_launcher_requires_explicit_paths_and_exact_fingerprint(self):
         flag = "--python-supervised-sqlite"

@@ -172,6 +172,7 @@ GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_r
                  "custom_fields", "enumerations", "git_host_connections", "git_host_deliveries",
                  "git_host_change_request_events", "git_host_change_request_issue_links",
                  "git_host_change_request_provider_snapshot_runs", "git_host_change_request_discovery_runs",
+                 "git_host_push_head_applications", "git_host_push_head_application_reconciliations",
                  "changesets"}
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_PASSWORD",
@@ -197,7 +198,12 @@ GIT_REFRESH_OPERATIONS = frozenset({
 })
 GIT_PUSH_OPERATIONS = frozenset({"UPDATE_GIT_PUSH", "IMPORT_GIT_PUSH", "RECOVER_GIT_PUSH"})
 GIT_AUDIT_OPERATIONS = frozenset({"RESERVE_GIT_AUDIT", "ABORT_GIT_AUDIT", "COMMIT_GIT_AUDIT"})
-GIT_WORKERS = {"refresh": GIT_REFRESH_OPERATIONS, "push": GIT_PUSH_OPERATIONS, "audit": GIT_AUDIT_OPERATIONS}
+GIT_APPROVAL_OPERATIONS = frozenset({"QUEUE_GIT_APPLICATION", "REOPEN_GIT_APPLICATION"})
+GIT_IMPORT_OPERATIONS = frozenset({"UPDATE_GIT_APPLICATION", "IMPORT_GIT_APPLICATION"})
+GIT_WORKERS = {
+    "refresh": GIT_REFRESH_OPERATIONS, "push": GIT_PUSH_OPERATIONS, "audit": GIT_AUDIT_OPERATIONS,
+    "approval": GIT_APPROVAL_OPERATIONS, "application": GIT_IMPORT_OPERATIONS,
+}
 GIT_WORKER_OPERATIONS = frozenset().union(*GIT_WORKERS.values())
 SERVER_OPERATIONS = {
     *SERVER_BROWSER_OPERATIONS, *GIT_WORKER_OPERATIONS,
@@ -397,8 +403,18 @@ def _check_schema(reader):
         raise ValueError("Expected ordinary transactional tables")
 
 
+def check_git_worker(git_worker, operation, *, mixed):
+    allowed = GIT_WORKERS.get(git_worker)
+    if not allowed or mixed or (operation is not None and operation.name not in allowed):
+        raise ValueError("Unsupported Git worker operation")
+
+
 @contextmanager
-def server_snapshot(config, token_use, operation=None, *, browser=False):
+def server_snapshot(config, token_use, operation=None, *, browser=False, git_worker=None):
+    if git_worker is not None:
+        check_git_worker(git_worker, operation, mixed=token_use or browser)
+    elif operation is not None and operation.name in GIT_WORKER_OPERATIONS:
+        raise ValueError("Git worker operation requires a private transaction")
     if browser and (operation is None or operation.name not in SERVER_BROWSER_OPERATIONS):
         raise ValueError("Unsupported local server operation")
     if operation is not None:

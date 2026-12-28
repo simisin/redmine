@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import python_core_git_application_proof as evidence
-from python_catalog import WriteOperation, delivery_snapshot
+from python_catalog import WriteOperation, _snapshot
+from python_core_server import ServerDatabase
 from python_core_git_changesets import history, save
 from python_core_git_sync import NativeSync, _exists, _repo
 from python_core_git_worker_common import connection, require, stamp
@@ -49,8 +50,7 @@ def _fail(db, row, code):
         status = "pending"
     else:
         status = "blocked" if code == "preimport_retryable" else "failed"
-    result = db.execute("""UPDATE git_host_push_head_applications
-        SET attempt_count=?,last_error_code=?,status=?,updated_at=? WHERE id=? AND status='pending'""",
+    result = db.execute("""UPDATE git_host_push_head_applications SET attempt_count=?,last_error_code=?,status=?,updated_at=? WHERE id=? AND status='pending'""",
         (attempts, code, status, stamp(), row["id"]))
     require(result.rowcount == 1)
     return dict(status=status, application_id=row["id"])
@@ -60,7 +60,7 @@ def _approved(db, row, roles):
     cid = row["git_host_connection_id"]
     operator = policy.load_policy()
     saved = db.execute("""SELECT deployment_id,generation,policy_sha256 FROM git_host_push_head_apply_policies
-        WHERE git_host_connection_id=? AND enabled=1""", (cid,)).fetchone()
+        WHERE git_host_connection_id=? AND enabled=TRUE""", (cid,)).fetchone()
     version = (row["policy_deployment_id"], row["policy_generation"], row["policy_sha256"])
     if (not saved or tuple(saved) != version or cid not in operator.connection_ids
             or (operator.deployment_id, operator.generation, operator.sha256) != version
@@ -113,22 +113,31 @@ class NativeApplications(NativeSync):
     def __init__(self, *args, roles):
         super().__init__(*args)
         self.roles = roles
-        self.database_identity = _sqlite_file(self.database)
+        self.database_identity = (evidence.endpoint(self.database) if isinstance(self.database, ServerDatabase)
+                                  else _sqlite_file(self.database))
         self.automatic = None
         self.attempt = self.mirror_identity = None
 
+    def _open(self, operation=None):
+        return _snapshot(self.database, anonymous=False, record_token_use=False,
+                         operation=operation, git_worker="application")
+
     def _roles(self, *, in_transaction=False):
+        require(self.roles.version == 2 and self.roles.rails_uid == os.geteuid() != 0
+                and broker.load_policy() == self.roles)
+        if isinstance(self.database, ServerDatabase):
+            require(self.database_identity == evidence.endpoint(self.database))
+            return
         # Closing another descriptor for this file would release SQLite's process locks.
         paths = (self.database, self.database.with_name(self.database.name + "-wal"),
                  self.database.with_name(self.database.name + "-shm"))
         identity = (tuple(map(_owned_file, paths[:len(self.database_identity)]))
                     if in_transaction else _sqlite_file(self.database))
-        require(self.roles.version == 2 and self.roles.rails_uid == os.geteuid() != 0
-                and broker.load_policy() == self.roles and identity == self.database_identity)
+        require(identity == self.database_identity)
 
     @contextmanager
     def _locked(self, aid, operation):
-        with delivery_snapshot(self.database) as db:
+        with self._open() as db:
             rid = _application(db, aid)["repository_id"]
         with self._transaction(rid, operation) as db:
             row = _application(db, aid)
@@ -233,7 +242,7 @@ class NativeApplications(NativeSync):
 
     def _import(self, aid, checkpoint, deadline, locked):
         require(locked)
-        with delivery_snapshot(self.database) as db:
+        with self._open() as db:
             row = _application(db, aid)
             if row["status"] == "completed":
                 return dict(status="completed", application_id=aid)
@@ -263,8 +272,7 @@ class NativeApplications(NativeSync):
             require(_current(db, live, record, imported=True))
             self._mirror(repo, locked)
             now = stamp()
-            result = db.execute("""UPDATE git_host_push_head_applications
-                SET status='completed',processed_at=?,last_error_code=NULL,updated_at=?
+            result = db.execute("""UPDATE git_host_push_head_applications SET status='completed',processed_at=?,last_error_code=NULL,updated_at=?
                 WHERE id=? AND status='pending'""", (now, now, aid))
             require(result.rowcount == 1 and _approved(db, live, self.roles) == record
                     and evidence.window(db, live) == (window, False))

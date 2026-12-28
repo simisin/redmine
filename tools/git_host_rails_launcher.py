@@ -500,8 +500,7 @@ class AuditServer:
     driver_dir: str
     lock_dir: str
 
-    def environment(self) -> dict[str, str]:
-        prefix = "REDMINE_GIT_AUDIT_"
+    def environment(self, prefix="REDMINE_GIT_AUDIT_") -> dict[str, str]:
         values = {prefix + "DB_" + field.upper(): getattr(self, field)
                   for field in ("engine", "socket", "name", "user", "writer")}
         return {**values, prefix + "DRIVER_DIR": self.driver_dir, prefix + "LOCK_DIR": self.lock_dir}
@@ -550,19 +549,37 @@ def _audit_database(args: list[str]) -> Path | AuditServer | None:
     raise LauncherError("runtime_untrusted")
 
 
-def _worker_paths(args: list[str]) -> tuple[Path | AuditServer | None, tuple[Path, ...]]:
-    if args[:1] != ["--python-supervised-sqlite"]:
+@dataclass(frozen=True)
+class SupervisedServer:
+    audit: AuditServer
+    approval: AuditServer
+
+
+WorkerDatabase = Path | AuditServer | SupervisedServer | None
+
+
+def _worker_paths(args: list[str]) -> tuple[WorkerDatabase, tuple[Path, ...]]:
+    server = args[:1] == ["--python-supervised-server"]
+    if not server and args[:1] != ["--python-supervised-sqlite"]:
         return _audit_database(args), ()
-    if len(args) != 4:
+    if len(args) != (5 if server else 4):
         raise LauncherError("runtime_untrusted")
     paths = tuple(Path(value) for value in args[1:])
-    if len(set(paths)) != 3 or any(path.anchor != "/" or ".." in path.parts or not path.name
-                                    or str(path) != raw for path, raw in zip(paths, args[1:])):
+    if len(set(paths)) != len(paths) or any(
+            path.anchor != "/" or ".." in path.parts or not path.name or str(path) != raw
+            for path, raw in zip(paths, args[1:])):
         raise LauncherError("runtime_untrusted")
+    if server:
+        audit, approval = map(_audit_server, args[1:3])
+        if (len({audit.user, audit.writer, approval.user, approval.writer}) != 4
+                or any(getattr(audit, key) != getattr(approval, key)
+                       for key in ("engine", "socket", "name", "driver_dir", "lock_dir"))):
+            raise LauncherError("runtime_untrusted")
+        return SupervisedServer(audit, approval), paths[2:]
     return paths[0], paths[1:]
 
 
-def _audit_command(request: LaunchRequest, database: Path | AuditServer | None,
+def _audit_command(request: LaunchRequest, database: WorkerDatabase,
                    mirrors: tuple[Path, ...] = ()) -> tuple[str, ...] | None:
     from tools import git_host_rails_broker as broker
 
@@ -571,13 +588,15 @@ def _audit_command(request: LaunchRequest, database: Path | AuditServer | None,
     worker = SOURCE_ROOT / "tools" / "python_core_git_audit.py"
     if isinstance(database, AuditServer) and mirrors:
         raise LauncherError("runtime_untrusted")
-    paths = ("--server",) if isinstance(database, AuditServer) else (str(database),)
+    if isinstance(database, SupervisedServer) and len(mirrors) != 2:
+        raise LauncherError("runtime_untrusted")
+    paths = (str(database),) if isinstance(database, Path) else ("--server",)
     if mirrors and request.script in {"apply_receipt", "apply_preflight", "apply_internal"}:
         payload = _canonical_json({"script": request.script, "argv": request.argv})
         if len(mirrors) != 2 or hashlib.sha256(payload).hexdigest() != request.fingerprint:
             raise LauncherError("request_invalid")
         worker = SOURCE_ROOT / "tools" / "python_core_git_approval.py"
-        paths = (str(database), *map(str, mirrors))
+        paths = (*paths, *map(str, mirrors))
     elif request.script in {"audit_reserve", "audit_receipt", "audit_abort", "audit_final"}:
         if request.argv[1:3] != (request.run_id, request.fingerprint):
             raise LauncherError("request_invalid")
@@ -588,23 +607,34 @@ def _audit_command(request: LaunchRequest, database: Path | AuditServer | None,
     return (sys.executable, "-I", "-S", "-B", str(worker), *paths, request.script, *request.argv)
 
 
-def _worker_environment(database: Path | AuditServer | None, native: tuple[str, ...] | None) -> dict[str, str]:
+def _worker_environment(database: WorkerDatabase, native: tuple[str, ...] | None) -> dict[str, str]:
     from tools import git_host_rails_broker as broker
 
     env = broker._environment()
-    if native is not None and isinstance(database, AuditServer):
+    prefix = "REDMINE_GIT_AUDIT_"
+    if native is not None and isinstance(database, (AuditServer, SupervisedServer)):
+        audit = str(SOURCE_ROOT / "tools" / "python_core_git_audit.py")
+        approval = str(SOURCE_ROOT / "tools" / "python_core_git_approval.py")
+        if native[4:6] == (audit, "--server"):
+            if isinstance(database, SupervisedServer):
+                database = database.audit
+        elif isinstance(database, SupervisedServer) and native[4:6] == (approval, "--server"):
+            database = database.approval
+            prefix = "REDMINE_GIT_APPROVAL_"
+        else:
+            raise LauncherError("runtime_untrusted")
         try:
             broker._check_driver_tree(Path(database.driver_dir), database.engine)
         except broker.client.BrokerError as exc:
             raise LauncherError("source_untrusted") from exc
-        env.update(database.environment())
+        env.update(database.environment(prefix))
     return env
 
 
 class RootLauncherService:
     """Retain each live pidfd and cgroup until the broker retires the proof."""
 
-    audit_database: Path | AuditServer | None = None
+    audit_database: WorkerDatabase = None
     mirror_paths: tuple[Path, ...] = ()
 
     def __init__(self, rails_uid: int, journal: LaunchJournal,

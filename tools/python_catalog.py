@@ -13,8 +13,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
-from python_core_server import (GIT_WORKERS, GIT_WORKER_OPERATIONS, ServerDatabase,
-                                check_git_constraints, server_snapshot)
+from python_core_server import ServerDatabase, check_git_constraints, check_git_worker, server_snapshot
 from python_core_project_content import DIRECT, INDIRECT
 from python_project_route import _sqlite_file
 from python_tracker_xml_route import _escape_attribute, _escape_text, _text
@@ -1021,19 +1020,14 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
               local: bool = False, git_worker: str | None = None) -> Iterator[sqlite3.Connection]:
     worker = git_worker is not None
     if worker:
-        allowed = GIT_WORKERS.get(git_worker)
-        if (not allowed or local or anonymous or delivery or record_token_use
-                or (operation is not None and operation.name not in allowed)):
-            raise ValueError("Unsupported Git worker operation")
+        check_git_worker(git_worker, operation, mixed=local or anonymous or delivery or record_token_use)
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if isinstance(path, ServerDatabase):
-        if not worker and operation is not None and operation.name in GIT_WORKER_OPERATIONS:
-            raise ValueError("Git worker operation requires a private transaction")
         if delivery and (local or record_token_use or operation not in (None, WriteOperation.RECEIVE_GIT_DELIVERY)):
             raise ValueError("Unsupported server delivery operation")
         browser = local and operation is not WriteOperation.CLEAN_ATTACHMENT
-        with server_snapshot(path, record_token_use, operation, browser=browser) as db:
+        with server_snapshot(path, record_token_use, operation, browser=browser, git_worker=git_worker) as db:
             _plugin_guard(db)
             if not delivery and not local and not worker:
                 _api_access(db, anonymous=anonymous)

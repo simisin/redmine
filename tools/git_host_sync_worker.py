@@ -426,7 +426,7 @@ class Bridge:
                 if keys not in ({"SQLITE_DB"}, {"DB_ENGINE", "DB_NAME", "DB_SOCKET", "DB_USER", "DB_WRITER"}):
                     raise SyncError("bridge_failed")
                 database = configured_database(prefix=NATIVE_PREFIX)
-                if isinstance(database, ServerDatabase) and (policy.version != 1 or not database.writer):
+                if isinstance(database, ServerDatabase) and not database.writer:
                     raise SyncError("bridge_failed")
                 options = (sys.modules[__name__], database,
                            Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
