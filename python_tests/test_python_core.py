@@ -12048,6 +12048,107 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(url + "/close", (await client.get(url, headers=oauth)).text)
             self.assertEqual(403, (await client.post(url + "/close", headers=actor, data=data)).status_code)
 
+    def _browser_removal(self, *, admin=False):
+        password, _ = self._browser_project_login(admin=admin)
+        project_jobs.initialize(self.path)
+        self.db.executescript("""
+            UPDATE email_addresses SET id=rowid WHERE id IS NULL;
+            UPDATE roles SET permissions='---\n- :delete_project\n' WHERE id=9;
+            UPDATE member_roles SET role_id=9 WHERE member_id=6;
+        """)
+        return password
+
+    async def test_browser_project_deletion_requires_a_fresh_leaf_and_password(self):
+        password = self._browser_removal()
+        url = "/projects/closed/destroy"
+        origin = {"Origin": "https://redmine.example"}
+        with self.assertRaises(ValueError):
+            self._browser(browser_project_delete_mode="schedule")
+        with self.assertRaises(ValueError):
+            self._browser(browser_project_mode="read", browser_project_delete_mode="edit")
+        async with self._browser(browser_project_mode="read+create", browser_project_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn(url, (await client.get("/projects/closed")).text)
+            self.assertEqual(404, (await client.get(url)).status_code)
+        async with self._browser(browser_project_mode="read", browser_project_delete_mode="schedule") as client:
+            self.assertEqual("/login", (await client.get(url)).headers["location"])
+            await self._sign_in(client, password)
+            self.assertIn(url, (await client.get("/projects/closed")).text)
+            self.assertEqual(403, (await client.get("/projects/1/destroy")).status_code)
+            self.assertEqual(200, (await client.head(url)).status_code)
+            form = self._issue_action_form(await client.get(url), url)
+            data = dict(form, confirm="closed", sudo_password=password)
+            self.assertEqual(403, (await client.post(url, data=data)).status_code)
+            self.assertEqual(400, (await client.post(url + "?x=1", headers=origin, data=data)).status_code)
+            for change, expected in (({"authenticity_token": ""}, 403), ({"sudo_password": "wrong"}, 403),
+                                     ({"confirm": "Yes"}, 422), ({"confirm": ["closed", "closed"]}, 400)):
+                result = await client.post(url, headers=origin, data={**data, **change})
+                self.assertEqual(expected, result.status_code)
+                self.assertNotIn(password, result.text)
+            self.db.executescript("INSERT INTO news(project_id) VALUES(4);")
+            self.assertEqual(409, (await client.post(url, headers=origin, data=data)).status_code)
+            data.update(self._issue_action_form(await client.get(url), url))
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_project_deletions").fetchone())
+            result = await client.post(url, headers=origin, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/projects", result.headers["location"])
+        with self.assertRaises(project_jobs.ApiDisabled):
+            project_jobs.run_next(self.path)
+        self.db.executescript("DELETE FROM member_roles WHERE member_id=6;")
+        with self.assertRaises(ProjectUnavailable):
+            project_jobs.run_next(self.path, local=True)
+        self.assertEqual(10, self.db.execute("SELECT status FROM projects WHERE id=4").fetchone()[0])
+
+    async def test_browser_project_deletion_limits_wrong_password_checks(self):
+        password = self._browser_removal(admin=True)
+        url = "/projects/closed/destroy"
+        async with self._browser(browser_project_mode="read", browser_project_delete_mode="schedule") as client:
+            await self._sign_in(client, password)
+            form = self._issue_action_form(await client.get(url), url)
+            for expected in (403, 403, 403, 403, 403, 429):
+                data = dict(form, confirm="closed", sudo_password="incorrect" if expected == 403 else password)
+                response = await client.post(url, data=data, headers={"Origin": "https://redmine.example"})
+                self.assertEqual(expected, response.status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_project_deletions").fetchone())
+
+    async def test_browser_project_bulk_deletion_separates_review_and_scheduling(self):
+        password = self._browser_removal(admin=True)
+        url = "/projects/bulk_destroy"
+        origin = {"Origin": "https://redmine.example"}
+        modes = dict(browser_project_mode="read", browser_project_delete_mode="schedule")
+        async with self._browser(**modes, browser_project_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn(url, (await client.get("/admin/projects")).text)
+            self.assertIn((await client.post(url, headers=origin)).status_code, (404, 405))
+        async with self._browser(**modes, browser_project_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            menu = (await client.get("/admin/projects")).text.split('id="bulk-delete"')[1]
+            review = menu.split('name="authenticity_token" value="')[1].split('"')[0]
+            selection = {"_method": "delete", "ids[]": ["4", "2", "3"]}
+            self.assertEqual(403, (await client.post(url, headers=origin, data=selection)).status_code)
+            selection["authenticity_token"] = review
+            preview = await client.post(url, headers=origin, data=selection)
+            self.assertEqual(2, preview.text.count('name="ids[]"'))
+            data = self._issue_action_form(preview, url)
+            data.update({"confirm": "Yes", "sudo_password": password, "ids[]": ["2", "4"]})
+            for change, expected in (({"authenticity_token": review}, 403), ({"ids[]": ["3"]}, 409),
+                                     ({"ids[]": ["2", "2"]}, 400), ({"ids[]": ["2", "999"]}, 404)):
+                response = await client.post(url, headers=origin, data={**data, **change})
+                self.assertEqual(expected, response.status_code)
+            async with self._browser(**modes, browser_project_admin_mode="edit") as other:
+                await self._sign_in(other, password)
+                self.assertEqual(403, (await other.post(url, headers=origin, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_project_deletions").fetchone())
+            result = await client.post(url, headers=origin, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/admin/projects", result.headers["location"])
+        self.assertTrue(project_jobs.run_next(self.path, local=True))
+        self.assertFalse(self.db.execute("SELECT 1 FROM projects WHERE id IN (2,3,4)").fetchone())
+        with self.assertRaises(project_jobs.ApiDisabled):
+            project_mail.deliver_next(self.path, 1234)
+        with patch("python_core_project_mail.smtplib.SMTP"):
+            self.assertTrue(project_mail.deliver_next(self.path, 1234, local=True))
+
     async def test_project_deletion_form_rechecks_leaf_password_and_content(self):
         oauth, key = self._directory_credentials()
         password = secrets.token_urlsafe()

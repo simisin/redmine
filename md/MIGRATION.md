@@ -1673,9 +1673,37 @@ and set `REDMINE_PYTHON_CORE_BROWSER_PROJECT_ADMIN_MODE` to `read` or
   `REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE=edit` and a bound file
   store. The destination shares the original backing files.
 
-These switches grant no deletion capability. Keep browser project deletion
-on Rails. To disable the administrative routes, set the browser project
-admin mode to `off` and restart. Header authentication is independent.
+To disable the administrative routes, set the browser project admin mode
+to `off` and restart. Header authentication and deletion are independent.
+
+### Browser project deletion
+
+Use a disposable, plugin-free copy only. Initialize the [deletion queue](#optional-deletion-queue)
+and provision separate removal and notification workers before enabling
+scheduling. Check all existing jobs first. On a site with REST disabled,
+pass `--local-projects` explicitly to each project worker invocation.
+This option covers **all jobs in the queue**, including older submissions.
+
+- SQLite uses `tools/python_core_project_jobs.py` with `run-next`,
+  `retry-failed` or `deliver-next`.
+- PostgreSQL and MySQL use `tools/python_core_server_queues.py` with
+  `delete-project`, `retry-project` or `project-mail`.
+
+Enable browser projects and set `REDMINE_PYTHON_CORE_BROWSER_PROJECT_DELETE_MODE=schedule`.
+Restart the service. The default is `off`. Deleting attachments also
+requires browser project file mode `edit`, a bound file store and worker
+access to the same files.
+
+1. Open **Delete project** on the overview. Members need `delete_project`
+   on a leaf. Administrators can select a tree. For bulk selection, enable
+   browser project admin mode `edit` and open **Manage projects**.
+2. Review the listed projects and descendants. Type the project identifier
+   or `Yes` for bulk deletion, then enter the current local password. Review
+   any changes before submitting again.
+3. Scheduling marks the tree for deletion (status 10). The worker checks
+   the account, permissions and inventory again before removal. Check the
+   outcome and process notifications. Disabling scheduling leaves queued
+   jobs intact.
 
 ### Browser project settings and members
 

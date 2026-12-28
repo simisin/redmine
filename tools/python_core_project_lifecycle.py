@@ -8,9 +8,10 @@ import secrets
 
 from python_catalog import MAX_ROWS, WriteOperation
 from python_core_activity import base
-from python_core_auth import authenticated_snapshot, require_current_password
+from python_core_auth import require_current_password
 from python_core_field_forms import related, revision
 from python_core_issue_bulk_form import page
+from python_core_issues import editor_snapshot
 from python_core_project_jobs import Deletion
 from python_core_project_tree import ProjectTree, permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, visible_project
@@ -19,9 +20,10 @@ from python_core_storage import FileChanges
 from python_core_time_html import _hidden
 from python_core_user_policy import password_digest
 from python_core_wiki_render import _start
-from python_core_workflow_forms import CSS, form, project_form
+from python_core_workflow_forms import CSS, project_action, project_form
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
+BULK_REVIEW = "/projects/bulk_destroy:review"
 DELETE = re.compile(rf"/projects/(?:(?P<bulk>bulk_destroy)|(?P<key>{PROJECT_KEY})(?P<preview>/destroy)?)")
 
 
@@ -56,23 +58,30 @@ def controls(db, caller, project, enabled, session):
         if not any(r["status"] == 10 for r in rows):
             snapshot = related(tree.rows.values() if caller.admin else rows)
             parts.append(status_form(project, caller, action, snapshot, session))
-    if {"creation", "deletion"} <= enabled and (caller.admin or
+    if "deletion" in enabled and (session or "creation" in enabled) and (caller.admin or
             permitted(db, caller, pid, "delete_project") and
             not db.execute("SELECT 1 FROM projects WHERE parent_id=? LIMIT 1", (pid,)).fetchone()):
         parts.append(f'<a href="{url}/destroy">Delete project</a>')
     return "".join(parts)
 
 
-def _fields(method, headers, host, body, bulk):
+def _fields(method, headers, host, body, route, session):
+    bulk = bool(route["bulk"])
     if method in ("GET", "HEAD"):
         return [], {}
     check_form_request(headers, host)
     fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list,
-                         max_form_fields=MAX_ROWS + 4)
+                         max_form_fields=MAX_ROWS + 5)
     ids = [identifier(v) for k, v in fields if k == "ids[]"]
     params = unique_fields([(k, v) for k, v in fields if k != "ids[]"])
     if method == "POST" and params.pop("_method", None) != "delete":
         raise InvalidProjectQuery
+    if session:
+        received = params.pop("authenticity_token", "")
+        if not params and not bulk:
+            raise InvalidProjectQuery
+        action = project_action(route[0], "delete", params.get("revision", "")) if params else BULK_REVIEW
+        session.check_form_token(action, received)
     if (bool(ids) != bulk or len(ids) > MAX_ROWS or len(set(ids)) != len(ids)
             or params and params.keys() != {"revision", "confirm", "sudo_password"}):
         raise InvalidProjectQuery
@@ -89,9 +98,9 @@ def _local_credentials(db, caller):
     return salt, digest
 
 
-def _preview(tree, plan, bulk, token, expected, status):
+def _preview(tree, plan, bulk, token, expected, status, session):
     title = "Delete selected projects" if bulk else "Delete project"
-    parts = [_start(title, CSS), f"<h1>{title}</h1>"]
+    parts = [_start(title, CSS), session.workspace_nav() if session else "", f"<h1>{title}</h1>"]
     if status == 409:
         parts.append('<p role="alert">Projects changed. Review the updated selection.</p>')
     elif status == 422:
@@ -101,7 +110,7 @@ def _preview(tree, plan, bulk, token, expected, status):
         row = tree.rows[pid]
         parts.append(f'<li>{escape(row["name"])} ({escape(row["identifier"] or str(pid))})</li>')
     url = "/projects/bulk_destroy" if bulk else base(tree.rows[plan.ids[0]]) + "/destroy"
-    parts.extend(["</ul>", form(url, token, "delete")])
+    parts.extend(["</ul>", project_form(url, token, session, "delete")])
     if bulk:
         parts.extend(_hidden("ids[]", pid) for pid in plan.trees)
     parts += [f'<label>Type <strong>{escape(expected)}</strong> to confirm '
@@ -112,16 +121,17 @@ def _preview(tree, plan, bulk, token, expected, status):
     return page(parts, status)
 
 
-def project_deletion(path, credential, route, method, query, headers, host, body, writable, files, peer):
+def project_deletion(path, credential, route, method, query, headers, host, body, writable, files, peer,
+                     *, session=None, attempts=None, admin_index=True):
     if not writable:
         raise ProjectUnavailable
     if query:
         raise InvalidProjectQuery
     bulk = bool(route["bulk"])
-    ids, params = _fields(method, headers, host, body, bulk)
+    ids, params = _fields(method, headers, host, body, route, session)
     operation = WriteOperation.SCHEDULE_PROJECT if params else None
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         if bulk:
             if not caller.admin:
                 raise ProjectUnavailable
@@ -133,7 +143,7 @@ def project_deletion(path, credential, route, method, query, headers, host, body
         salt, digest = _local_credentials(db, caller)
         tree = ProjectTree(db)
         roots = [pid for pid in ids if pid in tree.rows and tree.rows[pid]["status"] != 10]
-        if not roots:
+        if not roots or session and len(roots) != len(ids):
             raise ProjectNotFound
         plan = Deletion(db, tree, roots, caller, storage)
         token = revision(None, "delete projects", caller.uid, caller.admin, bulk, plan.trees,
@@ -142,13 +152,19 @@ def project_deletion(path, credential, route, method, query, headers, host, body
         if not expected:
             raise ProjectUnavailable
         if not params:
-            return _preview(tree, plan, bulk, token, expected, 200)
+            return _preview(tree, plan, bulk, token, expected, 200, session)
         if params["revision"] != token or set(ids) != plan.trees.keys():
-            return _preview(tree, plan, bulk, token, expected, 409)
+            return _preview(tree, plan, bulk, token, expected, 409, session)
         if params["confirm"] != expected:
-            return _preview(tree, plan, bulk, token, expected, 422)
+            return _preview(tree, plan, bulk, token, expected, 422, session)
         password = params["sudo_password"]
-        if not 1 <= len(password) <= 1024 or not secrets.compare_digest(password_digest(password, salt), digest):
+        if not 1 <= len(password) <= 1024:
+            raise ProjectUnavailable
+        if session:
+            result = attempts.verify(caller.user["login"], password, caller.user)
+            if result != 200:
+                return WriteResponse(429 if result == 429 else 403)
+        elif not secrets.compare_digest(password_digest(password, salt), digest):
             raise ProjectUnavailable
         plan.schedule(db, caller, datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"), peer)
-        return WriteResponse(302, location=b"/admin/projects" if caller.admin else b"/projects")
+        return WriteResponse(302, location=b"/admin/projects" if caller.admin and admin_index else b"/projects")

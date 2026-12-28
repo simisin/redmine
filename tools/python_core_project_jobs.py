@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, account_snapshot
+from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, project_worker_snapshot
 from python_core_auth import Caller
 from python_core_project_content import ProjectContent, RemovalRejected
 from python_core_project_mail import deliver_next, enqueue
@@ -137,10 +137,10 @@ def _validated(db, jobs, storage):
     return plan, tree, caller
 
 
-def retry_failed(path, job_id, files=None):
+def retry_failed(path, job_id, files=None, *, local=False):
     """Requeue a verified failed selection without changing the previous notices."""
     with (FileChanges(path, files) as storage,
-          account_snapshot(path, record_token_use=False, operation=WriteOperation.SCHEDULE_PROJECT) as db):
+          project_worker_snapshot(path, WriteOperation.SCHEDULE_PROJECT, local=local) as db):
         selected = db.execute("SELECT * FROM python_project_deletions WHERE id=?", (job_id,)).fetchone()
         if not selected or selected["content_digest"] is None:
             raise ValueError("Missing job or legacy inventory")
@@ -186,10 +186,10 @@ def _remove(db, tree, plan, storage):
     return removed
 
 
-def run_next(path, files=None):
+def run_next(path, files=None, *, local=False):
     """Leave blocked jobs pending. Report a rejected removal only after commit."""
     with (FileChanges(path, files) as storage,
-          account_snapshot(path, record_token_use=False, operation=WriteOperation.DELETE_PROJECT) as db):
+          project_worker_snapshot(path, WriteOperation.DELETE_PROJECT, local=local) as db):
         first = db.execute("SELECT * FROM python_project_deletions WHERE completed_on IS NULL ORDER BY id LIMIT 1").fetchone()
         if not first:
             return False
@@ -222,15 +222,18 @@ if __name__ == "__main__":
     parser.add_argument("--smtp-port", type=int, help="Port of the local SMTP relay on 127.0.0.1")
     parser.add_argument("--files", type=Path, help="Initialized private Redmine attachment directory")
     parser.add_argument("--job-id", type=int, help="ID of a failed root in the deletion queue")
+    parser.add_argument("--local-projects", action="store_true", help="Process the project queue even with REST disabled")
     args = parser.parse_args()
+    if args.local_projects and args.command == "init":
+        parser.error("--local-projects requires a project worker command")
     if args.command != "retry-failed" and args.job_id is not None:
         parser.error("--job-id requires retry-failed")
     if args.command == "deliver-next":
         if not args.smtp_port or not 1 <= args.smtp_port <= 65535:
             parser.error("deliver-next requires a valid --smtp-port")
         try:
-            print("Sent" if deliver_next(args.database, args.smtp_port) else "Empty")
-        except (OSError, ValueError, KeyError):
+            print("Sent" if deliver_next(args.database, args.smtp_port, local=args.local_projects) else "Empty")
+        except (ApiDisabled, OSError, ValueError, KeyError):
             parser.exit(1, "Delivery failed. Check the notification state and relay before retrying.\n")
     elif args.command == "init":
         initialize(args.database)
@@ -238,12 +241,12 @@ if __name__ == "__main__":
         if not args.job_id or not 1 <= args.job_id < 2**63:
             parser.error("retry-failed requires a positive --job-id")
         try:
-            retry_failed(args.database, args.job_id, args.files)
+            retry_failed(args.database, args.job_id, args.files, local=args.local_projects)
         except (ApiDisabled, OSError, ProjectUnavailable, sqlite3.Error, ValueError):
             parser.exit(1, "Retry refused. Review the failed job, current permissions and project inventory.\n")
         print("Queued")
     else:
         try:
-            print("Completed" if run_next(args.database, args.files) else "Empty")
+            print("Completed" if run_next(args.database, args.files, local=args.local_projects) else "Empty")
         except DeletionFailed as error:
             parser.exit(1, f"Deletion failed for job {error}. Removal rolled back and failure recorded.\n")
