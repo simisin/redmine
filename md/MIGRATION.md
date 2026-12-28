@@ -3827,16 +3827,64 @@ checkpoint with Rails before resuming schedules.
 
 ### Run supervised push-head audits in Python
 
-For a plugin-free SQLite installation using broker policy version 2, append
-`--python-audit-sqlite /absolute/path/to/redmine.sqlite3` to the root launcher's
-existing systemd `ExecStart` command. Keep its isolated interpreter options,
-working directory, socket, journal and cgroup settings. Stop schedules and
-resolve outstanding runs before changing the service. Use the same migrated
-database and database owner (`rails_uid`) as Rails. For WAL databases use a
-Python build with SQLite checkpoint control. Precreate
-`tmp/git_host_sync_locks` under the application root with mode 0700. Both it
-and its parent must belong to the database owner. Leave this option unset
-for plugins, pinned recovery configurations or custom lock directories.
+For a plugin-free installation using broker policy version 2, stop schedules
+and resolve outstanding runs before switching. Append one option to the root
+launcher's existing systemd `ExecStart` command. Keep the isolated interpreter
+options, working directory, socket, journal and cgroup settings. Use the same
+migrated database and operating system account (`rails_uid`) as Rails. Leave
+the options unset for plugins or pinned recovery configurations.
+
+- For SQLite use `--python-audit-sqlite /absolute/path/to/redmine.sqlite3`.
+  For WAL databases use a Python build with SQLite checkpoint control. Use
+  `tmp/git_host_sync_locks` under the application root.
+- For PostgreSQL or MySQL use `--python-audit-server /etc/redmine/audit-server.json`.
+  Set the same private repository lock directory as the other workers. This
+  option covers audits only. Keep approval and application workers on their
+  existing backend.
+
+Precreate the lock directory with mode 0700. Both it and its parent must belong
+to the database owner. For a server database, create a root-owned UTF-8 JSON
+file of at most 4,096 bytes with exactly the following keys. Substitute the
+local names and canonical absolute paths. The launcher reads it at startup.
+
+```json
+{
+  "version": 1,
+  "engine": "postgresql",
+  "socket": "/srv/redmine/socket",
+  "name": "redmine",
+  "user": "audit_reader",
+  "writer": "audit_writer",
+  "driver_dir": "/opt/redmine/audit-drivers",
+  "lock_dir": "/srv/redmine/private/locks"
+}
+```
+
+Use the private PostgreSQL socket directory or set `engine` to `mysql` and
+`socket` to the private MySQL socket file. Use local socket authentication.
+Keep credentials out of the file. Install the packages pinned in
+`requirements-python-import.txt` under `driver_dir` for the launcher's Python
+version. The configuration file, driver tree and their ancestors must be
+root-owned, free of symbolic links and protected against group or other writes.
+Only the isolated audit child receives these settings and loads the drivers.
+
+Both SQL roles need SELECT on `schema_migrations`, `enabled_modules`,
+`git_host_push_head_audit_fences`, `git_host_push_head_audit_runs` and the
+following columns.
+
+| Table | Columns |
+| --- | --- |
+| `settings` | name |
+| `projects` | id, status |
+| `changesets` | repository_id, scmid |
+| `repositories` | id, project_id, type, git_host_reference_only, git_host_checkpoint_ref, git_host_checkpoint_sha |
+| `git_host_connections` | id, project_id, repository_id, provider, provider_instance, external_repository_id, active, sync_enabled |
+| `git_host_deliveries` | git_host_connection_id, sync_status |
+
+Grant only the writer INSERT on the two audit tables and UPDATE on the
+`status` column of the fence table. Include USAGE on both PostgreSQL sequences.
+Verify reservation, abort, final receipt and replay on a disposable database
+before resuming schedules. Check that the audit cannot move a checkpoint.
 
 The launcher runs only sync binding reads and the audit reserve, receipt,
 abort and final operations in the isolated Python child. Keep Git available

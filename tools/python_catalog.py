@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
-from python_core_server import (GIT_PUSH_OPERATIONS, GIT_REFRESH_OPERATIONS, ServerDatabase,
+from python_core_server import (GIT_WORKERS, GIT_WORKER_OPERATIONS, ServerDatabase,
                                 check_git_constraints, server_snapshot)
 from python_core_project_content import DIRECT, INDIRECT
 from python_project_route import _sqlite_file
@@ -1018,17 +1018,17 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 @contextmanager
 def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use: bool,
               operation: WriteOperation | None = None, delivery: bool = False,
-              local: bool = False, git_refresh: bool = False, git_push: bool = False) -> Iterator[sqlite3.Connection]:
-    worker = git_refresh or git_push
+              local: bool = False, git_worker: str | None = None) -> Iterator[sqlite3.Connection]:
+    worker = git_worker is not None
     if worker:
-        allowed = GIT_REFRESH_OPERATIONS if git_refresh else GIT_PUSH_OPERATIONS
-        if (local or anonymous or delivery or record_token_use or (git_refresh and git_push)
+        allowed = GIT_WORKERS.get(git_worker)
+        if (not allowed or local or anonymous or delivery or record_token_use
                 or (operation is not None and operation.name not in allowed)):
             raise ValueError("Unsupported Git worker operation")
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if isinstance(path, ServerDatabase):
-        if not worker and operation is not None and operation.name in GIT_REFRESH_OPERATIONS | GIT_PUSH_OPERATIONS:
+        if not worker and operation is not None and operation.name in GIT_WORKER_OPERATIONS:
             raise ValueError("Git worker operation requires a private transaction")
         if delivery and (local or record_token_use or operation not in (None, WriteOperation.RECEIVE_GIT_DELIVERY)):
             raise ValueError("Unsupported server delivery operation")

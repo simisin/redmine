@@ -30,7 +30,7 @@ HANDLERS = {
 
 
 def _transaction(database, operation=None):
-    return _snapshot(database, anonymous=False, record_token_use=False, operation=operation, git_refresh=True)
+    return _snapshot(database, anonymous=False, record_token_use=False, operation=operation, git_worker="refresh")
 
 
 def _next(database, cid, args):

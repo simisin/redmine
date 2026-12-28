@@ -70,7 +70,8 @@ class PythonGitHostIngressTest < ActiveSupport::TestCase
     assert_equal [delivery.delivery_id, delivery.body_sha256, delivery.replay_key, delivery.sync_status,
                   event.number, event.title, event.state, event.action, event.url, event.event_at.utc.iso8601,
                   refresh.db_identity_sha256, refresh.status, refresh.attempt_count], result.fetch('stored')
-    compare_workers(refresh)
+    # Python checks new provider samples against wall time, even in suites that run for more than five minutes.
+    travel_back {compare_workers(refresh)}
   end
 
   def test_python_and_rails_import_the_same_signed_git_history

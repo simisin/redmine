@@ -83,8 +83,8 @@ class ServerTest(unittest.TestCase):
 
         config = server.ServerDatabase("mysql", Path("/private/db"), "redmine", "reader", "worker")
         for name in server.GIT_REFRESH_OPERATIONS:
-            for options in ({}, {"delivery": True}, {"local": True}, {"git_refresh": True, "delivery": True},
-                            {"git_refresh": True, "record_token_use": True}, {"git_refresh": True, "anonymous": True}):
+            for options in ({}, {"delivery": True}, {"local": True}, {"git_worker": "refresh", "delivery": True},
+                            {"git_worker": "refresh", "record_token_use": True}, {"git_worker": "refresh", "anonymous": True}):
                 kwargs = dict(anonymous=False, record_token_use=False, operation=WriteOperation[name])
                 with self.subTest(name=name, options=options), self.assertRaises(ValueError), _snapshot(
                         config, **(kwargs | options)):
@@ -92,7 +92,7 @@ class ServerTest(unittest.TestCase):
         for operation in (WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
                           WriteOperation.CREATE_PROJECT, WriteOperation.IMPORT_GIT_PUSH):
             with self.assertRaises(ValueError), _snapshot(config, anonymous=False, record_token_use=False,
-                                                         operation=operation, git_refresh=True):
+                                                         operation=operation, git_worker="refresh"):
                 self.fail("Broker scope must not allow other writes")
         connect.assert_not_called()
 
@@ -102,9 +102,9 @@ class ServerTest(unittest.TestCase):
 
         config = server.ServerDatabase("postgresql", Path("/private/socket"), "redmine", "reader", "writer")
         for name in server.GIT_PUSH_OPERATIONS:
-            for options in ({}, {"delivery": True}, {"local": True}, {"git_refresh": True},
-                            {"git_push": True, "git_refresh": True}, {"git_push": True, "delivery": True},
-                            {"git_push": True, "record_token_use": True}, {"git_push": True, "anonymous": True}):
+            for options in ({}, {"delivery": True}, {"local": True}, {"git_worker": "refresh"},
+                            {"git_worker": "audit"}, {"git_worker": "push", "delivery": True},
+                            {"git_worker": "push", "record_token_use": True}, {"git_worker": "push", "anonymous": True}):
                 kwargs = dict(anonymous=False, record_token_use=False, operation=WriteOperation[name])
                 with self.subTest(name=name, options=options), self.assertRaises(ValueError), _snapshot(
                         config, **(kwargs | options)):
@@ -121,8 +121,33 @@ class ServerTest(unittest.TestCase):
         for operation in (WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.IMPORT_GIT_APPLICATION,
                           WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.UPDATE_ISSUE):
             with self.assertRaises(ValueError), _snapshot(config, anonymous=False, record_token_use=False,
-                                                         operation=operation, git_push=True):
+                                                         operation=operation, git_worker="push"):
                 self.fail("Unrelated push operation")
+        connect.assert_not_called()
+
+    @patch.object(server, "_open")
+    def test_audit_scope_cannot_be_shared_with_rest_or_other_workers(self, connect):
+        from python_catalog import _snapshot
+
+        config = server.ServerDatabase("mysql", Path("/private/db"), "redmine", "reader", "writer")
+        for name in server.GIT_AUDIT_OPERATIONS:
+            for options in ({}, {"delivery": True}, {"local": True}, {"git_worker": "refresh"},
+                            {"git_worker": "push"}, {"git_worker": "audit", "delivery": True},
+                            {"git_worker": "audit", "record_token_use": True}, {"git_worker": "audit", "anonymous": True}):
+                kwargs = dict(anonymous=False, record_token_use=False, operation=WriteOperation[name])
+                with self.subTest(name=name, options=options), self.assertRaises(ValueError), _snapshot(
+                        config, **(kwargs | options)):
+                    self.fail("Invalid audit context")
+            writer = server.Writer(None, "mysql", False, WriteOperation[name])
+            for sql in ("UPDATE repositories SET git_host_checkpoint_sha=? WHERE id=?",
+                        "INSERT INTO git_host_push_head_applications(run_id) VALUES(?)",
+                        "UPDATE git_host_push_head_audit_fences SET request_fingerprint=? WHERE id=?"):
+                with self.assertRaisesRegex(ValueError, "Unsupported server mutation"):
+                    writer.execute(sql)
+        for scope in ("audit", "", "unknown"):
+            with self.assertRaises(ValueError), _snapshot(config, anonymous=False, record_token_use=False,
+                                                         operation=WriteOperation.IMPORT_GIT_PUSH, git_worker=scope):
+                self.fail("Unknown scope or unrelated operation")
         connect.assert_not_called()
 
     def test_configuration(self):
