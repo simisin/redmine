@@ -8,9 +8,9 @@ import re
 
 from python_catalog import WriteOperation
 from python_core_activity import base
-from python_core_auth import authenticated_snapshot
 from python_core_field_forms import related
 from python_core_issue_bulk_form import page
+from python_core_issues import editor_snapshot
 from python_core_project_copy import copy_project
 from python_core_project_directory import CSS, _filters, _list, _navigation, _table
 from python_core_project_lifecycle import status_form, status_token
@@ -20,6 +20,7 @@ from python_core_project_writes import _transition
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, project_row, visible_project
 from python_core_search import PROJECT_KEY
 from python_core_wiki_render import _start
+from python_core_workflow_forms import project_action
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 
 INDEX = "/admin/projects"
@@ -31,29 +32,31 @@ STYLE = CSS + """
 """
 
 
-def _actions(row, caller, snapshot, enabled):
+def _actions(row, caller, snapshot, enabled, session):
     parts = []
-    if row["status"] in (1, 5) and "settings" in enabled:
+    if "settings" in enabled and (row["status"] == 1 or not session and row["status"] == 5):
         parts.append(f'<a href="{base(row)}/settings">Settings</a>')
     if snapshot and row["status"] != 10:
-        parts.append(f'<a href="{base(row)}/copy">Copy</a>')
+        if "creation" in enabled:
+            parts.append(f'<a href="{base(row)}/copy">Copy</a>')
         if "deletion" in enabled:
             parts += [f'<a href="{base(row)}/destroy">Delete</a>',
                       f'<label><input type="checkbox" name="ids[]" value="{row["id"]}" form="bulk-delete">'
                       f'Select {escape(row["name"])}</label>']
         for action in ACTIONS[row["status"]]:
-            parts.append(status_form(row, caller, action, snapshot))
+            parts.append(status_form(row, caller, action, snapshot, session))
     return "".join(parts)
 
 
-def _index(db, caller, query, enabled):
+def _index(db, caller, query, enabled, session):
     params = parameters(query, False)
     if "jump" in params:
         raise InvalidProjectQuery
     settings = dict(db.execute("SELECT name,value FROM settings WHERE name='project_list_defaults'"))
     result = directory(db, caller, params, None, settings, admin=True)
     title = result.saved["name"] if result.saved else "Manage projects"
-    parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1><span class="count">{result.total} projects</span>']
+    parts = [_start(title, STYLE), session.workspace_nav() if session else "",
+             f'<header><h1>{escape(title)}</h1><span class="count">{result.total} projects</span>']
     if "directory" in enabled:
         parts.append('<a href="/projects">Projects</a>')
         if "creation" in enabled:
@@ -69,12 +72,12 @@ def _index(db, caller, query, enabled):
     parts.append(_filters(result, params, admin=True))
     links = {k: v for k, v in params.items() if k != "page"}
     if result.rows:
-        snapshot = related(ProjectTree(db).rows.values()) if "creation" in enabled else None
+        snapshot = related(ProjectTree(db).rows.values()) if "project_status" in enabled else None
         if snapshot and "deletion" in enabled:
             parts.append('<form id="bulk-delete" method="post" action="/projects/bulk_destroy">'
                          '<input type="hidden" name="_method" value="delete">'
                          '<button>Review selected projects for deletion</button></form>')
-        actions = {r["id"]: _actions(r, caller, snapshot, enabled) for r in result.rows}
+        actions = {r["id"]: _actions(r, caller, snapshot, enabled, session) for r in result.rows}
         parts.append(_list(result, enabled, _table(db, caller, result), links, path=INDEX, actions=actions))
     else:
         parts.append("<p>No projects to display.</p>")
@@ -90,24 +93,30 @@ def _error(status, messages, url):
     return page(parts, status)
 
 
-def project_management(path, credential, route, method, query, language, headers, host, body, enabled, *, files=None):
+def project_management(path, credential, route, method, query, language, headers, host, body, enabled, *,
+                       files=None, session=None):
     action = route["action"]
+    if action and "project_status" not in enabled:
+        raise ProjectUnavailable
     if action == "copy":
-        return copy_project(path, credential, route["key"], method, query, language, headers, host, body, enabled, files=files)
+        return copy_project(path, credential, route["key"], method, query, language, headers, host, body, enabled,
+                            files=files, session=session)
     if action:
-        if "creation" not in enabled:
-            raise ProjectUnavailable
         check_form_request(headers, host)
         params = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields)
+        if session:
+            session.check_form_token(project_action(route[0], "post", params.get("revision", "")),
+                                     params.pop("authenticity_token", ""))
         if query or params.keys() != {"revision"}:
             raise InvalidProjectQuery
     operation = WriteOperation.PROJECT_STATUS if action else None
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         if caller.admin:
             if not action:
-                return _index(db, caller, query, enabled)
-            pid = project_row(db, route["key"], caller)["id"]
-            url = INDEX + "?set_filter=1&f%5B%5D="
+                return _index(db, caller, query, enabled, session)
+            project = project_row(db, route["key"], caller)
+            pid = project["id"]
+            url = base(project) if session and action in ("close", "reopen") else INDEX + "?set_filter=1&f%5B%5D="
         else:
             if action not in ("close", "reopen") or not caller.permits_scope("view_project"):
                 raise ProjectUnavailable

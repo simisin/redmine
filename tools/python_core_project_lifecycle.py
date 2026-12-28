@@ -19,7 +19,7 @@ from python_core_storage import FileChanges
 from python_core_time_html import _hidden
 from python_core_user_policy import password_digest
 from python_core_wiki_render import _start
-from python_core_workflow_forms import CSS, form
+from python_core_workflow_forms import CSS, form, project_form
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
 DELETE = re.compile(rf"/projects/(?:(?P<bulk>bulk_destroy)|(?P<key>{PROJECT_KEY})(?P<preview>/destroy)?)")
@@ -35,27 +35,28 @@ def status_token(caller, pid, action, snapshot):
     return revision(None, "project status", caller.uid, caller.admin, pid, action, snapshot)
 
 
-def status_form(row, caller, action, snapshot):
+def status_form(row, caller, action, snapshot, session):
     token = status_token(caller, row["id"], action, snapshot)
     label = action.capitalize()
     impact = ("Archived parents may also be restored." if action == "unarchive"
               else "This may also change the status of subprojects.")
-    return (f"<details><summary>{label}</summary>" + form(f"{base(row)}/{action}", token)
+    summary = f'{label} {escape(row["name"])}' if session else label
+    return (f"<details><summary>{summary}</summary>" + project_form(f"{base(row)}/{action}", token, session)
             + f'<p>{impact}</p><button>{label} {escape(row["name"])}</button></form></details>')
 
 
-def controls(db, caller, project, enabled):
-    if "creation" not in enabled:
-        return ""
+def controls(db, caller, project, enabled, session):
     pid = project["id"]
     url = base(project)
     parts = []
-    if "management" in enabled and not caller.admin and permitted(db, caller, pid, "close_project"):
+    if "project_status" in enabled and (session or not caller.admin) and permitted(db, caller, pid, "close_project"):
         action = "close" if project["status"] == 1 else "reopen"
-        rows = ProjectTree(db).subtree(pid)
+        tree = ProjectTree(db)
+        rows = tree.subtree(pid)
         if not any(r["status"] == 10 for r in rows):
-            parts.append(status_form(project, caller, action, related(rows)))
-    if "deletion" in enabled and (caller.admin or
+            snapshot = related(tree.rows.values() if caller.admin else rows)
+            parts.append(status_form(project, caller, action, snapshot, session))
+    if {"creation", "deletion"} <= enabled and (caller.admin or
             permitted(db, caller, pid, "delete_project") and
             not db.execute("SELECT 1 FROM projects WHERE parent_id=? LIMIT 1", (pid,)).fetchone()):
         parts.append(f'<a href="{url}/destroy">Delete project</a>')

@@ -7,10 +7,10 @@ import json
 
 from python_catalog import MAX_VALUES, WriteOperation
 from python_core_activity import base
-from python_core_auth import authenticated_snapshot
 from python_core_field_forms import related, revision
 from python_core_issue_bulk_form import page
 from python_core_issue_new import creation_settings
+from python_core_issues import editor_snapshot
 from python_core_project_copy_records import copy_records
 from python_core_project_new import FORM_STYLE, _new, validate_choices
 from python_core_project_settings import _current, project_fields
@@ -23,7 +23,7 @@ from python_core_time_html import _hidden
 from python_core_time_policy import local_day
 from python_core_user_editor import principal_controls
 from python_core_wiki_render import _start
-from python_core_workflow_forms import form
+from python_core_workflow_forms import project_action, project_form
 from python_core_write_fields import _form, _values
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 
@@ -98,16 +98,16 @@ def _state(db, caller, tree, source, now, settings):
     return token, attrs, options, lists, controls, {**defaults, **links}, counts
 
 
-def _render(source, state, selected, notify, submitted=None, errors=(), status=200):
+def _render(source, state, selected, notify, submitted=None, errors=(), status=200, *, session=None):
     token, values, options, lists, controls, defaults, counts = state
     if submitted:
         values.update(submitted)
         for fid, raw in _values(submitted).items():
             controls[fid][2][:] = [v for v in raw if v] if isinstance(raw, list) else [raw]
     title = "Copy " + escape(source["name"])
-    parts = [_start("Copy project", FORM_STYLE), f"<h1>{title}</h1>"]
+    parts = [_start("Copy project", FORM_STYLE), session.workspace_nav() if session else "", f"<h1>{title}</h1>"]
     parts.extend(f'<p role="alert">{escape(error)}</p>' for error in errors)
-    parts += [form(base(source) + "/copy", token), "<fieldset><legend>New project</legend>"]
+    parts += [project_form(base(source) + "/copy", token, session), "<fieldset><legend>New project</legend>"]
     parts.extend(project_fields(values, "new", options, lists, controls, {**defaults, **values}))
     for key in ("tracker_ids", "issue_custom_field_ids"):
         parts.extend(_hidden(f"project[{key}][]", item) for item in defaults[key])
@@ -122,10 +122,16 @@ def _render(source, state, selected, notify, submitted=None, errors=(), status=2
     return page(parts, status)
 
 
-def _input(headers, host, body):
+def _input(headers, host, body, session, key):
     check_form_request(headers, host)
     pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=4096)
-    meta = unique_fields([(k, v) for k, v in pairs if k in ("revision", "notifications")])
+    keys = {"revision", "notifications"}
+    if session:
+        keys.add("authenticity_token")
+    meta = unique_fields([(k, v) for k, v in pairs if k in keys])
+    if session:
+        action = project_action(f"/projects/{key}/copy", "post", meta.get("revision", ""))
+        session.check_form_token(action, meta.get("authenticity_token", ""))
     raw = [v for k, v in pairs if k == "only[]"]
     selected = set(filter(None, raw)) if raw else set(GROUPS)
     if selected - GROUPS.keys() or len(raw) != len(set(raw)) or meta.get("notifications", "0") not in ("0", "1"):
@@ -134,16 +140,16 @@ def _input(headers, host, body):
     return meta.get("revision"), selected, meta.get("notifications") == "1", attrs
 
 
-def copy_project(path, credential, key, method, query, language, headers, host, body, enabled, *, files=None):
+def copy_project(path, credential, key, method, query, language, headers, host, body, enabled, *, files=None, session=None):
     if "creation" not in enabled:
         raise ProjectUnavailable
     if query:
         raise InvalidProjectQuery
     writing = method == "POST"
     if writing:
-        token, selected, notify, attrs = _input(headers, host, body)
+        token, selected, notify, attrs = _input(headers, host, body, session, key)
     op = WriteOperation.COPY_PROJECT if writing else None
-    with authenticated_snapshot(path, credential, operation=op) as (db, caller):
+    with editor_snapshot(path, credential, session, op) as (db, caller):
         if not caller.admin:
             raise ProjectUnavailable
         source = project_row(db, key, caller)
@@ -152,9 +158,10 @@ def copy_project(path, credential, key, method, query, language, headers, host, 
         tree, now, settings = ProjectTree(db), datetime.now(UTC), creation_settings(db)
         state = _state(db, caller, tree, source, now, settings)
         if not writing:
-            return _render(source, state, GROUPS, False)
+            return _render(source, state, GROUPS, False, session=session)
         if token != state[0]:
-            return _render(source, state, selected, False, errors=["Source or project choices changed. Review the copy."], status=409)
+            return _render(source, state, selected, False, errors=["Source or project choices changed. Review the copy."],
+                           status=409, session=session)
         for name in ("tracker_ids", "issue_custom_field_ids"):
             original = state[5][name]
             if attrs.pop(name, original) != original:
@@ -169,10 +176,10 @@ def copy_project(path, credential, key, method, query, language, headers, host, 
             attrs.setdefault(name, source[name])
         result = _save(db, tree, None, caller, attrs, language, "json", host, now)
         if result.status == 422:
-            return _render(source, state, selected, notify, attrs, json.loads(result.body)["errors"], 422)
+            return _render(source, state, selected, notify, attrs, json.loads(result.body)["errors"], 422, session=session)
         project = json.loads(result.body)["project"]
         destination = project_row(db, str(project["id"]), caller)
-        storage = FileChanges(path, files) if isinstance(path, ServerDatabase) else None
+        storage = FileChanges(path, files) if session or isinstance(path, ServerDatabase) else None
         copy_records(db, caller, source, destination, selected, notify, now, settings, storage)
         target = base(destination) + "/settings" if "settings" in enabled else "/admin/projects"
         return WriteResponse(302, location=target.encode())

@@ -282,8 +282,8 @@ Enable `REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE` for reads. For copy and
 status actions, also enable `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` for the
 same credential, use the dedicated writer and grant the required operations
 in `tools/python_catalog.py` (`COPY_PROJECT` and `PROJECT_STATUS`). Include
-sequence usage for generated IDs on PostgreSQL. Keep cookie-based
-administration and the HTML deletion workflow on Rails.
+sequence usage for generated IDs on PostgreSQL. Use [browser project administration](#browser-project-administration)
+for local sessions. Keep the browser deletion workflow on Rails.
 
 Before copying attachments, [bind the server storage](#direct-project-and-release-files)
 and enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE` for the same credential.
@@ -724,6 +724,7 @@ use the prefix `REDMINE_PYTHON_CORE_BROWSER_` and default to `off`.
 | Switch | Feature | Additional writer operations for changes |
 | --- | --- | --- |
 | `PROJECT_MODE` | `read+preferences`, `read+create` or `read+preferences+create` | `SAVE_PROJECT_PREFERENCES` for preferences and `CREATE_PROJECT` for projects and subprojects |
+| `PROJECT_ADMIN_MODE` | [Administrative list, status changes and copies](#browser-project-administration) | `PROJECT_STATUS` for transitions and `COPY_PROJECT` for copies |
 | `PROJECT_SETTINGS_MODE` | [Project information and issue defaults](#browser-project-settings-and-members) | `UPDATE_PROJECT` |
 | `MEMBERSHIP_MODE` | [Memberships and CSV exports](#browser-project-settings-and-members) | `CREATE_MEMBERSHIP`, `UPDATE_MEMBERSHIP`, `DELETE_MEMBERSHIP` |
 | `ROADMAP_MODE` | [Roadmap, versions and categories](#browser-roadmaps-and-release-files) | `CREATE_VERSION`, `UPDATE_VERSION`, `DELETE_VERSION`, `CLOSE_VERSIONS`, `CREATE_CATEGORY`, `UPDATE_CATEGORY`, `DELETE_CATEGORY` |
@@ -739,7 +740,8 @@ Enable [search and Git history](#direct-search-and-git-history) separately.
 Enable [project and release files](#direct-project-and-release-files)
 only after binding storage. Enable the [Wiki](#direct-wiki) independently.
 Enable [news, documents and forums](#direct-news-documents-and-forums)
-separately. Keep browser project lifecycle administration on Rails.
+separately. Configure [browser project administration](#browser-project-administration)
+for status changes and copies.
 Existing activity events can appear without enabling the corresponding editor.
 
 ## Direct news, documents and forums
@@ -1648,8 +1650,32 @@ Use **New project** or **New subproject** to review the parent, visibility,
 module and custom field choices. Creation and preference changes require
 a same-origin form, an active session and current permissions. Review
 the current choices again on a conflict (409). Use the directory name
-filter for project lookup. The Rails JavaScript autocomplete, project
-administration and lifecycle actions remain separate. REST can stay off.
+filter for project lookup. REST can stay off.
+
+### Browser project administration
+
+On a plugin-free SQLite, PostgreSQL or MySQL copy, enable browser projects
+and set `REDMINE_PYTHON_CORE_BROWSER_PROJECT_ADMIN_MODE` to `read` or
+`edit`. Restart the standalone service. The default is `off`.
+
+- In either mode, administrators can open **Manage projects** from the
+  project directory. Select **All statuses** to include archived projects.
+- In `edit` mode, administrators and members with `close_project` can close
+  and reopen a project from its overview. Closing affects active descendants.
+  Reopening affects closed descendants. Archived projects stay archived.
+- Administrators can also archive a tree or restore a project and its
+  archived parents from the administrative list. External issues assigned
+  to a version in the tree can prevent archiving. After a conflict (409),
+  reload and review the project tree before resubmitting.
+- To enable **Copy**, also enable project creation in the browser project
+  mode. Review visibility, selected records, notifications and webhook
+  setup before submitting. A copy that includes attachments requires
+  `REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE=edit` and a bound file
+  store. The destination shares the original backing files.
+
+These switches grant no deletion capability. Keep browser project deletion
+on Rails. To disable the administrative routes, set the browser project
+admin mode to `off` and restart. Header authentication is independent.
 
 ### Browser project settings and members
 
