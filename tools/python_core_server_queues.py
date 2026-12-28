@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Provision or drain standalone project, issue and file queues on a dedicated server database."""
+"""Provision or drain standalone project, issue, Wiki and file queues on a dedicated server database."""
 
 import argparse
 from contextlib import closing
@@ -56,6 +56,17 @@ def initialize_queue_tables(config):
             ){storage}
         """)
         cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS python_wiki_notifications (
+                id {identity} PRIMARY KEY, project_id BIGINT NOT NULL, wiki_id BIGINT NOT NULL,
+                page_id BIGINT NOT NULL, title TEXT NOT NULL, author_id BIGINT NOT NULL,
+                version BIGINT NOT NULL, stamp VARCHAR(64) NOT NULL, event VARCHAR(80) NOT NULL,
+                mentioned BOOLEAN NOT NULL, user_id BIGINT NOT NULL, address_id BIGINT NOT NULL,
+                address TEXT NOT NULL, message_id VARCHAR(255) NOT NULL UNIQUE,
+                state VARCHAR(16) NOT NULL DEFAULT 'pending',
+                created_on {timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on {timestamp} NULL
+            ){storage}
+        """)
+        cursor.execute(f"""
             CREATE TABLE IF NOT EXISTS python_file_notifications (
                 id {identity} PRIMARY KEY, project_id BIGINT NOT NULL, version_id BIGINT,
                 author_id BIGINT NOT NULL, attachments TEXT NOT NULL, user_id BIGINT NOT NULL,
@@ -94,7 +105,7 @@ def initialize_queue_tables(config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "bind", "clean-next", "files", "issue", "update", "webhook",
+    parser.add_argument("command", choices=("init", "bind", "clean-next", "files", "wiki", "issue", "update", "webhook",
                                             "delete-project", "retry-project", "project-mail", "user-mail"))
     parser.add_argument("--job-id", type=int)
     parser.add_argument("--files", type=Path)
@@ -155,6 +166,9 @@ def main():
                 from python_core_project_mail import deliver_next
             elif args.command == "user-mail":
                 from python_core_user_mail import queue
+                deliver_next = queue.deliver_next
+            elif args.command == "wiki":
+                from python_core_wiki_mail import queue
                 deliver_next = queue.deliver_next
             elif args.command == "files":
                 from python_core_file_mail import deliver_next

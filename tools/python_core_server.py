@@ -168,12 +168,14 @@ class Reader:
 # dispatch, including for batched link and journal updates.
 GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_roles",
                  "attachments", "time_entries", "python_attachment_removals", "roles", "trackers", "issue_statuses",
-                 "issue_categories", "versions", "issue_relations", "queries", "project_sprints"}
+                 "issue_categories", "versions", "issue_relations", "queries", "project_sprints",
+                 "wiki_pages", "wiki_contents"}
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_PASSWORD",
     "BROWSER_ACCOUNT", "BROWSER_DASHBOARD", "BROWSER_ADD_EMAIL", "BROWSER_TOGGLE_EMAIL", "BROWSER_DELETE_EMAIL",
     "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "CREATE_TIME_ENTRY_UPLOAD", "UPDATE_TIME_ENTRY_UPLOAD",
     "LINK_CHANGESET", "UNLINK_CHANGESET", "UPLOAD_FILES", "REMOVE_FILE", "DOWNLOAD",
+    "SAVE_WIKI", "RENAME_WIKI", "PROTECT_WIKI", "DELETE_WIKI", "DELETE_WIKI_REVISION",
     "CREATE_PROJECT", "UPDATE_PROJECT",
     "CREATE_MEMBERSHIP", "UPDATE_MEMBERSHIP", "DELETE_MEMBERSHIP",
     "CREATE_CATEGORY", "UPDATE_CATEGORY", "DELETE_CATEGORY",
@@ -197,7 +199,7 @@ SERVER_OPERATIONS = {
     "CREATE_TIME_ENTRY_WITH_FILES", "UPDATE_TIME_ENTRY_WITH_FILES",
     "STAGE_IMPORT", "RUN_ISSUE_IMPORT", "RUN_TIME_IMPORT", "RUN_USER_IMPORT",
     "UPDATE_ATTACHMENT", "DELETE_ATTACHMENT", "CLEAN_ATTACHMENT",
-    "CREATE_FILES", "DELIVER_FILES",
+    "CREATE_FILES", "DELIVER_FILES", "ADD_WIKI_ATTACHMENTS", "DELIVER_WIKI",
     "SCHEDULE_PROJECT", "DELETE_PROJECT", "DELIVER_PROJECT",
     "DELIVER_ISSUES", "DELIVER_ISSUE_UPDATES", "DELIVER_WEBHOOK",
 }

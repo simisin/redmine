@@ -92,8 +92,9 @@ def _diff(db, ids, version, params):
 def _revisions(db, ids, version):
     # Redmine indexes wiki_content_id alone. Sort keys without loading the
     # corresponding blobs, then fetch small batches until attribution is complete.
+    key = "id" if hasattr(db, "engine") else "rowid"
     keys = db.execute(
-        "SELECT rowid, version " + VERSIONS + " AND version <= ? ORDER BY version DESC LIMIT ?",
+        f"SELECT {key}, version " + VERSIONS + " AND version <= ? ORDER BY version DESC LIMIT ?",
         (*ids, version, MAX_ROWS + 1),
     ).fetchall()
     if not keys or keys[0]["version"] != version:
@@ -107,7 +108,7 @@ def _revisions(db, ids, version):
         batch = keys[start:min(start + 8, MAX_ROWS)]
         marks = ",".join("?" for _ in batch)
         rows = db.execute(
-            f"SELECT version, author_id, data, compression FROM wiki_content_versions WHERE rowid IN ({marks}) "
+            f"SELECT version, author_id, data, compression FROM wiki_content_versions WHERE {key} IN ({marks}) "
             "ORDER BY version DESC", tuple(row[0] for row in batch),
         ).fetchall()
         for row in rows:

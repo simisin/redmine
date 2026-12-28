@@ -186,11 +186,12 @@ class PythonCore:
         if browser_mode not in ("off", "local"):
             raise ValueError("Invalid browser authentication mode")
         if isinstance(database, ServerDatabase):
-            unsupported = (browser_wiki_mode, browser_news_mode, browser_document_mode, browser_forum_mode)
+            unsupported = (browser_news_mode, browser_document_mode, browser_forum_mode)
             if any(mode != "off" for mode in unsupported):
                 raise ValueError("Unsupported server browser project feature")
             transfers = (download_mode, attachment_write_mode, file_write_mode)
-            writes = (browser_mode, repository_write_mode, project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
+            writes = (browser_mode, repository_write_mode, wiki_write_mode, wiki_action_mode,
+                      project_write_mode, project_delete_mode, category_write_mode, version_write_mode,
                       roadmap_write_mode, relation_write_mode, preference_write_mode, issue_write_mode, issue_update_mode,
                       issue_delete_mode, time_entry_write_mode, group_write_mode, membership_write_mode,
                       role_write_mode, workflow_write_mode, query_write_mode, agile_write_mode, watcher_mode,
@@ -508,6 +509,19 @@ class PythonCore:
         use_files = use_projects and self.browser_project_file_mode != "off"
         file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
         use_wiki = use_projects and self.browser_wiki_mode != "off"
+        wiki_edits = use_wiki and self.browser_wiki_mode.startswith("edit")
+        wiki_stream = None
+        if use_wiki and self.browser_wiki_mode == "edit+files":
+            wiki_stream = WIKI_UPLOAD_PATH.fullmatch(path)
+        editor = None
+        if wiki_edits or self.wiki_mode != "off" and self.wiki_write_mode != "off":
+            editor = WIKI_EDITOR_PATH.fullmatch(path)
+            if wiki_edits and editor and editor["format"] and "off" in (self.wiki_mode, self.wiki_write_mode):
+                return await respond(404)
+        wiki_admin = WIKI_ADMIN_PATH.fullmatch(path) if use_wiki and self.browser_wiki_admin else None
+        wiki_action = None
+        if not wiki_admin and self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
+            wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
             return await respond(404)
@@ -612,6 +626,7 @@ class PythonCore:
         browser = browser_account or browser_page or home
         if server and not (browser or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or search_page or autocomplete or repository or related or file_page
+                           or wiki_stream or editor or wiki_admin or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
                            or role_page or workflow_page or roadmap or gantt_save or query_form or time_page or agile or issue_form
                            or issue_interaction or browser_upload or delegated or subscription
@@ -619,7 +634,8 @@ class PythonCore:
                            or path in HEALTH or path in CATALOG or any(
             pattern.fullmatch(path) for pattern in (
                 RESOURCE_PATH, QUERY_PATH, RELATION_PATH, MEMBERSHIP_PATH, ROLE_PATH, GROUP_PATH,
-                USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, SEARCH_PATH, ATTACHMENT_PATH,
+                USER_PATH, ACCOUNT_PATH, FIELD_PATH, ISSUE_PATH, TIME_PATH, WIKI_PATH, WIKI_HISTORY_PATH, WIKI_VIEW_PATH,
+                SEARCH_PATH, ATTACHMENT_PATH,
                 DOCUMENT_PATH, NEWS_PATH, GANTT_PATH, CALENDAR_PATH, ISSUE_LIST_PATH, ISSUE_VIEW_PATH, REPORT_PATH,
             )
         )):
@@ -635,7 +651,6 @@ class PythonCore:
         group = GROUP_PATH.fullmatch(path)
         user = USER_PATH.fullmatch(path)
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
-        wiki_edits = use_wiki and self.browser_wiki_mode.startswith("edit")
         local_content = self.browser_content if use_projects else {}
         content_reaction = (content_reaction_route(path, local_content)
                             if self.browser_content_reaction_mode == "edit" else None)
@@ -675,11 +690,7 @@ class PythonCore:
             self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files or self.browser_wiki_files
             or self.browser_content_files
         )
-        streaming = streaming or browser_upload
-        wiki_stream = None
-        if use_wiki and self.browser_wiki_mode == "edit+files":
-            wiki_stream = WIKI_UPLOAD_PATH.fullmatch(path)
-            streaming = streaming or wiki_stream
+        streaming = streaming or browser_upload or wiki_stream
         browser_settings = use_settings and settings
         browser_members = use_members and member_page
         browser_gantt_save = gantt_save if use_gantt_preferences else None
@@ -699,18 +710,9 @@ class PythonCore:
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
         if content:
             document_upload = comment = None
-        editor = None
-        if wiki_edits or self.wiki_mode != "off" and self.wiki_write_mode != "off":
-            editor = WIKI_EDITOR_PATH.fullmatch(path)
-            if wiki_edits and editor and editor["format"] and "off" in (self.wiki_mode, self.wiki_write_mode):
-                return await respond(404)
         browser_query = use_query_session and query_form is not None
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
-        wiki_admin = WIKI_ADMIN_PATH.fullmatch(path) if use_wiki and self.browser_wiki_admin else None
-        wiki_action = None
-        if not wiki_admin and self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
-            wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -969,7 +971,8 @@ class PythonCore:
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or settings or category or version or roadmap or file_page or relation or gantt_save
                       or query_form or wizard or agile or issue_form or collection_post or watcher or menu or delete_form or bulk
-                      or (linked and reader is read_issues)
+                      or wiki_admin or wiki_action or wiki_stream or editor
+                      or (linked and reader in (read_issues, read_wiki))
                       or (linked and reader is self.attachment_reader)
                       or (linked and reader is read_documents and linked["index"] == "files" and not linked["id"])):
                 allowed = ("GET", "HEAD")

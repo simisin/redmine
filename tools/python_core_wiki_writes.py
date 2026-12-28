@@ -218,7 +218,7 @@ def _delete(db, storage, source, page, params, hooks, now, protect):
     pages = children if action == "destroy" else []
     for entry in pages + [page]:
         page_id = entry["id"]
-        if not protect and db.execute("SELECT 1 FROM wiki_pages WHERE id=? AND protected=1", (page_id,)).fetchone():
+        if not protect and db.execute("SELECT 1 FROM wiki_pages WHERE id=? AND protected=TRUE", (page_id,)).fetchone():
             raise ProjectUnavailable
         if hooks:
             enqueue_wiki(db, project, _snapshot(db, wid, entry), "wiki_page.deleted", now, limit=limit)
@@ -266,9 +266,11 @@ def _delete_revision(db, storage, source, page, number, hooks, protect):
         raise ProjectNotFound
     cid = current["id"]
     # The original schema has no uniqueness or foreign key constraints on versions.
-    history = db.execute("""
+    # Both server schemas enforce an integer type. SQLite also needs a storage-class check.
+    integer = "" if hasattr(db, "engine") else "AND typeof(version)='integer'"
+    history = db.execute(f"""
         SELECT count(*) AS total,count(DISTINCT version) AS versions,max(version) AS latest,
-               count(CASE WHEN page_id=? AND typeof(version)='integer' AND version>0 THEN 1 END) AS valid
+               count(CASE WHEN page_id=? {integer} AND version>0 THEN 1 END) AS valid
         FROM wiki_content_versions WHERE wiki_content_id=?
     """, (page_id, cid)).fetchone()
     if not history["total"]:

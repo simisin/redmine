@@ -676,9 +676,59 @@ disable these switches together, restart and drain pending deliveries.
 
 Enable [search and Git history](#direct-search-and-git-history) separately.
 Enable [project and release files](#direct-project-and-release-files)
-only after binding storage. Keep browser Wiki, news, documents, forums
-and project lifecycle administration on Rails. Existing activity events
+only after binding storage. Enable the [Wiki](#direct-wiki) independently.
+Keep browser news, documents, forums and project lifecycle administration
+on Rails. Existing activity events
 can appear without enabling the corresponding editor.
+
+## Direct Wiki
+
+Use an isolated, plugin-free PostgreSQL or MySQL copy with
+[local project sessions](#direct-browser-projects) and the
+[Wiki renderer](#wiki-navigation-and-exports). Run the offline queue
+initializer again as the provisioning role before enabling edits. It
+creates `python_wiki_notifications` alongside the webhook queue.
+Grant application and worker roles read access to the new table.
+
+Set `REDMINE_PYTHON_CORE_BROWSER_WIKI_MODE` to `read`, `edit`,
+`read+files` or `edit+files` as described under [Browser Wiki](#browser-wiki).
+Use `REDMINE_PYTHON_CORE_BROWSER_WIKI_ADMIN_MODE=manage` only with an
+editing mode. Restart the HTTPS service after changes. These settings
+default to `off`. Browser requests work with REST disabled.
+
+| Feature | Additional operations on the writer |
+| --- | --- |
+| Watch and unwatch | `ADD_WATCHER`, `REMOVE_WATCHER` |
+| Create pages and revisions | `SAVE_WIKI` |
+| Upload and remove files | `UPLOAD`, `CLEAN_ATTACHMENT` and the attachment columns in the save or removal operation |
+| [Manage pages](#browser-wiki-management) | `PROTECT_WIKI`, `RENAME_WIKI`, `DELETE_WIKI_REVISION`, `DELETE_WIKI` |
+
+Use only the required grants from `tools/python_catalog.py` and include
+sequence usage for PostgreSQL inserts. For either file mode, first
+[bind the matching file store](#direct-time-entries-and-file-transfers).
+Header clients use separate `REDMINE_PYTHON_CORE_` switches.
+Enable `WIKI_MODE` for authenticated reads, `WIKI_WRITE_MODE` for page
+writes and `WIKI_ACTION_MODE` for protection, renaming, attaching staged
+files (`ADD_WIKI_ATTACHMENTS`) and deleting individual revisions.
+Keep the header upload and download grants separate.
+
+Use a dedicated worker with `DELIVER_WIKI` and the existing
+`DELIVER_WEBHOOK` worker. Delivery requires REST enabled. For a local
+test relay, run one mail delivery with the following command.
+
+```sh
+REDMINE_PYTHON_CORE_DB_WRITER=redmine_worker python3 tools/python_core_server_queues.py wiki --smtp-port 2525
+```
+
+For the disposable integration suite, give `REDMINE_SERVER_TEST_WORKER`
+both `DELIVER_WIKI` and `DELIVER_WEBHOOK` grants. The test uses one role
+for both queues with simulated email and HTTP delivery. Set
+`REDMINE_SERVER_TEST_FILES` to a separate bound directory for each engine.
+Run the tests with `-i '/direct_(browser_)?Wiki/'` on both adapters.
+Check compressed history, stale revisions, parent
+changes, attachment cleanup and permission revocation. To roll back,
+disable the Wiki modes, restart and drain outstanding notices, webhooks
+and cleanup jobs before detaching storage.
 
 ## Direct project and release files
 
@@ -718,7 +768,8 @@ On a plugin-free PostgreSQL or MySQL test copy, start with
 `REDMINE_PYTHON_CORE_BROWSER_SEARCH_MODE=read` and restart. Check
 [global and project search](#browser-search) with a nonadministrator.
 Enable [browser issues](#direct-browser-issues) for issue suggestions,
-shortcuts and the issue list filter. Wiki suggestions remain on Rails.
+shortcuts and the issue list filter. Enable [Wiki reads](#direct-wiki)
+for page suggestions within a project.
 Compare counts, ordering, pagination and literal matches under the target
 database collation. Search terms appear in URLs.
 
@@ -875,7 +926,8 @@ The serialized project tree must fit in 65,535 UTF-8 bytes for scheduling.
 Server query limits also apply, including 4,096 rows and 8 MiB per result.
 Keep larger trees, browser operations and plugin callbacks on Rails.
 For the disposable integration suite only, set `REDMINE_SERVER_TEST_WORKER`
-to a third account with the removal, cleanup, retry and project mail grants.
+to a third account with the removal, cleanup, retry, project mail and
+[Wiki delivery grants](#direct-wiki).
 The fixture owner needs permission to create and drop a test constraint
 table. Start with empty queues and a distinct bound root per database.
 
@@ -1549,7 +1601,8 @@ files explicitly before deleting their version. Reload after a conflict
 
 Enable [browser projects](#browser-projects) and install the
 [Wiki renderer](#wiki-navigation-and-exports) on a disposable, plugin-free
-SQLite copy. Set `REDMINE_PYTHON_CORE_BROWSER_WIKI_MODE` and restart the
+copy. For PostgreSQL and MySQL, follow the [server setup](#direct-wiki).
+Set `REDMINE_PYTHON_CORE_BROWSER_WIKI_MODE` and restart the
 local HTTPS service. The default is `off`. Browser sessions work with
 the REST API disabled.
 

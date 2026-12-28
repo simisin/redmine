@@ -88,12 +88,13 @@ def _pages(db, projects, current, now, queries):
     marks = ",".join("?" for _ in projects)
     # Compare UTC seconds and fractions separately. Rails can omit a zero fraction,
     # while Python stores six digits. SQLite datetime alone rounds subsecond values.
+    order = ("c.updated_on DESC" if hasattr(db, "engine") else
+             "datetime(substr(c.updated_on, 1, 19)) DESC, CAST(substr(c.updated_on, 20) AS REAL) DESC")
     rows = db.execute(f"""
         SELECT w.project_id, p.id, p.title, c.updated_on
         FROM wikis w JOIN wiki_pages p ON p.wiki_id=w.id JOIN wiki_contents c ON c.page_id=p.id
         WHERE w.project_id IN ({marks}) AND c.updated_on >= ?
-        ORDER BY datetime(substr(c.updated_on, 1, 19)) DESC,
-                 CAST(substr(c.updated_on, 20) AS REAL) DESC, p.id DESC LIMIT ?
+        ORDER BY {order}, p.id DESC LIMIT ?
     """, (*projects, lower, limit)).fetchall()
     seen = set()
     pages = []
