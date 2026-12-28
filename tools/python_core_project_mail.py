@@ -8,10 +8,11 @@ from datetime import UTC, datetime
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import make_msgid
+from functools import partial
 from html import escape
 from zoneinfo import ZoneInfo
 
-from python_catalog import MAX_ROWS, WriteOperation, account_snapshot
+from python_catalog import MAX_ROWS, WriteOperation, project_worker_snapshot
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_time_policy import ZONES
 
@@ -95,12 +96,8 @@ def _message(db, row):
     return message
 
 
-def _transaction(path):
-    return account_snapshot(path, record_token_use=False, operation=WriteOperation.DELIVER_PROJECT)
-
-
-def _claim(path):
-    with _transaction(path) as db:
+def _claim(path, *, local=False):
+    with project_worker_snapshot(path, WriteOperation.DELIVER_PROJECT, local=local) as db:
         row = db.execute("""
             SELECT n.id,n.message_id,n.address,j.user_id,j.tree_json,j.outcome,j.remote_ip,j.completed_on,
                    u.login,p.time_zone,e.id AS eligible
@@ -119,8 +116,8 @@ def _claim(path):
         return row["id"], message
 
 
-def _finish(path, nid, state):
-    with _transaction(path) as db:
+def _finish(path, nid, state, *, local=False):
+    with project_worker_snapshot(path, WriteOperation.DELIVER_PROJECT, local=local) as db:
         result = db.execute("""
             UPDATE python_project_notifications SET state=?,sent_on=CASE WHEN ?='sent' THEN CURRENT_TIMESTAMP END
             WHERE id=? AND state='sending'
@@ -129,8 +126,8 @@ def _finish(path, nid, state):
             raise ValueError("Notification claim changed")
 
 
-def deliver_next(path, port):
-    return deliver_queued(path, port, _claim, _finish)
+def deliver_next(path, port, *, local=False):
+    return deliver_queued(path, port, partial(_claim, local=local), partial(_finish, local=local))
 
 
 def deliver_queued(path, port, claim_next, finish):

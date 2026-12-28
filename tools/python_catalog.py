@@ -1018,8 +1018,12 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 @contextmanager
 def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use: bool,
               operation: WriteOperation | None = None, delivery: bool = False,
-              local: bool = False, git_worker: str | None = None) -> Iterator[sqlite3.Connection]:
+              local: bool = False, git_worker: str | None = None,
+              project_worker: bool = False) -> Iterator[sqlite3.Connection]:
     worker = git_worker is not None
+    if project_worker and (worker or local or anonymous or delivery or record_token_use or operation not in (
+            WriteOperation.SCHEDULE_PROJECT, WriteOperation.DELETE_PROJECT, WriteOperation.DELIVER_PROJECT)):
+        raise ValueError("Unsupported local project worker operation")
     if worker:
         check_git_worker(git_worker, operation, mixed=local or anonymous or delivery or record_token_use)
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
@@ -1030,7 +1034,7 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
         browser = local and operation is not WriteOperation.CLEAN_ATTACHMENT
         with server_snapshot(path, record_token_use, operation, browser=browser, git_worker=git_worker) as db:
             _plugin_guard(db)
-            if not delivery and not local and not worker:
+            if not delivery and not local and not worker and not project_worker:
                 _api_access(db, anonymous=anonymous)
             if (worker and operation is not None or operation in (
                     WriteOperation.CREATE_GIT_CONNECTION, WriteOperation.DELETE_GIT_CONNECTION,
@@ -1047,7 +1051,7 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
             raise ValueError("WAL writes require SQLite checkpoint control")
         with _transaction(path, record_token_use, wal_writer, operation) as db:
             _plugin_guard(db)
-            if not delivery and not local and not worker:
+            if not delivery and not local and not worker and not project_worker:
                 _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:
@@ -1123,7 +1127,7 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                      WriteOperation.CREATE_QUERY, WriteOperation.UPDATE_QUERY, WriteOperation.UPDATE_GANTT_QUERY,
                      WriteOperation.DELETE_QUERY, WriteOperation.CREATE_PROJECT, WriteOperation.UPDATE_PROJECT,
                      WriteOperation.SAVE_PROJECT_PREFERENCES, WriteOperation.PROJECT_STATUS,
-                     WriteOperation.COPY_PROJECT, WriteOperation.CREATE_MEMBERSHIP,
+                     WriteOperation.COPY_PROJECT, WriteOperation.SCHEDULE_PROJECT, WriteOperation.CREATE_MEMBERSHIP,
                      WriteOperation.UPDATE_MEMBERSHIP, WriteOperation.DELETE_MEMBERSHIP,
                      WriteOperation.CREATE_VERSION, WriteOperation.UPDATE_VERSION, WriteOperation.DELETE_VERSION,
                      WriteOperation.CLOSE_VERSIONS, WriteOperation.CREATE_CATEGORY, WriteOperation.UPDATE_CATEGORY,
@@ -1147,6 +1151,11 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")
     return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, local=True)
+
+
+def project_worker_snapshot(path: Path | ServerDatabase, operation: WriteOperation, *, local: bool):
+    """Allow operators to process a dedicated project queue with REST disabled."""
+    return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, project_worker=local)
 
 
 def attachment_cleanup_snapshot(path: Path):

@@ -124,7 +124,10 @@ def main():
     parser.add_argument("--files", type=Path)
     parser.add_argument("--smtp-port", type=int)
     parser.add_argument("--policy")
+    parser.add_argument("--local-projects", action="store_true", help="Process the project queue even with REST disabled")
     args = parser.parse_args()
+    if args.local_projects and args.command not in ("delete-project", "retry-project", "project-mail"):
+        parser.error("--local-projects requires a project worker command")
     if args.command == "retry-project":
         if not args.job_id or not 1 <= args.job_id < 2**63:
             parser.error("Supply a positive --job-id to retry")
@@ -153,11 +156,11 @@ def main():
         if args.command in ("delete-project", "retry-project"):
             from python_core_project_jobs import DeletionFailed, retry_failed, run_next
             if args.command == "retry-project":
-                retry_failed(config, args.job_id, args.files)
+                retry_failed(config, args.job_id, args.files, local=args.local_projects)
                 print("Queued")
             else:
                 try:
-                    print("Completed" if run_next(config, args.files) else "Empty")
+                    print("Completed" if run_next(config, args.files, local=args.local_projects) else "Empty")
                 except DeletionFailed as error:
                     parser.exit(1, f"Job {error} failed. Removal rolled back and failure recorded.\n")
         elif args.command == "clean-next":
@@ -177,6 +180,8 @@ def main():
                 parser.error("Supply the local relay port")
             if args.command == "project-mail":
                 from python_core_project_mail import deliver_next
+                print("Sent" if deliver_next(config, args.smtp_port, local=args.local_projects) else "Empty")
+                return
             elif args.command == "user-mail":
                 from python_core_user_mail import queue
                 deliver_next = queue.deliver_next

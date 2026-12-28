@@ -168,7 +168,7 @@ class PythonCore:
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_search_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
-                 browser_project_admin_mode: str = "off",
+                 browser_project_admin_mode: str = "off", browser_project_delete_mode: str = "off",
                  browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
                  browser_wiki_mode: str = "off", browser_wiki_admin_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
@@ -278,6 +278,11 @@ class PythonCore:
         self.browser_roadmap_mode = browser_roadmap_mode
         self.browser_project_file_mode = browser_project_file_mode
         self.browser_project_admin_mode = browser_project_admin_mode
+        if browser_project_delete_mode not in ("off", "schedule"):
+            raise ValueError("Invalid browser project deletion mode")
+        self.browser_project_deletion = browser_project_delete_mode == "schedule"
+        if self.browser_project_deletion and not self.browser_projects:
+            raise ValueError("Browser project deletion requires browser projects")
         self.browser_project_settings_mode = browser_project_settings_mode
         self.browser_membership_mode = browser_membership_mode
         if browser_issue_mode not in ("off", "read", "read+schedule"):
@@ -545,6 +550,12 @@ class PythonCore:
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
         activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
+        browser_deletion = None
+        if use_projects and self.browser_project_deletion and method in ("GET", "HEAD", "POST"):
+            browser_deletion = deletion_route(path, method)
+            if browser_deletion and browser_deletion["bulk"] and (
+                    method != "POST" or self.browser_project_admin_mode != "edit"):
+                browser_deletion = None
         use_management = use_projects and self.browser_project_admin_mode != "off"
         management = MANAGEMENT.fullmatch(path) if use_management or self.project_admin_mode != "off" else None
         browser_project = (directory or overview or activity or (management if use_management else None)) if use_projects else None
@@ -648,7 +659,7 @@ class PythonCore:
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) != b"tab=activities":
                 field_page = None
-        if server and not (browser or browser_project or wizard or project or action or binary or time_issue or download or group_users
+        if server and not (browser or browser_deletion or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or search_page or autocomplete or repository or related or file_page
                            or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_form or wiki_action
@@ -695,7 +706,7 @@ class PythonCore:
                 member_page = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        deletion = deletion_route(path, method) if self.project_delete_mode != "off" else None
+        deletion = browser_deletion or (deletion_route(path, method) if self.project_delete_mode != "off" else None)
         if directory or management or deletion:
             settings = None
         browser_download = download and not header_auth and (
@@ -720,7 +731,8 @@ class PythonCore:
         time_entry = TIME_PATH.fullmatch(path)
         browser_query = use_query_session and query_form is not None
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
-                          or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
+                          or browser_deletion or browser_settings or browser_members or browser_roadmap
+                          or browser_files or browser_content or content_reaction)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -974,7 +986,7 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (browser or browser_project or related or issue_interaction or browser_upload or delegated or subscription
+            elif not (browser or browser_deletion or browser_project or related or issue_interaction or browser_upload or delegated or subscription
                       or project or binary or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or field_page or management or settings or category or version
@@ -1305,6 +1317,14 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(*browser_response(result))
+                    if browser_deletion:
+                        storage = self.files if self.browser_project_file_mode == "edit" else None
+                        result = await asyncio.to_thread(
+                            project_deletion, self.database, None, deletion, method, raw_query, headers, self.host,
+                            bytes(payload), True, storage, scope.get("client"), session=session,
+                            attempts=self.browser_attempts, admin_index=use_management,
+                        )
+                        return await respond(*browser_response(result))
                     if browser_settings or browser_members or browser_roadmap:
                         if browser_roadmap:
                             uploads = self.browser_project_file_mode == "edit"
@@ -1341,6 +1361,8 @@ class PythonCore:
                             enabled.add("management")
                             if self.browser_project_admin_mode == "edit":
                                 enabled.add("project_status")
+                        if self.browser_project_deletion:
+                            enabled.add("deletion")
                         if "create" in self.browser_projects:
                             enabled.add("creation")
                         if "preferences" in self.browser_projects:
@@ -1864,6 +1886,7 @@ def create_app() -> PythonCore:
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_search_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_SEARCH_MODE", "off"),
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
+        browser_project_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_DELETE_MODE", "off"),
         browser_project_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_ADMIN_MODE", "off"),
         browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
         browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),

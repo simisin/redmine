@@ -4239,6 +4239,47 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser project deletion reviews and schedules before the local worker runs' do
+    skip 'Requires a separate project worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    with_browser_user do |user, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        user.update_column(:admin, true)
+        project = Project.generate!
+        parent = Project.generate!
+        child = Project.generate_with_parent!(parent)
+        @browser_modes = {'PROJECT_MODE' => 'read', 'PROJECT_ADMIN_MODE' => 'edit', 'PROJECT_DELETE_MODE' => 'schedule'}
+        browser_login(user, password)
+        path = "/projects/#{project.identifier}/destroy"
+        form = browser_fields(path).merge('sudo_password' => password, 'confirm' => project.identifier)
+        browse(path, form.except('authenticity_token'), :status => 403)
+        browse(path, form.merge('sudo_password' => 'wrong'), :status => 403)
+        assert project.reload.active?
+        browse(path, form, :status => 302, :location => '/admin/projects')
+        assert_equal 10, project.reload.status
+
+        bulk = '/projects/bulk_destroy'
+        review = browser_fields('/admin/projects', bulk).merge('ids[]' => [parent.id, child.id])
+        page = browse(bulk, review)
+        assert_includes page.text, child.name
+        fields = page.css('form input[type=hidden]').to_h {|input| [input['name'], input['value']]}
+        assert_equal parent.id.to_s, fields['ids[]']
+        data = fields.merge('confirm' => 'Yes', 'sudo_password' => password)
+        browse(bulk, data.merge('authenticity_token' => review['authenticity_token']), :status => 403)
+        browse(bulk, data, :status => 302, :location => '/admin/projects')
+        assert_equal [10, 10], [parent.reload.status, child.reload.status]
+        user.update_column(:admin, false)
+        assert_equal ['denied'], native([], {}, :method => 'PROJECT_LOCAL_JOB')
+        user.update_column(:admin, true)
+        2.times {assert_equal ['completed'], native([], {}, :method => 'PROJECT_LOCAL_JOB')}
+        assert_not Project.exists?(:id => [project.id, parent.id, child.id])
+        assert_equal [true, true, false, 2], native([], {}, :method => 'PROJECT_LOCAL_MAIL')
+      ensure
+        [child, parent, project].compact.each {|row| Project.find_by(:id => row.id)&.destroy!}
+      end
+    end
+  end
+
   test 'direct browser projects apply status changes to the reviewed tree' do
     with_project_browser('PROJECT_ADMIN_MODE' => 'read') do |user, project, base|
       child = Project.generate_with_parent!(project)
@@ -5540,7 +5581,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               from python_core_repository_git import worker
               # The isolated fixture has one OS user. Simulate only the separate worker UID.
               worker.MirrorRoot = partial(worker.MirrorRoot, worker_uid=os.geteuid() + 1)
-          if method in ("PROJECT_JOB", "PROJECT_RETRY"):
+          if method in ("PROJECT_JOB", "PROJECT_RETRY", "PROJECT_LOCAL_JOB"):
               from python_core_project_jobs import DeletionFailed, retry_failed, run_next
               from python_core_projects import ProjectUnavailable
               try:
@@ -5548,7 +5589,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       retry_failed(app.database, payload, app.files)
                       result = "queued"
                   else:
-                      result = "completed" if run_next(app.database, app.files) else "empty"
+                      local = method == "PROJECT_LOCAL_JOB"
+                      result = "completed" if run_next(app.database, app.files, local=local) else "empty"
               except ProjectUnavailable:
                   result = "denied"
               except DeletionFailed:
@@ -5567,11 +5609,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       pass
                   print(json.dumps([str(call.args[0]["To"]) for call in relay.return_value.send_message.call_args_list]))
               return
-          if method == "PROJECT_MAIL":
+          if method in ("PROJECT_MAIL", "PROJECT_LOCAL_MAIL"):
               from unittest.mock import patch
               from python_core_project_mail import deliver_next
               with patch("smtplib.SMTP") as relay:
-                  outcomes = [deliver_next(app.database, 1234) for _ in range(3)]
+                  local = method == "PROJECT_LOCAL_MAIL"
+                  outcomes = [deliver_next(app.database, 1234, local=local) for _ in range(3)]
                   print(json.dumps([*outcomes, relay.return_value.send_message.call_count]))
               return
           if method == "DEFER_DELETE":

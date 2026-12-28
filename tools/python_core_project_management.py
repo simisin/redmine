@@ -9,11 +9,11 @@ import re
 from python_catalog import WriteOperation
 from python_core_activity import base
 from python_core_field_forms import related
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
 from python_core_issues import editor_snapshot
 from python_core_project_copy import copy_project
 from python_core_project_directory import CSS, _filters, _list, _navigation, _table
-from python_core_project_lifecycle import status_form, status_token
+from python_core_project_lifecycle import BULK_REVIEW, status_form, status_token
 from python_core_project_query import directory, parameters
 from python_core_project_tree import ProjectTree, permitted
 from python_core_project_writes import _transition
@@ -76,6 +76,7 @@ def _index(db, caller, query, enabled, session):
         if snapshot and "deletion" in enabled:
             parts.append('<form id="bulk-delete" method="post" action="/projects/bulk_destroy">'
                          '<input type="hidden" name="_method" value="delete">'
+                         f'{token_input(session, BULK_REVIEW)}'
                          '<button>Review selected projects for deletion</button></form>')
         actions = {r["id"]: _actions(r, caller, snapshot, enabled, session) for r in result.rows}
         parts.append(_list(result, enabled, _table(db, caller, result), links, path=INDEX, actions=actions))

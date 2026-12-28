@@ -14,7 +14,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import python_core_server as server
-from python_catalog import WriteOperation
+from python_catalog import WriteOperation, project_worker_snapshot
 from python_core import PythonCore, create_app
 
 ENV = {"REDMINE_PYTHON_CORE_" + k: v for k, v in {
@@ -290,10 +290,19 @@ class ServerTest(unittest.TestCase):
                 db.execute.return_value.fetchall.return_value = [(value,)]
                 self.assertEqual(_enabled(db), expected)
 
+    def test_local_project_worker_rejects_unrelated_writes(self):
+        config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
+        with patch.object(server, "_open") as connect:
+            for operation in (None, WriteOperation.DELETE_ISSUE, WriteOperation.BROWSER_SESSION):
+                with self.assertRaisesRegex(ValueError, "Unsupported local project worker"):
+                    with project_worker_snapshot(config, operation, local=True):
+                        self.fail("Unexpected local worker access")
+            connect.assert_not_called()
+
     def test_browser_session_refresh_is_separate_from_rest_token_use(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         with patch.object(server, "_open") as connect:
-            for operation in (None, WriteOperation.SCHEDULE_PROJECT, WriteOperation.CREATE_GROUP, WriteOperation.DELETE_PROJECT):
+            for operation in (None, WriteOperation.DELIVER_PROJECT, WriteOperation.CREATE_GROUP, WriteOperation.DELETE_PROJECT):
                 with self.assertRaisesRegex(ValueError, "Unsupported local server operation"):
                     with server.server_snapshot(config, True, operation, browser=True):
                         self.fail("Unexpected browser access")
@@ -302,7 +311,7 @@ class ServerTest(unittest.TestCase):
         db = MagicMock()
         for operation in (WriteOperation.CREATE_TIME_ENTRY, WriteOperation.UPDATE_TIME_ENTRY_UPLOAD,
                           WriteOperation.DELETE_TIME_ENTRY, WriteOperation.CREATE_QUERY,
-                          WriteOperation.PROJECT_STATUS, WriteOperation.COPY_PROJECT):
+                          WriteOperation.PROJECT_STATUS, WriteOperation.COPY_PROJECT, WriteOperation.SCHEDULE_PROJECT):
             browser = server.Writer(db, "mysql", True, operation, browser=True)
             browser.execute(server.SESSION_UPDATE, ("2026-01-01 01:02:03", 1))
             for sql in (server.TOKEN_UPDATE, "UPDATE tokens SET updated_on=? WHERE id=?"):
