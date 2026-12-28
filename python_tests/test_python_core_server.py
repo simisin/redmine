@@ -96,6 +96,35 @@ class ServerTest(unittest.TestCase):
                 self.fail("Broker scope must not allow other writes")
         connect.assert_not_called()
 
+    @patch.object(server, "_open")
+    def test_push_transactions_are_private_and_cannot_write_refresh_or_issue_data(self, connect):
+        from python_catalog import _snapshot
+
+        config = server.ServerDatabase("postgresql", Path("/private/socket"), "redmine", "reader", "writer")
+        for name in server.GIT_PUSH_OPERATIONS:
+            for options in ({}, {"delivery": True}, {"local": True}, {"git_refresh": True},
+                            {"git_push": True, "git_refresh": True}, {"git_push": True, "delivery": True},
+                            {"git_push": True, "record_token_use": True}, {"git_push": True, "anonymous": True}):
+                kwargs = dict(anonymous=False, record_token_use=False, operation=WriteOperation[name])
+                with self.subTest(name=name, options=options), self.assertRaises(ValueError), _snapshot(
+                        config, **(kwargs | options)):
+                    self.fail("Invalid push context")
+            writer = server.Writer(None, "postgresql", False, WriteOperation[name])
+            forbidden = ["UPDATE issues SET status_id=3 WHERE id=1", "INSERT INTO time_entries(hours) VALUES(1)"]
+            if name == "RECOVER_GIT_PUSH":
+                forbidden.append("UPDATE git_host_deliveries SET sync_status='completed' WHERE id=1")
+            else:
+                forbidden.append("INSERT INTO git_host_recovery_runs(status) VALUES('completed')")
+            for sql in forbidden:
+                with self.assertRaisesRegex(ValueError, "Unsupported server mutation"):
+                    writer.execute(sql)
+        for operation in (WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.IMPORT_GIT_APPLICATION,
+                          WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.UPDATE_ISSUE):
+            with self.assertRaises(ValueError), _snapshot(config, anonymous=False, record_token_use=False,
+                                                         operation=operation, git_push=True):
+                self.fail("Unrelated push operation")
+        connect.assert_not_called()
+
     def test_configuration(self):
         with patch.dict(os.environ, ENV, clear=True):
             db = server.configured_database()
@@ -394,7 +423,7 @@ class ServerTest(unittest.TestCase):
     def test_disabled_and_busy_writes_leave_no_transaction(self, connect):
         config = server.ServerDatabase("postgresql", Path("/private/socket"), "redmine", "reader")
         for target, operation in ((config, WriteOperation.CREATE_PROJECT),
-                                  (replace(config, writer="writer"), WriteOperation.IMPORT_GIT_PUSH)):
+                                  (replace(config, writer="writer"), WriteOperation.IMPORT_GIT_APPLICATION)):
             with self.assertRaises(ValueError), server.server_snapshot(target, False, operation):
                 self.fail("A disabled operation must never enter the transaction")
         connect.assert_not_called()

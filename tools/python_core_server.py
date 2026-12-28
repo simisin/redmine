@@ -171,7 +171,8 @@ GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_r
                  "wiki_pages", "wiki_contents", "boards", "messages", "news", "comments", "documents",
                  "custom_fields", "enumerations", "git_host_connections", "git_host_deliveries",
                  "git_host_change_request_events", "git_host_change_request_issue_links",
-                 "git_host_change_request_provider_snapshot_runs", "git_host_change_request_discovery_runs"}
+                 "git_host_change_request_provider_snapshot_runs", "git_host_change_request_discovery_runs",
+                 "changesets"}
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_PASSWORD",
     "BROWSER_ACCOUNT", "BROWSER_DASHBOARD", "BROWSER_ADD_EMAIL", "BROWSER_TOGGLE_EMAIL", "BROWSER_DELETE_EMAIL",
@@ -194,8 +195,9 @@ SERVER_BROWSER_OPERATIONS = frozenset({
 GIT_REFRESH_OPERATIONS = frozenset({
     "SAVE_GIT_PAGE", "SAVE_GIT_DISCOVERY", "SAVE_GIT_OBSERVATION", "UPDATE_GIT_REFRESH",
 })
+GIT_PUSH_OPERATIONS = frozenset({"UPDATE_GIT_PUSH", "IMPORT_GIT_PUSH", "RECOVER_GIT_PUSH"})
 SERVER_OPERATIONS = {
-    *SERVER_BROWSER_OPERATIONS, *GIT_REFRESH_OPERATIONS,
+    *SERVER_BROWSER_OPERATIONS, *GIT_REFRESH_OPERATIONS, *GIT_PUSH_OPERATIONS,
     "CREATE_GIT_CONNECTION", "DELETE_GIT_CONNECTION", "RECEIVE_GIT_DELIVERY", "LINK_GIT_REQUEST",
     "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
     "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
@@ -222,6 +224,9 @@ class Writer(Reader):
         super().__init__(connection, engine, token_use and not browser)
         self.browser = browser
         self.savepoint = {"DELETE_PROJECT": "project_removal", "RUN_ISSUE_IMPORT": "issue_row"}.get(operation.name)
+        if operation.name in ("IMPORT_GIT_PUSH", "RECOVER_GIT_PUSH"):
+            # Match the bounded SQLite batch budget without extending the per-statement limits.
+            self.deadline = time.monotonic() + 30
         self.permissions = operation.value
         self.storage_verified = False
 

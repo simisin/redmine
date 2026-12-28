@@ -11,7 +11,7 @@ import httpx
 
 from git_host_ingress_gateway import GitHostIngressGateway, native_database
 from python_core_server import Writer
-from python_tests.test_native_git_host_ingress import PROVIDERS, signed
+from python_tests.test_native_git_host_ingress import PROVIDERS, message, signed
 
 
 async def requests(headers, data, fail_event):
@@ -43,6 +43,21 @@ async def request(client, headers, data, method, path, payload=None):
         connection = dict(provider=data["provider"], secret=data["secret"], repository_id=payload,
                           provider_instance=host, external_repository_id=external, sync_enabled=True)
         response = await client.post(path, headers=headers, json={"connection": connection})
+    elif method == "SIGNED_PUSH":
+        uid, before, after = payload
+        provider = data["provider"]
+        value = message(provider, uid, push=True)
+        if provider == "github":
+            value.update(after=after)
+        elif provider == "gitlab":
+            value.update(before=before, after=after, checkout_sha=after)
+        elif provider == "bitbucket":
+            change = value["push"]["changes"][0]
+            change["old"]["target"]["hash"] = before
+            change["new"]["target"]["hash"] = after
+        else:
+            value["resource"]["refUpdates"][0].update(oldObjectId=before, newObjectId=after)
+        response = await client.post(path, **signed(provider, data["secret"], uid, push=True, value=value))
     elif method in ("PUSH", "EVENT", "UNSIGNED"):
         params = signed(data["provider"], data["secret"], payload, push=method == "PUSH")
         if method == "UNSIGNED":

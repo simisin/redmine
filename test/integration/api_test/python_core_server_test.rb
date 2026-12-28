@@ -1785,6 +1785,18 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       end
     end
 
+    test "direct Git push imports #{provider} history and recovers a missed commit" do
+      skip 'Requires push accounts' unless ENV['REDMINE_SERVER_TEST_PUSH_READER'] && ENV['REDMINE_SERVER_TEST_PUSH_WRITER']
+
+      with_git_gateway(provider) do |_admin, connection|
+        with_settings(:rest_api_enabled => '0', :commit_ref_keywords => 'refs', :commit_cross_project_ref => '0') do
+          check_git_push(connection)
+        end
+      ensure
+        GitHostRecoveryRun.where(:git_host_connection_id => connection.id).delete_all if connection
+      end
+    end
+
     test "direct Git broker refreshes #{provider} requests without REST or provider credentials" do
       skip 'Requires broker accounts' unless ENV['REDMINE_SERVER_TEST_GIT_READER'] && ENV['REDMINE_SERVER_TEST_GIT_WRITER']
 
@@ -4849,6 +4861,67 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     output.strip
   end
 
+  def check_git_push(connection)
+    repo = connection.repository
+    issue = Issue.generate!(:project => connection.project, :tracker_id => 1)
+    status = issue.status_id
+    Dir.mktmpdir('push-') do |directory|
+      root = File.join(directory, 'mirrors')
+      Dir.mkdir(root, 0o700)
+      Dir.mkdir(File.join(directory, 'locks'), 0o700)
+      mirror = File.join(root, 'project.git')
+      fixture_git(directory, 'init', '--bare', '--initial-branch=main', mirror)
+      File.write(File.join(directory, 'registry'), JSON.generate(:version => 1, :repositories => {repo.id => mirror}), :perm => 0o600)
+      repo.update_columns(:url => mirror, :root_url => connection.provider == 'github' ? nil : '')
+      blob = fixture_git(mirror, 'hash-object', '-w', '--stdin', :input => "hello\n")
+      tree = fixture_git(mirror, 'mktree', :input => "100644 blob #{blob}\tplan.txt\n")
+      base = fixture_git(mirror, 'commit-tree', tree, '-m', 'Initial')
+      left = fixture_git(mirror, 'commit-tree', tree, '-p', base, '-m', "Left refs ##{issue.id}, ##{issue.id}, #1")
+      right = fixture_git(mirror, 'commit-tree', tree, '-p', base, '-m', 'Right')
+      head = fixture_git(mirror, 'commit-tree', tree, '-p', left, '-p', right, '-m', 'Merge')
+      fixture_git(mirror, 'update-ref', 'refs/heads/main', head)
+      run = lambda do |action, value|
+        native([], {}, :method => 'GIT_PUSH', :payload => [directory, connection.id, repo.id, action, value])
+      end
+      request = ['SIGNED_PUSH', @git_delivery, [SecureRandom.uuid, base, head]]
+      assert_equal [202, 200], gateway(request, request).map(&:first)
+      delivery = connection.deliveries.sole
+      assert_equal head, delivery.after_sha
+      delivery.update_column(:attempt_count, 11)
+      assert_equal 1, run.call('interrupt', delivery.id)['failed']
+      assert_equal ['failed', 12, 'import_failed'], delivery.reload.attributes.values_at(*%w[sync_status attempt_count last_error_code])
+      assert_empty repo.changesets
+      assert_nil repo.reload.git_host_checkpoint_sha
+      retry_result, replay, summary = run.call('retry', delivery.id)
+      assert_equal %w[pending skipped], [retry_result['status'], replay['status']]
+      assert_equal 1, summary['completed']
+      assert_equal ['completed', 0, nil], delivery.reload.attributes.values_at(*%w[sync_status attempt_count last_error_code])
+      assert_equal head, repo.reload.git_host_checkpoint_sha
+      assert_equal [head], repo.extra_info['heads']
+      assert_equal 4, repo.changesets.count
+      assert_equal [left, right].sort, repo.changesets.find_by!(:scmid => head).parents.pluck(:scmid).sort
+      assert_equal [issue.id], repo.changesets.find_by!(:scmid => left).issues.pluck(:id)
+      assert_equal [['A', 'plan.txt']], repo.changesets.find_by!(:scmid => base).filechanges.pluck(:action, :path)
+      assert_equal status, issue.reload.status_id
+
+      target = fixture_git(mirror, 'commit-tree', tree, '-p', head, '-m', "Recovered refs ##{issue.id}")
+      fixture_git(mirror, 'update-ref', 'refs/heads/main', target, head)
+      assert_equal %w[completed completed], run.call('recover', target)
+      audit = GitHostRecoveryRun.where(:git_host_connection_id => connection.id).sole
+      assert_predicate audit, :valid?
+      assert_equal [head, target, 1, 1], audit.attributes.values_at(*%w[old_sha target_sha changeset_count issue_link_count])
+      assert_equal target, repo.reload.git_host_checkpoint_sha
+      assert_equal 5, repo.changesets.count
+      assert_equal [issue.id], repo.changesets.find_by!(:scmid => target).issues.pluck(:id)
+      assert_equal 1, connection.deliveries.count
+      stale = ['SIGNED_PUSH', @git_delivery, [SecureRandom.uuid, base, left]]
+      assert_equal 202, gateway(stale).sole.first
+      assert_equal 1, run.call('target', connection.deliveries.find_by!(:after_sha => left).id)['completed']
+      assert_equal target, repo.reload.git_host_checkpoint_sha
+      assert_equal 5, repo.changesets.count
+    end
+  end
+
   def with_history(project)
     Dir.mktmpdir('server-git-') do |directory|
       @mirror_root = File.join(directory, 'mirrors')
@@ -5280,6 +5353,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
       async def run():
           paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if method == "GIT_PUSH":
+              from pathlib import Path
+              sys.path.insert(0, str(Path(sys.argv[1]).parent))
+              from python_tests.git_push_server import exercise
+              print(json.dumps(exercise(*payload)))
+              return
           if method == "GIT_REFRESH":
               from pathlib import Path
               sys.path.insert(0, str(Path(sys.argv[1]).parent))
