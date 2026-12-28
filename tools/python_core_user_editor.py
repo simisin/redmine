@@ -9,9 +9,9 @@ from html import escape
 from urllib.parse import urlencode
 
 from python_catalog import MAX_ROWS, MAX_VALUES, WriteOperation
-from python_core_auth import authenticated_snapshot
 from python_core_custom_fields import FORMATS
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
+from python_core_issues import editor_snapshot
 from python_core_issue_fields import check_custom, custom_html, field_choices
 from python_core_issue_list import _select
 from python_core_locale import LOCALES
@@ -26,7 +26,9 @@ from python_core_user_preferences import OPTIONS, TOOLBAR, WATCH, extract_option
 from python_core_user_writes import _form_user, load_account, save_account, user_attributes
 from python_core_wiki_render import _start
 from python_core_write_fields import _values, field_default
-from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields, validation_messages
+from python_core_writes import (
+    WriteResponse, check_form_request, decode_body, form_action, identifier, unique_fields, validation_messages,
+)
 from python_trackers_route import _id
 
 STYLE = TIME_STYLE + """
@@ -238,7 +240,28 @@ def user_field_controls(editor):
     return parts
 
 
-def _render(editor, messages=(), notify=False):
+def admin_confirmation(session, action, revision):
+    if not session:
+        return ""
+    return (token_input(session, form_action(action, "post", revision))
+            + '<label>Your current password<input type="password" name="sudo_password" '
+              'autocomplete="current-password" required></label>')
+
+
+def verify_admin(session, attempts, caller, action, meta):
+    session.check_form_token(form_action(action, "post", meta.get("revision", "")),
+                             meta.get("authenticity_token", ""))
+    password = meta.get("sudo_password", "")
+    if not 1 <= len(password) <= 1024:
+        raise ProjectUnavailable
+    status = attempts.verify(caller.user["login"], password, caller.user)
+    if status != 200:
+        message = "Try again later." if status == 429 else "Check your current password."
+        return page([_start("Verification failed", STYLE), f'<p role="alert">{message}</p>',
+                     '<a href="/users">Return to users</a>'], 429 if status == 429 else 403)
+
+
+def _render(editor, messages=(), notify=False, session=None):
     user = editor.user
     title = "Edit user" if editor.uid else "New user"
     action = f"/users/{editor.uid}" if editor.uid else "/users"
@@ -289,7 +312,7 @@ def _render(editor, messages=(), notify=False):
         parts.extend(["<fieldset><legend>Groups</legend>", _checks("user[group_ids][]", editor.groups, user["group_ids"]),
                       "</fieldset>"])
     parts.extend(user_field_controls(editor))
-    parts.append('</div><div class="actions">')
+    parts.extend(['</div>', admin_confirmation(session, action, editor.revision), '<div class="actions">'])
     if editor.uid:
         parts.append('<button type="submit">Save</button>')
     else:
@@ -299,8 +322,10 @@ def _render(editor, messages=(), notify=False):
     return page(parts, 422 if messages else 200)
 
 
-def _submission(pairs):
+def _submission(pairs, session=None):
     meta = {"revision", "_method", "continue"}
+    if session:
+        meta.update(("authenticity_token", "sudo_password"))
     options = unique_fields([(k, v) for k, v in pairs if k in meta])
     watch = "pref[auto_watch_on][]"
     data = _form_user([(k, v) for k, v in pairs if k not in meta and k != watch])
@@ -312,7 +337,7 @@ def _submission(pairs):
     return options, data
 
 
-def _save(db, caller, editor, old, address, method, submitted, language):
+def _save(db, caller, editor, old, address, method, submitted, language, session=None):
     meta, data = submitted
     override = meta.get("_method")
     if method == "POST" and editor.uid:
@@ -371,7 +396,7 @@ def _save(db, caller, editor, old, address, method, submitted, language):
     if editor.options is not None:
         editor.options.update(changes)
     redisplay_fields(editor, attrs)
-    return _render(editor, messages, notify)
+    return _render(editor, messages, notify, session)
 
 
 def redisplay_fields(editor, attrs):
@@ -380,18 +405,23 @@ def redisplay_fields(editor, attrs):
         current[:] = [s for s in (raw if isinstance(raw, list) else [raw]) if s]
 
 
-def edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects, emails):
+def edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects, emails,
+              session=None, attempts=None):
     uid = identifier(route["id"]) if route["id"] else None
     operation = None
     params = query_parameters(query, {"user[generate_password]"} if route["new"] else set())
     if method not in ("GET", "HEAD"):
         check_form_request(headers, host)
-        submitted = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=_submission,
-                                max_form_fields=4096)
+        submitted = decode_body(headers, body, json_fields=None, xml_fields=None,
+                                form_fields=lambda pairs: _submission(pairs, session), max_form_fields=4096)
         operation = WriteOperation.UPDATE_USER_FORM if uid else WriteOperation.CREATE_USER_FORM
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         if not caller.admin:
             raise ProjectUnavailable
+        if operation and session:
+            failure = verify_admin(session, attempts, caller, route[0], submitted[0])
+            if failure:
+                return failure
         old, address = load_account(db, uid)
         if old and old["status"] == 0:
             raise ProjectNotFound
@@ -399,9 +429,9 @@ def edit_user(path, route, method, credential, query, headers, body, host, langu
         editor.show_memberships = projects
         editor.show_emails = emails and address is not None
         if operation:
-            return _save(db, caller, editor, old, address, method, submitted, language)
+            return _save(db, caller, editor, old, address, method, submitted, language, session)
         generate = params.get("user[generate_password]", "0")
         if generate not in YES_NO:
             raise InvalidProjectQuery
         editor.user["generate_password"] = generate
-        return _render(editor)
+        return _render(editor, session=session)
