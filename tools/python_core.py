@@ -168,6 +168,7 @@ class PythonCore:
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_search_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
+                 browser_project_admin_mode: str = "off",
                  browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
                  browser_wiki_mode: str = "off", browser_wiki_admin_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
@@ -244,7 +245,8 @@ class PythonCore:
         if browser_search_mode not in ("off", "read") or browser_search_mode == "read" and not self.browser_projects:
             raise ValueError("Browser search requires project access and supports only read mode")
         self.browser_search = browser_search_mode == "read"
-        for mode in (browser_project_settings_mode, browser_membership_mode, browser_roadmap_mode, browser_project_file_mode):
+        for mode in (browser_project_settings_mode, browser_membership_mode, browser_roadmap_mode,
+                     browser_project_file_mode, browser_project_admin_mode):
             if mode not in ("off", "read", "edit"):
                 raise ValueError("Invalid browser project feature mode")
             if mode != "off" and not self.browser_projects:
@@ -275,6 +277,7 @@ class PythonCore:
             raise ValueError("Browser Wiki files require an attachment directory")
         self.browser_roadmap_mode = browser_roadmap_mode
         self.browser_project_file_mode = browser_project_file_mode
+        self.browser_project_admin_mode = browser_project_admin_mode
         self.browser_project_settings_mode = browser_project_settings_mode
         self.browser_membership_mode = browser_membership_mode
         if browser_issue_mode not in ("off", "read", "read+schedule"):
@@ -542,7 +545,9 @@ class PythonCore:
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
         activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
-        browser_project = (directory or overview or activity) if use_projects else None
+        use_management = use_projects and self.browser_project_admin_mode != "off"
+        management = MANAGEMENT.fullmatch(path) if use_management or self.project_admin_mode != "off" else None
+        browser_project = (directory or overview or activity or (management if use_management else None)) if use_projects else None
         use_members = use_projects and self.browser_membership_mode != "off"
         use_settings = use_projects and self.browser_project_settings_mode != "off"
         settings = PROJECT_SETTINGS.fullmatch(path) if use_settings or self.project_mode != "off" else None
@@ -638,7 +643,6 @@ class PythonCore:
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
         if content:
             document_upload = comment = None
-        management = MANAGEMENT.fullmatch(path) if self.project_admin_mode != "off" else None
         field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
         if field_page and field_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
@@ -836,7 +840,7 @@ class PythonCore:
             if management["action"] == "copy":
                 allowed = ("GET", "HEAD", "POST")
             elif management["action"]:
-                allowed = ("POST", "PUT")
+                allowed = ("POST",) if browser_project else ("POST", "PUT")
         elif directory:
             allowed = directory_methods(directory)
         elif overview:
@@ -1333,6 +1337,10 @@ class PythonCore:
                             enabled.add("files")
                         if use_repository:
                             enabled.add("repository")
+                        if use_management:
+                            enabled.add("management")
+                            if self.browser_project_admin_mode == "edit":
+                                enabled.add("project_status")
                         if "create" in self.browser_projects:
                             enabled.add("creation")
                         if "preferences" in self.browser_projects:
@@ -1341,8 +1349,12 @@ class PythonCore:
                             enabled.add("issues")
                         if session.time_mode != "off":
                             enabled.add("time_entries")
+                        handler = project_directory if directory else dashboard
+                        if management:
+                            storage = self.files if self.browser_project_file_mode == "edit" else None
+                            handler = partial(project_management, files=storage)
                         result = await asyncio.to_thread(
-                            project_directory if directory else dashboard,
+                            handler,
                             self.database, None, browser_project, method, raw_query, language, headers, self.host,
                             bytes(payload), enabled, session=session,
                         )
@@ -1425,6 +1437,8 @@ class PythonCore:
                             "files": self.file_mode, "roadmap": self.roadmap_mode,
                         }
                         enabled = {name for name, mode in features.items() if _accepts(mode, header)}
+                        if {"management", "creation"} <= enabled:
+                            enabled.add("project_status")
                         if management and server:
                             enabled.difference_update(("deletion", "directory", "overview"))
                         if personal and self.account_edits and header == b"x-redmine-api-key":
@@ -1850,6 +1864,7 @@ def create_app() -> PythonCore:
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_search_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_SEARCH_MODE", "off"),
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
+        browser_project_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_ADMIN_MODE", "off"),
         browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
         browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),
         browser_wiki_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WIKI_ADMIN_MODE", "off"),

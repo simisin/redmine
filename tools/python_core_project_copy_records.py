@@ -116,15 +116,19 @@ def copy_records(db, caller, source, project, selected, notify, now, settings, s
     events = _list_values(settings.get("notified_events")) if notify else []
     hooks = settings.get("webhooks_enabled") == "1"
 
+    storage_verified = False
+
     def attach(kind, original, destination):
+        nonlocal storage_verified
         rows = bounded_rows(db, "SELECT id,filename FROM attachments WHERE container_type=? AND container_id=? ORDER BY id",
                             (kind, original))
         if any(not extension_allowed(name, settings) for _, name in rows):
             raise ProjectUnavailable
-        if rows and storage is not None and not db.storage_verified:
+        if rows and storage is not None and not storage_verified:
             if storage.root is None:
                 raise ProjectUnavailable
             storage.check(db)
+            storage_verified = True
         bind_attachments(db, destination, [aid for aid, _ in rows], kind=kind)
 
     attach("Project", old, pid)

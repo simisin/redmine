@@ -168,7 +168,7 @@ def overview(db, caller, project, language, enabled, jump, policy, bookmark, ses
         token, saved = bookmark
         parts.append(project_form(url + "/bookmark", token, session, "delete" if saved else "post")
                      + ("<button>Remove bookmark</button>" if saved else "<button>Bookmark</button>") + "</form>")
-    parts.extend(["</header>", controls(db, caller, project, enabled), '<nav aria-label="Project">'])
+    parts.extend(["</header>", controls(db, caller, project, enabled, session), '<nav aria-label="Project">'])
     if "directory" in enabled:
         if not session:
             parts.append('<a href="/projects">Projects</a>')

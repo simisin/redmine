@@ -11357,8 +11357,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
-    def _browser_project_login(self, *, activity=False, admin=False, release=False):
-        if release:
+    def _browser_project_login(self, *, activity=False, admin=False, release=False, copying=False):
+        if copying:
+            credentials = self._project_copy_credentials()
+        elif release:
             credentials = self._release_credentials()
         else:
             credentials = self._dashboard_credentials() if activity else self._directory_credentials()
@@ -11383,7 +11385,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_browser_project_settings_read_modes_and_member_route(self):
         password, (oauth, key) = self._browser_project_login(admin=True)
         path = "/projects/cookbook"
-        for option in ("browser_project_settings_mode", "browser_membership_mode"):
+        for option in ("browser_project_settings_mode", "browser_membership_mode", "browser_project_admin_mode"):
             with self.assertRaises(ValueError):
                 self._browser(**{option: "read"})
             with self.assertRaises(ValueError):
@@ -11906,6 +11908,116 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         with self.db:
             self.db.execute("UPDATE users SET salt=?,hashed_password=? WHERE id IN (21,23)", password_hash(password))
+
+    async def test_browser_project_admin_read_and_status_actions(self):
+        password, (_, key) = self._browser_project_login(admin=True)
+        url = "/admin/projects?set_filter=1&f%5B%5D="
+        base = "/projects/cookbook"
+        origin = {"Origin": "https://redmine.example"}
+        close = base + "/close"
+        async with self._browser(browser_project_mode="read+create", browser_project_admin_mode="read") as client:
+            self.assertEqual("/login", (await client.get(url)).headers["location"])
+            await self._sign_in(client, password)
+            self.assertIn('href="/admin/projects"', (await client.get("/projects")).text)
+            menu = await client.get(url)
+            self.assertIn("Manage projects", menu.text)
+            self.assertNotIn(close, menu.text)
+            self.assertNotIn(base + "/copy", menu.text)
+            self.assertNotIn(close, (await client.get(base)).text)
+            self.assertEqual(403, (await client.get(base + "/copy")).status_code)
+            self.assertEqual(403, (await client.post(close, headers=origin, data={"revision": "old"})).status_code)
+        async with self._browser(browser_project_mode="read", browser_project_admin_mode="edit",
+                                 project_admin_mode="oauth+api-key", project_write_mode="oauth+api-key") as client:
+            await self._sign_in(client, password)
+            menu = await client.get(url)
+            self.assertNotIn(base + "/copy", menu.text)
+            self.assertNotIn("/destroy", menu.text)
+            self.assertEqual(403, (await client.get(base + "/copy")).status_code)
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+            self.assertEqual(405, (await client.get(close)).status_code)
+            data = self._issue_action_form(menu, close)
+            self.assertEqual(405, (await client.put(close, headers=origin, data=data)).status_code)
+            self.assertEqual(403, (await client.post(close, data=data)).status_code)
+            self.assertEqual(403, (await client.post(close, headers=origin, data={"revision": data["revision"]})).status_code)
+            self.assertEqual(403, (await client.post(base + "/archive", headers=origin, data=data)).status_code)
+            self.assertEqual(400, (await client.post(close, headers=origin, data=data | {"status": "9"})).status_code)
+            self.assertEqual(400, (await client.post(close + "?id=1", headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE projects SET name='New child' WHERE id=6;")
+            self.assertEqual(409, (await client.post(close, headers=origin, data=data)).status_code)
+            for action, statuses in (("close", [5, 5]), ("reopen", [1, 1]), ("archive", [9, 9]), ("unarchive", [1, 9])):
+                path = base + "/" + action
+                back = base if action in ("close", "reopen") else url
+                data = self._issue_action_form(await client.get(back), path)
+                if action == "archive":
+                    self.assertEqual(422, (await client.post(path, headers=origin, data=data)).status_code)
+                    self.db.executescript("UPDATE issues SET fixed_version_id=NULL;")
+                result = await client.post(path, headers=origin, data=data)
+                self.assertEqual(302, result.status_code)
+                self.assertEqual(back, result.headers["location"])
+                self.assertEqual(statuses, [s for s, in self.db.execute(
+                    "SELECT status FROM projects WHERE id IN (1,6) ORDER BY id")])
+                self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+
+    async def test_browser_project_delegated_status_rechecks_subtree_and_permissions(self):
+        password, _ = self._browser_project_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :close_project\n- :view_project\n' WHERE id=9;
+            UPDATE member_roles SET role_id=9 WHERE member_id=6;
+        """)
+        base = "/projects/cookbook"
+        close = base + "/close"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read+create", browser_project_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("/admin/projects", (await client.get("/projects")).text)
+            for path in ("/admin/projects", base + "/copy"):
+                self.assertEqual(403, (await client.get(path)).status_code)
+            data = self._issue_action_form(await client.get(base), close)
+            self.db.executescript("UPDATE projects SET status=10 WHERE id=6;")
+            self.assertNotIn(close, (await client.get(base)).text)
+            self.assertEqual(409, (await client.post(close, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=6;")
+            self.assertEqual(302, (await client.post(close, headers=origin, data=data)).status_code)
+            reopen = base + "/reopen"
+            data = self._issue_action_form(await client.get(base), reopen)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_project\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(reopen, headers=origin, data=data)).status_code)
+            self.assertNotIn(reopen, (await client.get(base)).text)
+            self.assertEqual([(5,), (5,)], self.db.execute("SELECT status FROM projects WHERE id IN (1,6)").fetchall())
+
+    async def test_browser_project_copy_checks_source_session_and_attachment_access(self):
+        password, _ = self._browser_project_login(admin=True, copying=True)
+        path = "/projects/cookbook/copy"
+        origin = {"Origin": "https://redmine.example"}
+        options = dict(browser_project_mode="read+create", browser_project_admin_mode="edit")
+        attrs = {"project[name]": "Copy", "project[identifier]": "session-copy", "only[]": "versions"}
+        async with self._browser(**options) as client:
+            await self._sign_in(client, password)
+            self.assertIn(f'href="{path}"', (await client.get("/admin/projects")).text)
+            data = self._project_form_fields(await client.get(path)) | attrs
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM projects WHERE identifier='session-copy'").fetchone())
+        root = self.path.parent / "files"
+        root.mkdir(mode=0o700)
+        storage.initialize(self.path, root)
+        async with self._browser(**options, browser_project_file_mode="edit", files=root) as client:
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            data = self._project_form_fields(await client.get(path)) | attrs
+            self.db.executescript("UPDATE versions SET name='Changed release' WHERE id=9;")
+            conflict = await client.post(path, headers=origin, data=data)
+            self.assertEqual(409, conflict.status_code)
+            data = self._project_form_fields(conflict) | attrs
+            invalid = await client.post(path, headers=origin, data=data | {"project[name]": ""})
+            self.assertEqual(422, invalid.status_code)
+            result = await client.post(path, headers=origin, data=self._project_form_fields(invalid) | attrs)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/admin/projects", result.headers["location"])
+            self.assertEqual([("Changed release",)], self.db.execute("SELECT name FROM versions WHERE project_id=7").fetchall())
+            self.assertEqual([], self.db.execute("SELECT id FROM issues WHERE project_id=7").fetchall())
+            self.assertEqual([("Project.txt", 0)], self.db.execute("""
+                SELECT filename,downloads FROM attachments WHERE container_type='Project' AND container_id=7
+            """).fetchall())
 
     async def test_management_delegated_status_and_scope(self):
         oauth, _ = self._directory_credentials()

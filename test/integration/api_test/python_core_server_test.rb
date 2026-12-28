@@ -4239,6 +4239,63 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser projects apply status changes to the reviewed tree' do
+    with_project_browser('PROJECT_ADMIN_MODE' => 'read') do |user, project, base|
+      child = Project.generate_with_parent!(project)
+      list = '/admin/projects?set_filter=1&f%5B%5D='
+      close = "#{base}/close"
+      assert browse('/projects').at_css("a[href='/admin/projects']")
+      assert_nil browse(list).at_css("form[action='#{close}']")
+      @browser_modes['PROJECT_ADMIN_MODE'] = 'edit'
+      form = browser_fields(base, close)
+      browse(close, form, :origin => 'https://other.example.com', :status => 403)
+      browse("#{base}/archive", form, :status => 403)
+      child.update_column(:name, 'Changed child')
+      browse(close, form, :status => 409)
+      assert child.reload.active?
+      %w[close reopen archive unarchive].zip([[5, 5], [1, 1], [9, 9], [1, 9]]).each do |action, expected|
+        target = "#{base}/#{action}"
+        back = %w[close reopen].include?(action) ? base : list
+        data = browser_fields(back, target)
+        browse(target, data, :status => 302, :location => back)
+        assert_equal expected, [project.reload.status, child.reload.status]
+        browse(target, data, :status => 409)
+      end
+      form = browser_fields(base, close)
+      user.update_column(:admin, false)
+      browse(list, :status => 403)
+      browse(close, form, :status => 403)
+      assert project.reload.active?
+    ensure
+      child&.reload&.destroy!
+    end
+  end
+
+  test 'direct browser projects copy selected Wiki pages with a fresh administrator session' do
+    modes = {'PROJECT_MODE' => 'read+create', 'PROJECT_ADMIN_MODE' => 'edit'}
+    with_project_browser(modes) do |user, project, base|
+      path = "#{base}/copy"
+      assert browse('/admin/projects').at_css("a[href='#{path}']")
+      attrs = {'project[name]' => 'Session copy', 'project[identifier]' => 'session-copy', 'only[]' => %w[wiki]}
+      form = browser_fields(path).merge(attrs)
+      browse(path, form.except('authenticity_token'), :status => 403)
+      project.wiki.pages.create!(:title => 'Manual', :content => WikiContent.new(:text => 'Start', :author => user))
+      browse(path, form, :status => 409)
+      assert_not Project.exists?(:identifier => 'session-copy')
+      data = browser_fields(path).merge(attrs)
+      with_busy_writer {browse(path, data, :status => 503)}
+      browse(path, data, :status => 302, :location => '/admin/projects')
+      copy = Project.find_by!(:identifier => 'session-copy')
+      assert_equal 'Start', copy.wiki.pages.sole.content.text
+      assert_not_equal project.wiki.id, copy.wiki.id
+      data = browser_fields(path).merge(attrs)
+      user.update_column(:admin, false)
+      browse(path, data, :status => 403)
+    ensure
+      copy&.reload&.destroy!
+    end
+  end
+
   test 'direct browser projects update memberships and propagate role changes' do
     with_project_browser('MEMBERSHIP_MODE' => 'edit') do |_user, project, base|
       child = Project.generate_with_parent!(project, :inherit_members => true)

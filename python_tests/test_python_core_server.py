@@ -290,10 +290,10 @@ class ServerTest(unittest.TestCase):
                 db.execute.return_value.fetchall.return_value = [(value,)]
                 self.assertEqual(_enabled(db), expected)
 
-    def test_time_session_refresh_is_separate_from_rest_token_use(self):
+    def test_browser_session_refresh_is_separate_from_rest_token_use(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         with patch.object(server, "_open") as connect:
-            for operation in (None, WriteOperation.PROJECT_STATUS, WriteOperation.CREATE_GROUP, WriteOperation.DELETE_PROJECT):
+            for operation in (None, WriteOperation.SCHEDULE_PROJECT, WriteOperation.CREATE_GROUP, WriteOperation.DELETE_PROJECT):
                 with self.assertRaisesRegex(ValueError, "Unsupported local server operation"):
                     with server.server_snapshot(config, True, operation, browser=True):
                         self.fail("Unexpected browser access")
@@ -301,7 +301,8 @@ class ServerTest(unittest.TestCase):
 
         db = MagicMock()
         for operation in (WriteOperation.CREATE_TIME_ENTRY, WriteOperation.UPDATE_TIME_ENTRY_UPLOAD,
-                          WriteOperation.DELETE_TIME_ENTRY, WriteOperation.CREATE_QUERY):
+                          WriteOperation.DELETE_TIME_ENTRY, WriteOperation.CREATE_QUERY,
+                          WriteOperation.PROJECT_STATUS, WriteOperation.COPY_PROJECT):
             browser = server.Writer(db, "mysql", True, operation, browser=True)
             browser.execute(server.SESSION_UPDATE, ("2026-01-01 01:02:03", 1))
             for sql in (server.TOKEN_UPDATE, "UPDATE tokens SET updated_on=? WHERE id=?"):
@@ -1149,16 +1150,19 @@ class ServerHttpTest(unittest.IsolatedAsyncioTestCase):
         config = server.ServerDatabase("postgresql", Path("/private/db.sock"), "redmine", "reader", "writer")
         basic = PythonCore(config, "redmine.example", browser_mode="local", browser_project_mode="read")
         full = PythonCore(config, "redmine.example", browser_mode="local", browser_project_mode="read+preferences+create",
-                          browser_project_settings_mode="edit", browser_membership_mode="edit", browser_roadmap_mode="edit")
+                          browser_project_settings_mode="edit", browser_membership_mode="edit", browser_roadmap_mode="edit",
+                          browser_project_admin_mode="edit")
         with patch.object(server, "_open") as connect:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=basic), base_url="https://redmine.example") as client:
-                for path in ("/projects/autocomplete", "/projects/1/settings", "/projects/demo/settings/members",
+                for path in ("/admin/projects", "/projects/demo/copy", "/projects/demo/close",
+                             "/projects/autocomplete", "/projects/1/settings", "/projects/demo/settings/members",
                              "/projects/demo/roadmap", "/projects/demo/files", "/projects/demo/wiki"):
                     self.assertEqual((await client.get(path)).status_code, 404, path)
                 self.assertEqual((await client.delete("/projects/demo/bookmark")).status_code, 405)
                 self.assertEqual((await client.post("/projects.csv")).status_code, 405)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full), base_url="https://redmine.example") as client:
-                for path in ("/projects", "/projects/new", "/projects/demo", "/projects/demo/activity", "/activity.atom",
+                for path in ("/admin/projects", "/projects/demo/copy", "/projects", "/projects/new",
+                             "/projects/demo", "/projects/demo/activity", "/activity.atom",
                              "/projects/demo/settings?tab=info", "/projects/demo/settings?tab=members",
                              "/projects/demo/roadmap", "/versions/1", "/projects/demo/settings/categories"):
                     self.assertEqual((await client.get("http://redmine.example" + path)).status_code, 403, path)
