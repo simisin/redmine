@@ -114,6 +114,8 @@ def _list(db, project, caller, query, language, downloads, writable, roadmap, se
             if vid and roadmap:
                 title = f'<a href="/versions/{vid}">{title}</a>'
             parts.append(f'<h2 id="version-{vid}">{title}</h2>')
+            if session and downloads:
+                parts.append(session.attachment_link("versions" if vid else "projects", vid or project["id"]))
             previous = vid
         aid = file["id"]
         label = escape(file["filename"])

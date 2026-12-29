@@ -212,6 +212,8 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 if files is not None and pages[pid].get("edit") and session.wiki_mode == "edit+files":
                     actions = {"add_attachment": "Add files", **actions}
                 pages[pid]["actions"] = actions
+                if files is not None:
+                    pages[pid]["attachment_link"] = session.attachment_link("wiki_pages", pid)
         if session and not download and not version and project["status"] == 1:
             if listing:
                 if editor_enabled:

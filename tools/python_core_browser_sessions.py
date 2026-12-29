@@ -209,6 +209,13 @@ class BrowserSession:
     search: bool = False
     user_directory: bool = False
     imports: frozenset[str] = frozenset()
+    attachment_mode: str = "off"
+    attachment_edits: frozenset[str] = frozenset()
+
+    def attachment_link(self, collection, owner):
+        if self.attachment_mode == "off" or self.visitor:
+            return ""
+        return f'<a href="/attachments/{collection}/{owner}/edit">Attachment details</a>'
 
     @property
     def time_writable(self):

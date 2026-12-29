@@ -172,7 +172,7 @@ async def receive_upload(receive, length):
     return data
 
 
-def _authorize(db, row, caller, deleting):
+def authorize_change(db, row, caller, deleting):
     kind = row["container_type"]
     if row["container_id"] is None:
         if kind is not None or row["author_id"] != caller.user["id"]:
@@ -221,6 +221,32 @@ def _authorize(db, row, caller, deleting):
             raise ProjectUnavailable
 
 
+def remove_attachment(db, storage, row, caller, settings):
+    """Remove an authorized attachment and record the same callbacks for both transports."""
+    aid = row["id"]
+    storage.remove(db, [aid])
+    if row["container_type"] == "Issue":
+        # Direct removal saves the journal without saving or touching the issue.
+        iid = row["container_id"]
+        pid, assigned = db.execute("SELECT project_id,assigned_to_id FROM issues WHERE id=?", (iid,)).fetchone()
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+        jid = journal_update(db, caller, stamp, iid, assigned, [("attachment", str(aid), row["filename"], None)])
+        if settings.get("webhooks_enabled") == "1":
+            enqueue_issue(db, {"id": pid}, iid, journal=jid, event="issue.updated")
+
+
+def metadata_values(row, attrs, settings):
+    name = _name(attrs["filename"]) if "filename" in attrs else row["filename"]
+    values = name, attrs.get("content_type", row["content_type"]), attrs.get("description", row["description"])
+    errors = []
+    _validate(values, settings, errors, changed=name != row["filename"])
+    return values, errors
+
+
+def update_metadata(db, aid, values):
+    db.execute("UPDATE attachments SET filename=?,content_type=?,description=? WHERE id=?", (*values, aid))
+
+
 def change_attachment(path, route, method, credential, query, headers, body, language, *, files):
     deleting = method == "DELETE"
     if query or deleting and body:
@@ -232,26 +258,15 @@ def change_attachment(path, route, method, credential, query, headers, body, lan
         row = db.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
         if not row:
             raise ProjectNotFound
-        _authorize(db, row, caller, deleting)
+        authorize_change(db, row, caller, deleting)
         storage.check(db)
         settings = _settings(db)
         if deleting:
-            storage.remove(db, [aid])
-            if row["container_type"] == "Issue":
-                # Direct removal saves the journal without saving or touching the issue.
-                iid = row["container_id"]
-                pid, assigned = db.execute("SELECT project_id,assigned_to_id FROM issues WHERE id=?", (iid,)).fetchone()
-                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
-                jid = journal_update(db, caller, stamp, iid, assigned, [("attachment", str(aid), row["filename"], None)])
-                if settings.get("webhooks_enabled") == "1":
-                    enqueue_issue(db, {"id": pid}, iid, journal=jid, event="issue.updated")
+            remove_attachment(db, storage, row, caller, settings)
             return WriteResponse(204)
         attrs = decode_record("attachment", headers, body)
-        name = _name(attrs["filename"]) if "filename" in attrs else row["filename"]
-        values = name, attrs.get("content_type", row["content_type"]), attrs.get("description", row["description"])
-        errors = []
-        _validate(values, settings, errors, changed=name != row["filename"])
+        values, errors = metadata_values(row, attrs, settings)
         if errors:
             return validation_errors(db, caller.user["id"], language, errors, route["format"])
-        db.execute("UPDATE attachments SET filename=?,content_type=?,description=? WHERE id=?", (*values, aid))
+        update_metadata(db, aid, values)
         return WriteResponse(204)
