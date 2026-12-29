@@ -90,7 +90,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
         parts.append(f'<a href="/queries/{saved["id"]}/edit">Edit query</a>')
     if writable and (_loggable(db, access, pid) if pid else log_projects(db, access)):
         parts.append(f'<a href="{base}/new">Log time</a>')
-        if not session and global_permission(db, access.caller, "import_time_entries"):
+        if (not session or "time" in session.imports) and global_permission(db, access.caller, "import_time_entries"):
             suffix = f"?project_id={pid}" if pid else ""
             parts.append(f'<a href="/time_entries/imports/new{suffix}">Import CSV</a>')
     parts.append("</nav>")

@@ -317,6 +317,43 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser CSV imports persist issue time and user records without REST access' do
+    project = created = nil
+    with_browser_user do |admin, password|
+      admin.update_column(:admin, true)
+      @browser_modes = {
+        'ISSUE_MODE' => 'read', 'ISSUE_WRITE_MODE' => 'create', 'ISSUE_IMPORT_MODE' => 'import',
+        'TIME_MODE' => 'edit', 'TIME_IMPORT_MODE' => 'import',
+        'USER_ADMIN_MODE' => 'edit', 'USER_IMPORT_MODE' => 'import'
+      }
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        Tempfile.create('import-key') do |key|
+          key.binmode
+          key.write(SecureRandom.random_bytes(32))
+          key.flush
+          @import_key = File.realpath(key.path)
+          browser_login(admin, password)
+          project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+          issue = browser_csv(admin, '/issues', "Subject;Key\nCSV plan;1\n",
+                              {'subject' => '0', 'tracker' => 'value:1'}, project)
+          assert_equal ['CSV plan', admin.id], project.issues.find(issue).attributes.values_at('subject', 'author_id')
+          entry = browser_csv(admin, '/time_entries', "Date;Hours;Issue\n2025-01-05;1:30;#{issue}\n",
+                              {'spent_on' => '0', 'hours' => '1', 'issue_id' => '2',
+                               'activity' => 'value:9', 'user' => "value:#{admin.id}"}, project)
+          assert_equal [1.5, issue], project.time_entries.find(entry).attributes.values_at('hours', 'issue_id')
+          id = browser_csv(admin, '/users', "Login;First;Last;Mail\nbrowsercsv;CSV;Worker;browsercsv@example.org\n",
+                           {'login' => '0', 'firstname' => '1', 'lastname' => '2', 'mail' => '3'}, nil, password)
+          created = User.find(id)
+          assert_equal 'browsercsv@example.org', created.mail
+          assert_not created.admin?
+        end
+      end
+    end
+  ensure
+    created&.destroy!
+    project&.reload&.destroy!
+  end
+
   test 'direct CSV imports preserve issue trees and links across batches and isolate failed rows' do
     skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
 
@@ -5725,6 +5762,35 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   ensure
     user&.destroy!
+  end
+
+  def browser_csv(admin, path, csv, mapping, project, password=nil)
+    fields = browser_fields("#{path}/imports/new", '/imports')
+    fields['project_id'] = project.id.to_s if project
+    fields['upload'] = ['file', 'rows.csv', csv]
+    browse('/imports', fields.except('authenticity_token'), :status => 403)
+    browse('/imports', fields, :status => 302)
+    record = Import.where(:user_id => admin.id, :type => fields.fetch('type')).order(:id).last!
+    base = "/imports/#{record.filename}"
+    options = {'encoding' => 'UTF-8', 'separator' => ';', 'wrapper' => '"', 'date_format' => '%Y-%m-%d'}
+    settings = options.transform_keys {|key| "import_settings[#{key}]"}
+    browse("#{base}/settings", browser_fields("#{base}/settings").merge(settings, 'next' => '1'), :status => 302)
+    columns = mapping.transform_keys {|key| "import_settings[mapping][#{key}]"}
+    browse("#{base}/mapping", browser_fields("#{base}/mapping").merge(columns, 'next' => '1'), :status => 302)
+    run = "#{base}/run"
+    submit = browser_fields(run).merge('next' => '1')
+    if password
+      assert_not_includes browse(run).text, 'browsercsv'
+      browse(run, submit.merge('sudo_password' => 'wrong'), :status => 403)
+      assert_empty record.items
+      submit['sudo_password'] = password
+    end
+    browse(run, submit, :status => 302, :location => base)
+    assert_includes browse(base).text, '1 saved, 0 failed'
+    assert_not record.reload.settings.key?('data')
+    record.items.sole.obj_id
+  ensure
+    record&.destroy!
   end
 
   def stage_csv(kind, csv, project=nil)

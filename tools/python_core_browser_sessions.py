@@ -208,6 +208,7 @@ class BrowserSession:
     content_files: frozenset[str] = frozenset()
     search: bool = False
     user_directory: bool = False
+    imports: frozenset[str] = frozenset()
 
     @property
     def time_writable(self):

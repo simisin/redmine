@@ -27,21 +27,21 @@ OPTIONS = {
 MAX_FILE = 36 * 1024
 
 
-def upload(headers, body):
-    """Accept the browser's three form fields without interpreting the client filename as a path."""
+def upload(headers, body, *, browser):
+    """Parse one bounded upload without interpreting the client filename as a path."""
     media = next(v for k, v in headers if k == b"content-type")
     match = re.fullmatch(rb'multipart/form-data;\s*boundary=([a-zA-Z0-9_-]{1,70})', media, re.I)
     if not match:
         raise InvalidProjectQuery
     boundary = b"--" + match[1]
-    chunks = body.split(boundary, 5)
-    if len(chunks) not in (4, 5) or chunks[0] or chunks[-1] not in (b"--", b"--\r\n"):
+    chunks = body.split(boundary, 6)
+    if len(chunks) not in (4, 5, 6) or chunks[0] or chunks[-1] not in (b"--", b"--\r\n"):
         raise InvalidProjectQuery
     values = {}
     for chunk in chunks[1:-1]:
         head, sep, raw = chunk.partition(b"\r\n\r\n")
         field = re.fullmatch(
-            rb'\r\nContent-Disposition: form-data; name="(type|project_id|file)"'
+            rb'\r\nContent-Disposition: form-data; name="(type|project_id|file|authenticity_token)"'
             rb'(; filename="[^"\r\n]{1,1024}")?(?:\r\nContent-Type: [^\r\n]{1,256})?', head, re.I)
         if not sep or not field or not raw.endswith(b"\r\n"):
             raise InvalidProjectQuery
@@ -55,7 +55,10 @@ def upload(headers, body):
         raise InvalidProjectQuery
     if pid and (not pid.isdigit() or values[b"type"] == b"UserImport"):
         raise InvalidProjectQuery
-    return data, pid.decode(), values[b"type"].decode("ascii")
+    token = values.get(b"authenticity_token", b"")
+    if not token.isascii() or not browser and b"authenticity_token" in values:
+        raise InvalidProjectQuery
+    return data, pid.decode(), values[b"type"].decode("ascii"), token.decode("ascii")
 
 
 def guess(data):

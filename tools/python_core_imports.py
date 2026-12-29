@@ -11,20 +11,21 @@ from html import escape
 from urllib.parse import parse_qsl
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
 from python_core_import_csv import InvalidCSV, configure, guess, parse, preview, settings_form, upload
 from python_core_import_mapping import BATCH, mapping_form, validate_mapping
+from python_core_issue_bulk_form import token_input
 from python_core_issue_form import destination_choices
 from python_core_issue_import import IssueChoices, import_issues
 from python_core_issue_rows import IssueRows
-from python_core_issues import project_access
+from python_core_issues import editor_snapshot, project_access
 from python_core_server import Writer
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
 from python_core_time_form import log_projects
 from python_core_time_html import _hidden, _home, _select, page
 from python_core_time_mapping import Choices, run_batch
+from python_core_user_editor import admin_confirmation, verify_admin
 from python_core_user_import import UserChoices, import_users, seal, unseal
-from python_core_writes import WriteResponse, check_form_request, identifier, unique_fields
+from python_core_writes import WriteResponse, check_form_request, form_action, identifier, unique_fields
 
 
 IMPORT_PATH = re.compile(
@@ -53,6 +54,10 @@ class Wizard:
     modes: dict
     trackers: dict
     cipher: object
+    session: object = None
+
+    def revision(self):
+        return secrets.token_hex(32 if self.session else 16)
 
     @property
     def issues(self):
@@ -87,9 +92,10 @@ class Wizard:
     def home(self, title):
         parts = _home(title)
         if self.users:
-            parts[1] = '<a href="/users.json">Users</a>'
+            url = "/users" if self.session else "/users.json"
+            parts[2] = f'<a href="{url}">Users</a>'
         elif self.issues:
-            parts[1] = '<a href="/issues">Issues</a>'
+            parts[2] = '<a href="/issues">Issues</a>'
         return parts
 
     def choices(self, db, access, pid):
@@ -115,6 +121,7 @@ def _redirect(token, stage=""):
 def _new(wizard, projects, pid):
     return page(wizard.home(wizard.title) + [
         '<form action="/imports" method="post" enctype="multipart/form-data">',
+        token_input(wizard.session, "/imports:" + wizard.kind),
         _hidden("type", wizard.kind),
         ('<p>Include a header row. For privacy, only column numbers will be displayed.</p>' if wizard.users
          else _select("project_id", "Project", projects, str(pid), blank="Select a project")),
@@ -157,8 +164,10 @@ def _create(wizard, db, uid, pid, data, now):
     if wizard.users:
         data = seal(wizard.cipher, uid, token, data)
     settings = dict({wizard.marker: 1}, data=base64.b64encode(data).decode(), processed=0,
-                    stage="settings", revision=secrets.token_hex(16), mapping={} if wizard.users else {"project_id": str(pid)},
+                    stage="settings", revision=wizard.revision(), mapping={} if wizard.users else {"project_id": str(pid)},
                     **options)
+    if wizard.session:
+        settings["browser"] = True
     cancel_staged(db, uid, now, kind=wizard.kind)
     db.execute("""
         INSERT INTO imports(user_id,type,filename,settings,created_at,updated_at,finished)
@@ -196,7 +205,11 @@ def _form(wizard, db, access, language, token, settings, projects, rows=None, er
     parts = wizard.home({"settings": "CSV settings", "mapping": "Map columns", "run": wizard.title}[stage])
     if error:
         parts.append(f'<p role="alert">{escape(error)}</p>')
-    parts.append(f'<form method="post" action="/imports/{token}/{stage}">')
+    action = f"/imports/{token}/{stage}"
+    parts.append(f'<form method="post" action="{action}">')
+    confirm = wizard.session and wizard.users and stage == "run"
+    if wizard.session and not confirm:
+        parts.append(token_input(wizard.session, form_action(action, "post", settings["revision"])))
     parts.append(_hidden("revision", settings["revision"]))
     if stage == "settings":
         if not wizard.users:
@@ -243,10 +256,12 @@ def _form(wizard, db, access, language, token, settings, projects, rows=None, er
             parts.append("</ul>")
             count = min(BATCH, len(rows) - 1 - done)
             submit = f"Import {count} row" + ("s" if count != 1 else "")
+    if confirm:
+        parts.append(admin_confirmation(wizard.session, action, settings["revision"]))
     parts.append(f'<div class="actions"><button name="next" value="1">{submit}</button>')
     if stage != "settings" and not settings["processed"]:
-        parts.append('<button name="previous" value="1">Back</button>')
-    parts.append('<button name="cancel" value="1">Cancel import</button></div></form>')
+        parts.append('<button name="previous" value="1" formnovalidate>Back</button>')
+    parts.append('<button name="cancel" value="1" formnovalidate>Cancel import</button></div></form>')
     return page(parts, status=422 if error else 200)
 
 
@@ -326,13 +341,32 @@ def _update(wizard, db, access, record, settings, params, projects, now, languag
         for key in ("data", "stage", "revision"):
             del settings[key]
     else:
-        settings["revision"] = secrets.token_hex(16)
+        settings["revision"] = wizard.revision()
     db.execute("UPDATE imports SET settings=?,total_items=?,finished=?,updated_at=? WHERE id=?",
                (_encode(settings), total, finished, now.replace(tzinfo=None).isoformat(" "), record["id"]))
     return _redirect(token, settings.get("stage"))
 
 
-def import_page(path, route, method, credential, query, headers, body, *, host, language, issues, time, users, cipher, **modes):
+def _authorize_stage(wizard, caller, attempts, token, stage, settings, params):
+    if len(params.keys() & {"next", "previous", "cancel"}) != 1:
+        raise InvalidProjectQuery
+    action = f"/imports/{token}/{stage}"
+    revision = params.get("revision", "")
+    if revision != settings["revision"]:
+        return WriteResponse(409)
+    if wizard.users and stage == "run" and params.get("next") == "1":
+        failure = verify_admin(wizard.session, attempts, caller, action, params)
+        if failure:
+            return failure
+    else:
+        wizard.session.check_form_token(form_action(action, "post", revision), params.get("authenticity_token", ""))
+    params.pop("authenticity_token")
+    if wizard.users and stage == "run":
+        params.pop("sudo_password", None)
+
+
+def import_page(path, route, method, credential, query, headers, body, *, host, language, issues, time, users,
+                cipher, session=None, attempts=None, **modes):
     submit = method == "POST"
     creating = route["upload"] == "/imports"
     stage = route["stage"]
@@ -340,7 +374,9 @@ def import_page(path, route, method, credential, query, headers, body, *, host, 
         raise InvalidProjectQuery
     if creating:
         check_form_request(headers, host, content_type=b"multipart/form-data")
-        data, target, kind = upload(headers, body)
+        data, target, kind, csrf = upload(headers, body, browser=session is not None)
+        if session:
+            session.check_form_token("/imports:" + kind, csrf)
     else:
         kind = NEW[route["upload"]] if route["upload"] else KINDS[len(route["token"])]
         if submit:
@@ -353,7 +389,7 @@ def import_page(path, route, method, credential, query, headers, body, *, host, 
     operation = WriteOperation.STAGE_IMPORT if submit else None
     if submit and stage == "run":
         operation = OPERATIONS[kind]
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         if kind == "UserImport":
             if not caller.admin:
                 raise ProjectUnavailable
@@ -366,7 +402,7 @@ def import_page(path, route, method, credential, query, headers, body, *, host, 
                 raise ProjectUnavailable
             access = project_access(db, caller=caller)
             projects = log_projects(db, access)
-        wizard = Wizard(kind, modes, trackers, cipher)
+        wizard = Wizard(kind, modes, trackers, cipher, session)
         if not wizard.users and not projects:
             raise ProjectUnavailable
         now = datetime.now(UTC)
@@ -398,7 +434,7 @@ def import_page(path, route, method, credential, query, headers, body, *, host, 
             raise ProjectNotFound
         record = records[0]
         settings = json.loads(record["settings"])
-        if settings.get(wizard.marker) != 1:
+        if settings.get(wizard.marker) != 1 or settings.get("browser", False) != (session is not None):
             raise ProjectNotFound
         if record["finished"]:
             return _redirect(token) if stage else _results(wizard, db, record, settings)
@@ -407,6 +443,11 @@ def import_page(path, route, method, credential, query, headers, body, *, host, 
         if stage != settings["stage"]:
             return WriteResponse(409) if submit else _redirect(token, settings["stage"])
         if submit:
-            return _update(wizard, db, access, record, settings, _pairs(body), projects, now, language)
+            params = _pairs(body)
+            if session:
+                failure = _authorize_stage(wizard, caller, attempts, token, stage, settings, params)
+                if failure:
+                    return failure
+            return _update(wizard, db, access, record, settings, params, projects, now, language)
         rows = None if stage == "settings" else wizard.rows(settings, access.uid, token)
         return _form(wizard, db, access, language, token, settings, projects, rows)
