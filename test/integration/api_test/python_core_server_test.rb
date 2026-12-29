@@ -1448,6 +1448,59 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser registration activation and recovery interoperate with Rails tokens without REST' do
+    with_browser_user do
+      with_settings(:self_registration => '1', :lost_password => '1', :rest_api_enabled => '0',
+                    :protocol => 'https', :host_name => 'www.example.com') do
+        @browser_modes = {'REGISTRATION_MODE' => 'local'}
+        login = "account#{SecureRandom.hex(8)}"
+        password = SecureRandom.hex(18) + 'Az!'
+        register = '/account/register'
+        activate = '/account/activate'
+        recover = '/account/lost_password'
+        data = browser_fields(register).merge(
+          'user[login]' => login, 'user[mail]' => "#{login}@example.org",
+          'user[firstname]' => 'New', 'user[lastname]' => 'Member', 'pref[hide_mail]' => '1',
+          'user[password]' => password, 'user[password_confirmation]' => password
+        )
+        browse(register, data)
+        user = User.find_by!(:login => login)
+        assert user.registered?
+        assert_not user.admin?
+        assert user.pref.hide_mail?
+        assert user.check_password?(password)
+        token = Token.find_by!(:user => user, :action => 'register')
+        assert Token.find_token('register', token.value)
+        assert_equal [user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+        fields = browser_fields("#{activate}?token=#{token.value}", activate).merge('intent' => 'confirm')
+        assert user.reload.registered?
+        browse(activate, fields, :status => 302, :location => '/login')
+        assert user.reload.active?
+        assert_not Token.exists?(token.id)
+        browser_login(user, password)
+        @browser_cookie = nil
+        browse(recover, browser_fields(recover).merge('mail' => user.mail.upcase))
+        recovery = Token.find_by!(:user => user, :action => 'recovery')
+        assert Token.find_token('recovery', recovery.value)
+        assert_equal [user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+        replacement = Token.create!(:user => user, :action => 'recovery')
+        fields = browser_fields("#{recover}?token=#{replacement.value}", recover).merge('intent' => 'confirm')
+        reset = browse(recover, fields)
+        password = SecureRandom.hex(18) + 'Az!'
+        payload = reset.css('form input[type=hidden]').to_h {|input| [input['name'], input['value']]}
+        payload['new_password'] = password
+        payload['new_password_confirmation'] = password
+        browse(recover, payload, :status => 302, :location => '/login')
+        assert_not Token.exists?(:user => user, :action => %w[session recovery])
+        assert user.reload.check_password?(password)
+        assert_equal [user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+        browser_login(user, password)
+      ensure
+        User.find_by(:login => login)&.destroy! if login
+      end
+    end
+  end
+
   test 'direct browser pairing stores a Rails encrypted key and rotates backup codes without REST' do
     with_browser_user do |user, password|
       with_settings(:twofa => '2', :rest_api_enabled => '0') do
@@ -5752,7 +5805,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     headers['Cookie'] = @browser_cookie if @browser_cookie
     headers['Origin'] = origin if data
     result = native([path], headers, :method => 'BROWSER', :payload => data)
-    assert_equal status, result['status'], path
+    assert_equal status, result['status'], path.partition('?').first
     assert_equal location, result['location'] if location
     assert_includes result['cache'], 'no-store'
     if result['cookie']

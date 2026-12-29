@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Queue user account notices without storing credentials in email or delivery jobs."""
+"""Build account notices without copying credentials into delivery jobs."""
 
 import argparse
+import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from html import escape
 from pathlib import Path
 
 from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, user_mail_snapshot
+from python_core_account_links import LINKS, account_policy, delivery_link, require_mail_origin
 from python_core_notifications import NotificationQueue, translator
 from python_core_project_mail import envelope, mail_settings
 from python_project_route import _sqlite_file
@@ -67,6 +69,22 @@ FACTOR_EVENTS = {
     "paired": "twofa_mail_body_security_notification_paired",
     "unpaired": "twofa_mail_body_security_notification_unpaired",
 }
+
+
+def enqueue_approval(db, host, uid, login):
+    origin = require_mail_origin(db, host)
+    recipients = db.execute("""
+        SELECT 'approval',u.id,e.id,e.address FROM users u JOIN email_addresses e ON u.id=e.user_id
+        WHERE u.type='User' AND u.admin=TRUE AND u.status=1 AND (e.is_default=TRUE OR e.notify=TRUE)
+        AND e.address<>'admin@dummy.invalid' LIMIT ?
+    """, (MAX_ROWS + 1,)).fetchall()
+    if len(recipients) > MAX_ROWS:
+        raise ValueError("Too many account approval recipients")
+    db.executemany("""
+        INSERT INTO python_user_notifications(kind,actor_login,subject_login,user_id,address_id,address,message_id,event_address)
+        VALUES(?,?,?,?,?,?,?,?)
+    """, [(kind, login, login, user, aid, address, make_msgid(domain="redmine.local"), json.dumps([uid, origin]))
+          for kind, user, aid, address in recipients])
 
 
 def enqueue_factor(db, user, event, *, actor=None):
@@ -184,6 +202,26 @@ def _message(db, row):
         url = origin + "/my/account"
         subject = f"[{title}] {translate('mail_subject_security_notification')}"
         lines = [notice, url]
+    elif kind in LINKS:
+        link = delivery_link(db, row, origin, datetime.now(UTC))
+        if not link:
+            return None
+        # Keep the bearer out of X-Redmine-Url and every other header.
+        url = origin + LINKS[kind]
+        name = "register" if kind == "register" else "lost_password"
+        subject = translate("mail_subject_" + name).replace("%{value}", title)
+        lines = [translate("mail_body_" + name), link]
+        if kind == "recovery":
+            lines.append(translate("mail_body_lost_password_validity"))
+    elif kind == "approval":
+        if account_policy(db)["self_registration"] != "2":
+            return None
+        target = db.execute("SELECT id,login FROM users WHERE type='User' AND login=? AND status=2", (login,)).fetchone()
+        if not target or target["login"] != login or row["event_address"] != json.dumps([target["id"], origin]):
+            return None
+        url = origin + "/users?status=2"
+        subject = translate("mail_subject_account_activation_request").replace("%{value}", title)
+        lines = [translate("mail_body_account_activation_request").replace("%{value}", login), url]
     elif account:
         url = origin + "/login"
         subject = translate("mail_subject_register").replace("%{value}", title)
@@ -233,8 +271,10 @@ def _recipient(db, row):
             OR (e.address=:address AND (
                 (:kind='account' AND u.login=:subject_login AND e.is_default=TRUE AND u.status IN (1,2))
                 OR (:kind='activated' AND e.is_default=TRUE AND u.status=1)
+                OR (:kind='register' AND e.is_default=TRUE AND u.status=2)
+                OR (:kind='recovery' AND u.status=1)
                 OR (:kind IN ('password','backup_used','backup_generated','paired','unpaired') AND (e.is_default=TRUE OR e.notify=TRUE))
-                OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)))))
+                OR (:kind IN ('admin','removed','approval') AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)))))
     """, dict(row)).fetchone()
     # A case-insensitive server collation can match a stale delivery target.
     if not user or (row["kind"] != "email" and user["address"] != row["address"]):

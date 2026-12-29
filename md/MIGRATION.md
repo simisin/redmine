@@ -1678,11 +1678,53 @@ invalidate existing interactive logins and recovery tokens, then issue a
 fresh session for this browser. The session limit is ten per user. Shorter
 site limits apply within a maximum 24-hour lifetime and 60-minute idle timeout.
 
-Use Rails for external authentication, account recovery, account deletion, plugin traffic
+Enable [registration and password recovery](#registration-and-password-recovery) separately.
+Use Rails for external authentication, account deletion, plugin traffic
 and other session-based pages. Use Rails or the authorized API key flow below
 to edit another user's addresses. The [personal dashboard](#personal-dashboard)
 and [issue pages](#browser-issue-reads) have separate browser settings.
 Browser mode does not grant cookie access to REST resources or project settings.
+
+#### Registration and password recovery
+
+With local browser authentication, set
+`REDMINE_PYTHON_CORE_BROWSER_REGISTRATION_MODE=local` to expose registration,
+activation and recovery. The default is `off`. Set Redmine's protocol to
+HTTPS and its host name to the public browser host, including the port if
+present. Disable URL query and request body logging at every proxy and server.
+Run Uvicorn with `--no-access-log`. Keep password forms, cookies, mail bodies
+and link query parameters out of traces and analytics. Rate-limit each public
+account route across instances. The application also limits requests per
+address and process.
+
+Grant the browser writer `BROWSER_REGISTER`, `BROWSER_ACTIVATE`,
+`BROWSER_SEND_LINK` and `BROWSER_PASSWORD`. Initialize the user notification
+queue, upgrade the local mail worker and check mail delivery before exposing
+the routes. The worker rechecks the recipient, settings and current token at
+delivery. Superseded messages are skipped. The queue stores a digest for the
+delivery check. Only the Redmine token table and the email link need the original
+token. Protect database backups and the mail relay accordingly.
+
+Open **Register** on the sign-in page. The live Redmine self-registration
+setting selects disabled (0), email activation (1), administrator approval (2)
+or automatic activation (3). The form follows the site language, password,
+email domain, privacy and supported user custom field settings. Use the existing
+user editor to approve pending users. For automatic activation with mandatory
+two-factor authentication, enable [authenticator management](#authenticator-management)
+first. Registration cannot start a regular session before required enrollment.
+
+Use **Resend activation email** for a pending email registration. Use **Lost
+password** when Redmine permits recovery. The response does not disclose account
+status. An eligible local user can request recovery at a registered address.
+The latest link for each purpose is valid for one day. Opening a link displays
+a confirmation page without consuming the link. Confirm within 15 minutes in
+a signed-out browser. Password entry takes place at a URL without the token.
+A successful reset invalidates interactive sessions and recovery links.
+The next sign-in still requires any configured second factor.
+
+These flows use isolated, plugin-free databases. Keep external authentication
+and registration hooks on Rails. To roll back, turn the registration mode off,
+restart the service and review outstanding user mail and Redmine tokens.
 
 #### Registered authenticator sign-in
 

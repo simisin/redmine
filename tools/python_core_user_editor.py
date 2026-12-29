@@ -48,7 +48,7 @@ NOTICES = {"all": "All events", "selected": "Selected projects", "only_my_events
 YES_NO = {"0": "No", "1": "Yes"}
 
 
-def principal_controls(db, uid, today, model, *, visible_roles=None, personal=False):
+def principal_controls(db, uid, today, model, *, visible_roles=None, personal=False, registration=None):
     values = defaultdict(list)
     for fid, value in bounded_rows(db, """
         SELECT custom_field_id,value FROM custom_values
@@ -58,6 +58,8 @@ def principal_controls(db, uid, today, model, *, visible_roles=None, personal=Fa
             values[fid].append(value)
     # My account uses editability, independent of visibility on public profiles.
     scope = "AND editable=TRUE" if personal else ""
+    if registration is not None:
+        scope = "AND (editable=TRUE OR is_required=TRUE)" if registration else "AND is_required=TRUE"
     fields = bounded_rows(db, f"""
         SELECT id,name,field_format,multiple,is_required,default_value,custom_fields.regexp,format_store,possible_values,visible,
                min_length,max_length

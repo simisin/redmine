@@ -341,6 +341,21 @@ class ServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.execute(server.SESSION_UPDATE)
 
+    def test_browser_registration_grants_separate_activation_and_recovery(self):
+        db = MagicMock()
+        for operation in (WriteOperation.BROWSER_REGISTER, WriteOperation.BROWSER_ACTIVATE, WriteOperation.BROWSER_SEND_LINK):
+            writer = server.Writer(db, "mysql", True, operation, browser=True)
+            for column in ("admin", "hashed_password", "twofa_scheme", "auth_source_id"):
+                with self.assertRaises(ValueError):
+                    writer.execute(f"UPDATE users SET {column}=? WHERE id=?", (0, 1))
+            if operation != WriteOperation.BROWSER_REGISTER:
+                with self.assertRaises(ValueError):
+                    writer.execute("INSERT INTO users(login) VALUES(?)", ("test",))
+            if operation != WriteOperation.BROWSER_ACTIVATE:
+                with self.assertRaises(ValueError):
+                    writer.execute("UPDATE users SET status=1 WHERE id=?", (1,))
+        self.assertEqual(0, db.cursor.call_count)
+
     def test_browser_pairing_grants_exclude_password_and_role_changes(self):
         db = MagicMock()
         writer = server.Writer(db, "mysql", True, WriteOperation.BROWSER_PAIRING, browser=True)

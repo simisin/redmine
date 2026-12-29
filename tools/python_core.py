@@ -22,6 +22,7 @@ from python_core_browser import (
     browser_wiki_request, workspace_session,
 )
 from python_core_browser_sessions import COOKIE, BrowserRedirect, LoginAttempts
+from python_core_registration import ACCOUNT_PATHS, registration_request
 from python_core_pairing import pairing_methods, pairing_request
 from python_core_twofa import CONFIRM, VERIFY, Authenticator
 from python_core_welcome import welcome
@@ -149,7 +150,7 @@ class PythonCore:
     def __init__(self, database: Path | ServerDatabase, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
-                 browser_twofa_mode: str = "off",
+                 browser_twofa_mode: str = "off", browser_registration_mode: str = "off",
                  account_write_mode: str = "off", account_email_mode: str = "off", browser_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off", agile_write_mode: str = "off",
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
@@ -250,6 +251,9 @@ class PythonCore:
         self.browser_attempts = LoginAttempts() if browser_mode == "local" else None
         if browser_twofa_mode not in ("off", "totp", "totp+manage") or browser_twofa_mode != "off" and not self.browser_attempts:
             raise ValueError("Two-factor authentication requires local browser authentication and TOTP")
+        if browser_registration_mode not in ("off", "local") or browser_registration_mode == "local" and not self.browser_attempts:
+            raise ValueError("Registration requires local browser authentication")
+        self.registration_attempts = LoginAttempts() if browser_registration_mode == "local" else None
         self.manage_factors = browser_twofa_mode == "totp+manage"
         self.authenticator = Authenticator(manage=self.manage_factors) if browser_twofa_mode != "off" else None
         if browser_user_admin_mode not in ("off", "read", "edit"):
@@ -784,7 +788,9 @@ class PythonCore:
             return await respond(404)
         factor_admin = self.manage_factors and self.browser_user_admin_mode == "edit"
         factor_methods = pairing_methods(path, factor_admin) if self.manage_factors else None
-        browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route or factor_methods) and (
+        registration = self.registration_attempts is not None and path in ACCOUNT_PATHS
+        account_route = path in BROWSER_PATHS or address_route or factor_methods or registration
+        browser_account = self.browser_attempts is not None and account_route and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
         home = self.browser_attempts is not None and path in ("/", "/robots.txt")
@@ -1204,7 +1210,8 @@ class PythonCore:
             if not streaming and (length > limit
                                or not length and not (optional_body or admin_page)):
                 return await respond(400)
-        if (scope.get("query_string") and (browser or not dynamic or fields or journal or journal_form or watcher or download)) or any(
+        reject_query = not registration and (browser or not dynamic or fields or journal or journal_form or watcher or download)
+        if (scope.get("query_string") and reject_query) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
             for key, value in headers
         ):
@@ -1661,6 +1668,12 @@ class PythonCore:
                             journal_edits=self.browser_journals, reaction_mode=self.browser_reaction_mode,
                         )
                         return await respond(status, content, extra)
+                    if registration:
+                        result = await asyncio.to_thread(
+                            registration_request, self.database, self.host, path, method, credential, headers,
+                            bytes(payload), raw_query, language, self.registration_attempts, self.manage_factors,
+                        )
+                        return await respond(*result)
                     if factor_methods:
                         result = await asyncio.to_thread(
                             pairing_request, self.database, self.host, path, method, credential, headers, bytes(payload),
@@ -1674,6 +1687,7 @@ class PythonCore:
                             self.browser_issues, self.browser_time_mode != "off", bool(self.browser_projects),
                             use_users, use_groups, use_roles, use_workflows, use_fields,
                             manage_emails=self.browser_user_emails, authenticator=self.authenticator,
+                            registration=self.registration_attempts is not None,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -2161,6 +2175,7 @@ def create_app() -> PythonCore:
         account_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE", "off"),
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_twofa_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TWOFA_MODE", "off"),
+        browser_registration_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REGISTRATION_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_field_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_FIELD_ADMIN_MODE", "off"),
