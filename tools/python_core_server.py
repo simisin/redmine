@@ -297,18 +297,34 @@ class Writer(Reader):
             self.execute(sql, row)
 
 
+_LOCK_SQL = {
+    "postgresql": ("SELECT pg_try_advisory_lock(734613, 1)", "SELECT pg_advisory_unlock(734613, 1)"),
+    "mysql": ("SELECT GET_LOCK(CONCAT('redmine:', MD5(DATABASE())), 0)",
+              "SELECT RELEASE_LOCK(CONCAT('redmine:', MD5(DATABASE())))"),
+}
+
+
 def _lock(db, engine):
-    # Acquire a session lock before starting the snapshot. The connection
-    # closes on every exit, including failed transactions and busy writers.
+    # Acquire a session lock before starting the snapshot.
     with db.cursor() as cursor:
-        if engine == "postgresql":
-            cursor.execute("SELECT pg_try_advisory_lock(734613, 1)")
-        else:
-            cursor.execute("SELECT GET_LOCK(CONCAT('redmine:', MD5(DATABASE())), 0)")
+        cursor.execute(_LOCK_SQL[engine][0])
         locked = cursor.fetchone()[0]
     db.rollback()
     if locked != 1:
         raise ValueError("Database writer busy")
+
+
+def _unlock(db, engine, driver_error):
+    # Closing a socket need not wait for the server to release session locks.
+    # A following notification claim can arrive before the server sees EOF.
+    try:
+        with db.cursor() as cursor:
+            cursor.execute(_LOCK_SQL[engine][1])
+            cursor.fetchone()
+    except driver_error:
+        # The transaction already ended. Dedicated connection teardown is the
+        # fallback and a committed mutation must not be reported as retryable.
+        pass
 
 
 def _open(config):
@@ -431,18 +447,22 @@ def server_snapshot(config, token_use, operation=None, *, browser=False, git_wor
         with closing(db):
             if operation is not None:
                 _lock(db, config.engine)
-            _begin(db, config.engine, writing)
-            reader = (Reader(db, config.engine, token_use) if operation is None
-                      else Writer(db, config.engine, token_use, operation, browser=browser))
-            _check_schema(reader)
             try:
+                _begin(db, config.engine, writing)
+                reader = (Reader(db, config.engine, token_use) if operation is None
+                          else Writer(db, config.engine, token_use, operation, browser=browser))
+                _check_schema(reader)
                 yield reader
                 if writing:
                     db.commit()
             except BaseException:
                 db.rollback()
+                if operation is not None:
+                    _unlock(db, config.engine, driver_error)
                 raise
-            if not writing:
+            if operation is not None:
+                _unlock(db, config.engine, driver_error)
+            elif not writing:
                 db.rollback()
     except driver_error:
         raise ValueError("Server transaction unavailable") from None

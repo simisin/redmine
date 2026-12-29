@@ -624,6 +624,10 @@ def _direct_conditions(params, literal_subject):
 
 def _collection_scope(db, access, settings, project_id, params, direct, clauses, args, *,
                       issue_ids, session, search, default_list=None, gantt=False, calendar=False):
+    # Global profile links and their previous/next navigation require a live administrator.
+    if session and project_id is None and any(params.get(k, "")[:1].isdigit() for k in ("author_id", "assigned_to_id")):
+        if not session.user_directory or not access.caller.admin:
+            raise ProjectUnavailable
     group = group_field = None
     if default_list is not None:
         selected = default_issue_query(db, access, project_id)

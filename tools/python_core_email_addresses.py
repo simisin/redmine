@@ -58,16 +58,17 @@ def address_operation(method, aid, fields):
     raise InvalidProjectQuery
 
 
-def _render(base, back, primary, rows, limit, token, messages=(), submitted="", *, form_token=None):
+def _render(base, back, primary, rows, limit, token, messages=(), submitted="", *, form_token=None, subject=None):
     def verification(path, operation):
         if form_token is None:
             return ""
-        return (_hidden("authenticity_token", form_token(path, operation)) +
+        return (_hidden("authenticity_token", form_token(path, operation, token)) +
                 '<label>Current password<input type="password" name="password" autocomplete="current-password" required></label>')
 
     link = f'<a href="{back}">Back to account</a>'
+    title = "Email addresses" if subject is None else f"Email addresses for {escape(subject)}"
     parts = [_start("Email addresses", PAGE_STYLE), link,
-             '<h1>Email addresses</h1>', f'<h2>Primary email</h2><p>{escape(primary)}</p>',
+             f'<h1>{title}</h1>', f'<h2>Primary email</h2><p>{escape(primary)}</p>',
              '<p>Removing an address signs this user out of existing sessions.</p>']
     hidden = _hidden("revision", token)
     for row in rows:
@@ -133,7 +134,8 @@ def address_page(db, caller, uid, aid, operation, fields, language, *, admin_ena
                      f'<p>Nothing was saved. <a href="{base}">Reload addresses</a>.</p>'], 409)
 
     def render(messages=(), submitted=""):
-        return _render(base, back, primary["address"], rows, limit, token, messages, submitted, form_token=form_token)
+        return _render(base, back, primary["address"], rows, limit, token, messages, submitted,
+                       form_token=form_token, subject=user["login"] if form_token and not own else None)
 
     if not operation:
         return render()

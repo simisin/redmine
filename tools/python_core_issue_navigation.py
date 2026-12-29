@@ -126,7 +126,7 @@ class IssueNavigation:
             params = _parameters(entry.query, extra=LIST_EXTRA, search=session.search)
             params.pop("without_default", None)
             project = str(entry.project) if entry.project else None
-            _, query, selected = list_query({"key": project}, params, dashboard=True)
+            _, query, selected = list_query({"key": project}, params, dashboard=True, profiles=session.user_directory)
             ids = ordered_issue_ids(db, access, session, entry.project, query, selected, filters(params))
             live = pair = neighbors(ids, issue)
             # An edit can move the current issue out of the list. Never replay inaccessible links.

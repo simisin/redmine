@@ -42,7 +42,7 @@ from python_core_wiki_editor import WIKI_EDITOR_PATH, wiki_editor
 from python_core_wiki_export import WikiDocument, read_wiki_view
 from python_core_wiki_history import WIKI_HISTORY_PATH, read_wiki_history
 from python_core_wiki_render import _start
-from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields, validation_messages
+from python_core_writes import WriteResponse, check_form_request, decode_body, form_action, identifier, unique_fields, validation_messages
 
 OPERATIONS = {
     "/login": WriteOperation.BROWSER_LOGIN,
@@ -120,7 +120,7 @@ def _email_fields(headers, host, body, path, aid, secret, form_token):
     if password is None or "\x00" in password:
         raise InvalidProjectQuery
     operation = address_operation("POST", aid, fields)
-    check_token(secret, received, form_token(path, operation))
+    check_token(secret, received, form_token(path, operation, fields["revision"]))
     return operation, fields, password
 
 
@@ -236,10 +236,10 @@ def browser_response(result, *, workspace=None):
 
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
                       issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled, content_files,
-                      search):
+                      search, *, user_directory=False):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
                           file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode,
-                          wiki_admin_enabled, content_files, search)
+                          wiki_admin_enabled, content_files, search, user_directory=user_directory)
 
 
 def browser_wiki_request(database, session, route, method, query, headers, body, language, thumbnails,
@@ -347,7 +347,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
 
 def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
                     personal, dashboard_mode, issue_links, time_links, project_links, user_admin=False, group_admin=False,
-                    role_admin=False, workflow_admin=False, field_admin=False):
+                    role_admin=False, workflow_admin=False, field_admin=False, *, manage_emails=False):
     secret = _cookie(headers, credential)
     post = method == "POST"
     operation = WriteOperation.BROWSER_SESSION
@@ -365,8 +365,8 @@ def browser_request(database, host, path, method, credential, headers, body, lan
         aid = identifier(address_route["id"]) if address_route["id"] else None
         retry = f"/users/{uid}/email_addresses"
 
-        def form_token(action, change):
-            return csrf(secret, host, action + ":" + change.name)
+        def form_token(action, change, revision):
+            return csrf(secret, host, form_action(action, change.name, revision))
 
         change, fields = None, {}
         if post:
@@ -431,10 +431,13 @@ def browser_request(database, host, path, method, credential, headers, body, lan
                 return _document(page([_start("Verification failed", FORM_STYLE), f'<p role="alert">{message}</p>',
                                        f'<a href="{retry}">Try again</a>'], status))
         if address_route:
-            result = address_page(db, Caller(user, None), uid, aid, change, fields, language, form_token=form_token)
+            result = address_page(db, Caller(user, None), uid, aid, change, fields, language,
+                                  admin_enabled=manage_emails, form_token=form_token)
             if result.status != 302:
                 return _document(result)
-            replacement = new_session(db, host, user, now) if change is WriteOperation.DELETE_EMAIL else None
+            # Removing another user's address revokes only the subject's logins.
+            renew = change is WriteOperation.DELETE_EMAIL and uid == user["id"]
+            replacement = new_session(db, host, user, now) if renew else None
             return _redirect(retry, replacement)
         if path == "/my/account":
             browser = BrowserForm(token, api, issue_links, time_links=time_links, project_links=project_links,

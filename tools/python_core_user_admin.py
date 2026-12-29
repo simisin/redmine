@@ -10,14 +10,17 @@ from html import escape
 from urllib.parse import parse_qsl, urlencode
 
 from python_catalog import WriteOperation
-from python_core_issues import editor_snapshot
+from python_core_activity import LABELS, events, scope
+from python_core_issues import _marks, editor_snapshot, project_access
 from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
 from python_core_member_admin import user_projects
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
+from python_core_project_pages import _timeline
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination, query_parameters
 from python_core_storage import FileChanges
 from python_core_time_columns import CSVTooLarge, ENCODINGS
+from python_core_time_policy import local_zone
 from python_core_time_html import TIME_STYLE, _hidden, _select as multi_select
 from python_core_user_deletion import change_status, remove_account
 from python_core_user_editor import admin_confirmation, edit_user, verify_admin
@@ -49,6 +52,9 @@ input[type=checkbox]{accent-color:#15685e;width:1.15rem;height:1.15rem;flex:none
 tbody tr:has(:checked){background:#e6f6f4}
 .state{background:#e9eff5;color:#3b5268;font-size:.85rem;padding:.2rem .6rem;border-radius:1rem;font-weight:600}
 .s1{background:#d9f3e8;color:#155842}.s2{background:#fff0ce;color:#764800}
+.activity-day{padding:.4rem;background:#ebf2f9;font-size:1rem}
+article{overflow-wrap:anywhere}article h3{font-size:1rem}article.related{margin-left:1rem}
+caption{text-align:left;font-weight:600}th[scope=row]{text-align:left}
 .toolbar{padding:.7rem 0}.toolbar [hidden]{display:none}.toolbar label{display:flex;gap:.5rem;align-items:center}
 button.danger{background:#97291f;border-color:#97291f}button:disabled{cursor:default}
 .pages{margin:1rem 0}.warning{border-left:.3rem solid #ae4429;padding:.6rem 1rem;background:#fff4ea}
@@ -124,7 +130,45 @@ def _row(row, uid, selectable, writable, projects, session):
             f'<td data-label="Last sign-in">{escape((row["last_login_on"] or "—")[:10])}</td></tr>')
 
 
-def _detail(db, caller, uid, writable):
+def _issue_counts(db, access, uid, groups):
+    visible, args = access.visible()
+    rows = ['<table><caption>Issues</caption><thead><tr><th scope="col">Role</th>'
+            '<th scope="col">Open</th><th scope="col">Closed</th><th scope="col">Total</th></tr></thead><tbody>']
+    assigned = [uid, *(group["id"] for group in groups)]
+    for label, field, ids in (("Assigned", "assigned_to_id", assigned), ("Reported", "author_id", [uid])):
+        counts = dict(db.execute(f"""
+            SELECT s.is_closed,COUNT(*) FROM issues i JOIN issue_statuses s ON s.id=i.status_id
+            WHERE {visible} AND i.{field} IN ({_marks(ids)}) GROUP BY s.is_closed
+        """, (*args, *ids)))
+        opened, closed = counts.get(False, 0), counts.get(True, 0)
+        rows.append(f'<tr><th scope="row">{label}</th>')
+        # The short filter supports up to 100 principals and the query must fit in 2 KiB.
+        principals = "|".join(map(str, ids))
+        linkable = len(ids) <= 100 and max(ids) < 10**18 and len(urlencode({field: principals})) <= 1800
+        for status, count in (("open", opened), ("closed", closed), ("*", opened + closed)):
+            if linkable:
+                query = urlencode({field: principals, "status_id": status, "sort": "priority:desc,updated_on:desc"})
+                rows.append(f'<td><a href="/issues?{escape(query)}">{count}</a></td>')
+            else:
+                rows.append(f"<td>{count}</td>")
+        rows.append("</tr>")
+    return "".join(rows) + "</tbody></table>"
+
+
+def _recent_activity(db, context, user, language, issues, time):
+    policy = dict(db.execute("SELECT name,value FROM settings WHERE name='timespan_format'"))
+    items, _, _ = events(db, context, LABELS, user["id"], language, policy, limit=10)
+    if not items:
+        return []
+    zone = local_zone(db, context.access.uid)
+    heading = "Recent activity"
+    if user["status"] == 1:
+        day = datetime.fromisoformat(items[0]["datetime"]).astimezone(zone).date()
+        heading = f'<a href="/activity?user_id={user["id"]}&amp;from={day}">{heading}</a>'
+    return [f"<h2>{heading}</h2>", *_timeline(items, zone, None, links=False, issue_links=issues, time_links=time)]
+
+
+def _detail(db, caller, uid, writable, session, language, issues, emails):
     row = db.execute(COLUMNS + " FROM users u WHERE u.id=? AND u.type='User' AND u.status IN (1,2,3)", (uid,)).fetchone()
     if not row:
         raise ProjectNotFound
@@ -132,6 +176,8 @@ def _detail(db, caller, uid, writable):
              f'<header><h1>{escape(row["login"])}</h1>']
     if writable:
         parts.append(f'<a href="/users/{uid}/edit">Edit user</a>')
+        if emails and row["address"]:
+            parts.append(f'<a href="/users/{uid}/email_addresses">Additional email addresses</a>')
     parts.extend(['</header>', f'<p>{_account(row)} · {escape(row["address"] or "")}</p>',
                   f'<p>{"Administrator" if row["admin"] else "User"} · {STATES[str(row["status"])]}</p>'])
     for key, title in (("created_on", "Created"), ("last_login_on", "Last sign-in")):
@@ -149,6 +195,12 @@ def _detail(db, caller, uid, writable):
         parts.append("</ul>")
     else:
         parts.append("<p>No visible memberships.</p>")
+    context = scope(db, caller, None, False) if session.project_links else None
+    if issues:
+        access = context.access if context else project_access(db, caller=caller)
+        parts.append(_issue_counts(db, access, uid, info["groups"]))
+    if context:
+        parts.extend(_recent_activity(db, context, row, language, issues, session.time_mode != "off"))
     return page(parts)
 
 
@@ -341,14 +393,14 @@ def _review(rows, revision, yes, status, error, session):
 
 
 def user_admin(path, route, method, credential, query, headers, body, *, host, language, status, remove, imports,
-               files, writable, groups, directory, projects, grants, emails, session=None, attempts=None):
+               files, writable, groups, directory, projects, grants, emails, session=None, attempts=None, issues=False):
     if session and route["id"] and not route["roles"] and not route["edit"] and method in ("GET", "HEAD"):
         if query:
             raise InvalidProjectQuery
         with editor_snapshot(path, credential, session) as (db, caller):
             if not caller.admin:
                 raise ProjectUnavailable
-            return _detail(db, caller, identifier(route["id"]), writable)
+            return _detail(db, caller, identifier(route["id"]), writable, session, language, issues, emails)
     if route["roles"] or (route["edit"] and query_parameters(query, {"tab"}).get("tab") == "memberships"):
         if not projects:
             raise ProjectUnavailable
