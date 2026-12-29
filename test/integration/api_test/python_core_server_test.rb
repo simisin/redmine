@@ -2220,6 +2220,128 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser field administration updates choices and transfers stored values without REST' do
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        admin.update_column(:admin, true)
+        @browser_modes = {'FIELD_ADMIN_MODE' => 'edit', 'FIELD_DELETE_MODE' => 'delete'}
+        browser_login(admin, password)
+        assert browse('/my/account').at_css('a[href="/custom_fields"]')
+        auth = {'sudo_password' => password}
+        path = '/custom_fields'
+        create = "#{path}/new?type=GroupCustomField&custom_field[field_format]=enumeration"
+        attrs = browser_fields(create, path).merge(auth).merge(
+          'custom_field[name]' => 'District', 'custom_field[field_format]' => 'enumeration'
+        )
+        browse(path, attrs.merge('sudo_password' => 'incorrect'), :status => 403)
+        browse(path, attrs, :status => 302)
+        field = GroupCustomField.find_by!(:name => 'District')
+        url = "#{path}/#{field.id}"
+        edit = browser_fields("#{url}/edit", url, 'patch').merge(auth)
+        browse(url, edit.merge('custom_field[name]' => 'Area'), :status => 302)
+        assert_equal 'Area', field.reload.name
+        choices = "#{url}/enumerations"
+        %w[North South].each do |name|
+          data = browser_fields(choices).merge(auth).merge('custom_field_enumeration[name]' => name)
+          browse(choices, data, :status => 302)
+        end
+        first, second = field.enumerations.reload.order(:id)
+        field.update_column(:default_value, first.id.to_s)
+        value = CustomValue.create!(:customized => Group.first, :custom_field => field, :value => first.id.to_s)
+        update = browser_fields(choices, choices, 'put').merge(auth)
+        browse(choices, update.merge("custom_field_enumerations[#{second.id}][name]" => 'West'), :status => 302)
+        assert_equal 'West', second.reload.name
+        option = "#{choices}/#{first.id}"
+        remove = browser_fields(choices, option).merge(auth).merge('confirm' => '1')
+        browse(option, remove, :status => 422)
+        browse(option, remove.merge('reassign_to_id' => second.id.to_s), :status => 302)
+        assert_equal second.id.to_s, value.reload.value
+        assert_equal second.id.to_s, field.reload.default_value
+        delete = browser_fields("#{url}/edit", url, 'delete').merge(auth).merge('confirm' => '1')
+        @browser_modes.delete('FIELD_DELETE_MODE')
+        browse(url, delete, :status => 403)
+        @browser_modes['FIELD_DELETE_MODE'] = 'delete'
+        browse(url, delete, :status => 302)
+        assert_not CustomValue.exists?(value.id)
+        assert_not CustomField.exists?(field.id)
+      ensure
+        field.destroy! if field && CustomField.exists?(field.id)
+      end
+    end
+  end
+
+  test 'direct browser field administration requires fresh priority reassignment and live privileges' do
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        admin.update_column(:admin, true)
+        @browser_modes = {'FIELD_ADMIN_MODE' => 'edit', 'FIELD_DELETE_MODE' => 'delete'}
+        browser_login(admin, password)
+        previous = IssuePriority.default
+        path = '/enumerations'
+        auth = {'sudo_password' => password}
+        data = browser_fields("#{path}/new?type=IssuePriority", path).merge(auth)
+        browse(path, data.merge('enumeration[type]' => 'IssuePriority', 'enumeration[name]' => 'Triage'), :status => 302)
+        priority = IssuePriority.find_by!(:name => 'Triage')
+        url = "#{path}/#{priority.id}"
+        edit = browser_fields("#{url}/edit", url, 'patch').merge(auth)
+        browse(url, edit.merge('enumeration[name]' => 'Expedite'), :status => 302)
+        assert_equal 'Expedite', priority.reload.name
+        remove = auth.merge('confirm' => '1', 'reassign_to_id' => previous.id.to_s)
+        stale = browser_fields("#{url}/edit", url, 'delete').merge(remove)
+        issue = Issue.generate!(:priority => priority)
+        browse(url, stale, :status => 409)
+        data = browser_fields("#{url}/edit", url, 'delete').merge(remove)
+        admin.update_column(:admin, false)
+        browse(url, data, :status => 403)
+        assert_equal priority, issue.reload.priority
+        admin.update_column(:admin, true)
+        browse(url, data, :status => 302)
+        assert_equal previous, issue.reload.priority
+      ensure
+        issue&.destroy!
+        priority.destroy! if priority && IssuePriority.exists?(priority.id)
+      end
+    end
+  end
+
+  test 'direct browser field activity overrides follow project grants and preserve other projects' do
+    with_browser_user do |member, password|
+      with_settings(:rest_api_enabled => '0', :notified_events => [], :webhooks_enabled => '0') do
+        project = Project.generate!(:enabled_module_names => %w[time_tracking])
+        other = Project.generate!(:enabled_module_names => %w[time_tracking])
+        role = Role.generate!(:permissions => [:manage_project_activities])
+        User.add_to_project(member, project, role)
+        shared = TimeEntryActivity.create!(:name => 'Verification')
+        entry = TimeEntry.generate!(:project => project, :activity_id => shared.id)
+        unrelated = TimeEntry.generate!(:project => other, :activity_id => shared.id)
+        @browser_modes = {'PROJECT_MODE' => 'read', 'PROJECT_ACTIVITY_MODE' => 'edit'}
+        browser_login(member, password)
+        base = "/projects/#{project.identifier}"
+        page = "#{base}/settings/activities"
+        url = "#{base}/enumerations"
+        data = browser_fields("#{base}/settings?tab=activities", url, 'put')
+        prefix = "enumerations[#{shared.id}]"
+        browse(url, data.merge("#{prefix}[parent_id]" => shared.id.to_s, "#{prefix}[active]" => '0'), :status => 302)
+        child = TimeEntryActivity.find_by!(:project_id => project.id, :parent_id => shared.id)
+        assert_equal child.id, entry.reload.activity_id
+        assert_equal shared.id, unrelated.reload.activity_id
+        assert_not_includes browse(page).text, 'Reset activities'
+        @browser_modes['PROJECT_ACTIVITY_RESET_MODE'] = 'reset'
+        reset = browser_fields(page, url, 'delete').merge('confirm' => '1')
+        browse(url, reset, :status => 302)
+        assert_equal shared.id, entry.reload.activity_id
+        assert_not TimeEntryActivity.exists?(child.id)
+        project.members.find_by!(:user_id => member.id).destroy!
+        browse(url, data, :status => 403)
+      ensure
+        project&.reload&.destroy!
+        other&.reload&.destroy!
+        shared&.reload&.destroy!
+        role&.destroy!
+      end
+    end
+  end
+
   test 'direct field administration checks modes, OAuth scope, origin and current permissions' do
     with_field_admin do |admin|
       paths = %w[/custom_fields /enumerations /projects/1/settings/activities /projects/1/settings?tab=activities]
