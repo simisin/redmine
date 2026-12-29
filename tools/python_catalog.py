@@ -874,6 +874,13 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "users", column)
         for column in ("twofa_totp_key", "twofa_scheme", "updated_on")
     }
+    BROWSER_REGISTER = CREATE_USER | BROWSER_LOGIN
+    BROWSER_ACTIVATE = BROWSER_SESSION | {
+        (sqlite3.SQLITE_DELETE, "tokens", None),
+        (sqlite3.SQLITE_UPDATE, "users", "status"),
+        (sqlite3.SQLITE_UPDATE, "users", "updated_on"),
+    }
+    BROWSER_SEND_LINK = BROWSER_TOKENS | {(sqlite3.SQLITE_INSERT, "python_user_notifications", None)}
     BROWSER_ACCOUNT = BROWSER_TOKENS | UPDATE_PERSONAL_EMAIL_FIELDS
     BROWSER_DASHBOARD = BROWSER_SESSION | SAVE_PROJECT_PREFERENCES
     BROWSER_PASSWORD = BROWSER_TOKENS | {
@@ -1172,7 +1179,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
         return _snapshot(path, anonymous=False, record_token_use=True, operation=operation, local=True)
     if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,
                          WriteOperation.BROWSER_LOGIN, WriteOperation.BROWSER_TWOFA, WriteOperation.BROWSER_PAIRING,
-                         WriteOperation.BROWSER_PASSWORD,
+                         WriteOperation.BROWSER_PASSWORD, WriteOperation.BROWSER_REGISTER,
+                         WriteOperation.BROWSER_ACTIVATE, WriteOperation.BROWSER_SEND_LINK,
                          WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_DASHBOARD,
                          WriteOperation.BROWSER_ADD_EMAIL,
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):

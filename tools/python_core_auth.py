@@ -75,7 +75,7 @@ def _api_token(db: sqlite3.Connection, key: bytes) -> sqlite3.Row:
 
 def revoke_login_tokens(db: sqlite3.Connection, uid: int) -> None:
     """Keep API keys, feed tokens and OAuth grants when invalidating interactive logins."""
-    db.execute("DELETE FROM tokens WHERE user_id=? AND action IN ('session','autologin','recovery','python_twofa','python_enroll')", (uid,))
+    db.execute("DELETE FROM tokens WHERE user_id=? AND action IN ('session','autologin','recovery','register','python_twofa','python_enroll')", (uid,))
 
 
 def _record_usage(db: sqlite3.Connection, token: sqlite3.Row, now: datetime) -> None:

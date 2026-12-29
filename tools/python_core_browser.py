@@ -9,6 +9,7 @@ from functools import partial
 from html import escape
 
 from python_catalog import WriteOperation, browser_snapshot
+from python_core_account_links import LOST, REGISTER, RESEND, account_policy, enabled
 from python_core_agile import AGILE, agile_page
 from python_core_auth import Caller
 from python_core_browser_sessions import (
@@ -88,7 +89,7 @@ def _redirect(path, cookie=None):
     return 302, b"", headers
 
 
-def _form(path, token, *, status=200, errors=(), due=False):
+def _form(path, token, *, status=200, errors=(), due=False, links=None):
     title = KEYS[path][1] if path in KEYS else TITLES[path]
     parts = [_start(title, FORM_STYLE), f"<h1>{title}</h1>"]
     parts.extend(f'<p role="alert">{escape(error)}</p>' for error in errors)
@@ -115,6 +116,12 @@ def _form(path, token, *, status=200, errors=(), due=False):
     if path == VERIFY:
         parts.append('<button name="cancel" value="1" formnovalidate>Start over</button>')
     parts.append("</form>")
+    if links:
+        parts.append("<nav>")
+        for url, label in ((REGISTER, "Register"), (LOST, "Lost password"), (RESEND, "Resend activation email")):
+            if enabled(url, links):
+                parts.append(f'<a href="{url}">{label}</a>')
+        parts.append("</nav>")
     if path not in ("/login", VERIFY):
         parts.append('<nav><a href="/my/account">My account</a> <a href="/logout">Sign out</a></nav>')
     return page(parts, status)
@@ -390,7 +397,8 @@ def _verify_factor(db, host, secret, policy, now, fields, attempts, authenticato
 
 def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
                     personal, dashboard_mode, issue_links, time_links, project_links, user_admin=False, group_admin=False,
-                    role_admin=False, workflow_admin=False, field_admin=False, *, manage_emails=False, authenticator=None):
+                    role_admin=False, workflow_admin=False, field_admin=False, *, manage_emails=False, authenticator=None,
+                    registration=False):
     secret = _cookie(headers, credential)
     post = method == "POST"
     if path == "/login" and not post and not authenticator and secret.startswith((b"st.", b"t")):
@@ -447,13 +455,14 @@ def browser_request(database, host, path, method, credential, headers, body, lan
                     else:
                         return _redirect(SELECT if secret.startswith(b"e.") else ACTIVATE + "/confirm")
         if path == "/login":
+            links = account_policy(db) if registration else None
             if user:
                 return _redirect("/my/password" if password_due(user, policy, now) else "/my/account")
             if not post:
                 if pending(db, host, secret, now, consume=False):
                     return _redirect(CONFIRM)
                 challenge = secret if secret.startswith(b"p") else b"p" + secrets.token_hex(32).encode()
-                return _document(_form(path, csrf(challenge, host, path)), challenge)
+                return _document(_form(path, csrf(challenge, host, path), links=links), challenge)
             if not secret.startswith(b"p"):
                 raise ProjectUnavailable
             login = fields["username"].strip()
@@ -463,7 +472,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             status = attempts.verify(login, fields["password"], user)
             if status != 200:
                 message = "Try again later." if status == 429 else "Unable to sign in."
-                return _document(_form(path, csrf(secret, host, path), status=status, errors=[message]))
+                return _document(_form(path, csrf(secret, host, path), status=status, errors=[message], links=links))
             if user["twofa_scheme"] == "totp":
                 return _redirect(CONFIRM, start_challenge(db, host, user["id"], _stamp(now)))
             if manage and enrollment_required(db, policy, user):

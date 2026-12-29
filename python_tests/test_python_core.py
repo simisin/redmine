@@ -20,7 +20,7 @@ import tempfile
 import unittest
 import zipfile
 import zlib
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -23348,6 +23348,266 @@ Last & final' WHERE id=1;
         cookie = client.cookies["__Host-redmine-python"]
         self.assertTrue(cookie != challenge and cookie.startswith("s"))
         return cookie
+
+    def _registration_setup(self, mode="1"):
+        password = self._browser_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            ALTER TABLE users ADD COLUMN twofa_totp_key TEXT;
+            ALTER TABLE users ADD COLUMN twofa_totp_last_used_at INTEGER;
+            DELETE FROM settings WHERE name IN ('host_name','protocol','lost_password','self_registration','twofa');
+            INSERT INTO settings VALUES('host_name','redmine.example'),('protocol','https'),('lost_password','1'),
+                ('twofa','1');
+            UPDATE users SET auth_source_id=NULL WHERE id=23;
+        """)
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES('self_registration',?)", (mode,))
+        return password
+
+    def _registration_data(self, login="newuser"):
+        password = secrets.token_urlsafe(24) + "aA5!"
+        return {"user[login]": login, "user[firstname]": "New", "user[lastname]": "User",
+                "user[mail]": login + "@example.test", "pref[hide_mail]": "1",
+                "user[password]": password, "user[password_confirmation]": password}
+
+    async def test_browser_registration_email_activation_and_resend(self):
+        self._registration_setup()
+        register, activate = "/account/register", "/account/activate"
+        resend = "/account/activation_email"
+        with self.assertRaises(ValueError):
+            self._account_client(browser_registration_mode="local")
+        async with self._browser() as client:
+            self.assertEqual(404, (await client.get(register)).status_code)
+            self.assertNotIn(register, (await client.get("/login")).text)
+        async with self._browser(browser_registration_mode="local") as client:
+            self.assertIn(register, (await client.get("/login")).text)
+            data = self._registration_data()
+            page = await client.get(register)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('name="user[login]"', page.text)
+            self.assertIn('name="pref[hide_mail]"', page.text)
+            for field in ("admin", "auth_source_id", "group_ids[]", "status", "must_change_passwd"):
+                result = await self._browser_post(client, register, data | {f"user[{field}]": "1"}, form=page)
+                self.assertEqual(400, result.status_code)
+            self.assertEqual(403, (await self._browser_post(client, register, data, form=page, origin="https://evil.test")).status_code)
+            bad = data | {"user[password_confirmation]": "wrong"}
+            result = await self._browser_post(client, register, bad, form=page)
+            self.assertEqual(422, result.status_code)
+            self.assertFalse(data["user[password]"] in result.text)
+            data["user[custom_field_values][41][]"] = ["", "Blue"]
+            result = await self._browser_post(client, register, data, form=page)
+            self.assertEqual(200, result.status_code)
+            uid, role, status = self.db.execute("SELECT id,admin,status FROM users WHERE login='newuser'").fetchone()
+            self.assertEqual((0, 2), (role, status))
+            self.assertEqual((1,), self.db.execute("SELECT hide_mail FROM user_preferences WHERE user_id=?", (uid,)).fetchone())
+            self.assertEqual(("Blue",), self.db.execute("SELECT value FROM custom_values WHERE customized_id=?", (uid,)).fetchone())
+            token = self.db.execute("SELECT value FROM tokens WHERE user_id=? AND action='register'", (uid,)).fetchone()[0]
+            self.assertFalse(token in result.text)
+            self.assertFalse(token in str(self.db.execute("SELECT * FROM python_user_notifications").fetchall()))
+            link = activate + "?token=" + token
+            landing = await client.get(link, headers={"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(200, landing.status_code)
+            self.assertFalse(token in landing.text)
+            self.assertNotIn("set-cookie", landing.headers)
+            self.assertEqual("no-referrer", landing.headers["referrer-policy"])
+            self.assertIn("no-store", landing.headers["cache-control"])
+            self.assertEqual((2,), self.db.execute("SELECT status FROM users WHERE id=?", (uid,)).fetchone())
+            self.assertEqual(400, (await client.get(link + "&extra=1")).status_code)
+            mail = {"mail": data["user[mail]"].upper()}
+            self.assertEqual(200, (await self._browser_post(client, resend, mail)).status_code)
+            self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
+            message = user_mail.local_queue.claim(self.path)[1]
+            new = self.db.execute("SELECT value FROM tokens WHERE user_id=? AND action='register'", (uid,)).fetchone()[0]
+            self.assertTrue(token != new)
+            self.assertFalse(new in str(message.items()))
+            self.assertTrue("https://redmine.example" + activate + "?token=" + new in
+                            message.get_body(preferencelist=("plain",)).get_content())
+            self.assertEqual(403, (await client.get(link)).status_code)
+            confirm = {"intent": "confirm"}
+            self.assertEqual(403, (await self._browser_post(client, activate, confirm, form=landing)).status_code)
+            landing = await client.get(activate + "?token=" + new)
+            result = await self._browser_post(client, activate, confirm, form=landing)
+            self.assertEqual("/login", result.headers["location"])
+            self.assertEqual(403, (await self._browser_post(client, activate, confirm, form=landing)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT status FROM users WHERE id=?", (uid,)).fetchone())
+            login = dict(username="newuser", password=data["user[password]"])
+            result = await self._browser_post(client, "/login", login)
+            self.assertEqual("/my/account", result.headers["location"])
+
+    async def test_browser_registration_manual_auto_and_required_enrollment(self):
+        self._registration_setup("2")
+        register = "/account/register"
+        async with self._browser(browser_registration_mode="local") as client:
+            result = await self._browser_post(client, register, self._registration_data("pending"))
+            self.assertEqual(200, result.status_code)
+            self.assertIn("administrator", result.text)
+            self.assertEqual((2,), self.db.execute("SELECT status FROM users WHERE login='pending'").fetchone())
+            self.assertIsNotNone(user_mail.local_queue.claim(self.path)[1])
+            self.db.executescript("UPDATE settings SET value='3' WHERE name='self_registration';")
+            result = await self._browser_post(client, register, self._registration_data("immediate"))
+            self.assertEqual("/my/account", result.headers["location"])
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+            await self._browser_post(client, "/logout", {})
+            self.db.executescript("UPDATE settings SET value='2' WHERE name='twofa';")
+            result = await self._browser_post(client, register, self._registration_data("mustpair"))
+            self.assertEqual(403, result.status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM users WHERE login='mustpair'").fetchone())
+        async with self._pairing_client(browser_registration_mode="local") as client:
+            result = await self._browser_post(client, register, self._registration_data("mustpair"))
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/my/twofa/select_scheme", result.headers["location"])
+            self.assertEqual("/login", (await client.get("/my/account")).headers["location"])
+            self.assertEqual(200, (await client.get("/my/twofa/select_scheme")).status_code)
+
+    async def test_browser_registration_activation_tracks_contact_and_deadline(self):
+        from python_core_user_writes import _update, load_account
+
+        self._registration_setup()
+        register, activate = "/account/register", "/account/activate"
+        self.db.row_factory = sqlite3.Row
+        async with self._browser(browser_registration_mode="local") as client:
+            response = await self._browser_post(client, register, self._registration_data())
+            self.assertEqual(200, response.status_code)
+            uid, token = self.db.execute("SELECT user_id,value FROM tokens WHERE action='register'").fetchone()
+            link = activate + "?token=" + token
+            form = await client.get(link)
+            confirm = dict(intent="confirm")
+            with patch("python_core_registration.datetime") as clock:
+                clock.now.return_value = datetime.now(UTC) + timedelta(minutes=16)
+                self.assertEqual(403, (await self._browser_post(client, activate, confirm, form=form)).status_code)
+            self.assertEqual(200, (await client.get(link)).status_code)
+            with self.db:
+                old, address = load_account(self.db, uid)
+                _update(self.db, uid, old, old, None, address, "replacement@example.test", datetime.now(UTC))
+            self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
+            self.assertEqual(403, (await self._browser_post(client, activate, confirm, form=form)).status_code)
+            self.assertEqual(403, (await client.get(link)).status_code)
+
+    async def test_browser_registration_admin_delivery_tracks_policy_and_target(self):
+        self._registration_setup("2")
+        async with self._browser(browser_registration_mode="local") as client:
+            register = "/account/register"
+            for i, change in enumerate(("UPDATE settings SET value='1' WHERE name='self_registration'",
+                                        "UPDATE settings SET value='new.test' WHERE name='host_name'",
+                                        "UPDATE users SET status=1 WHERE login='pending2'")):
+                self.db.executescript("""
+                    UPDATE settings SET value='2' WHERE name='self_registration';
+                    UPDATE settings SET value='redmine.example' WHERE name='host_name';
+                """)
+                response = await self._browser_post(client, register, self._registration_data(f"pending{i}"))
+                self.assertEqual(200, response.status_code)
+                self.db.executescript(change)
+                self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
+
+    async def test_browser_recovery_accepts_revoked_session_only(self):
+        password = self._registration_setup()
+        path = "/account/lost_password"
+        async with self._browser(browser_registration_mode="local") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(path)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual(200, (await client.get(path)).status_code)
+            self.assertTrue(client.cookies["__Host-redmine-python"].startswith("p"))
+
+    async def test_browser_registration_policy_and_transaction(self):
+        self._registration_setup("0")
+        path = "/account/register"
+        async with self._browser(browser_registration_mode="local") as client:
+            self.assertEqual(403, (await client.get(path)).status_code)
+            self.db.executescript("""
+                UPDATE settings SET value='1' WHERE name='self_registration';
+                INSERT INTO settings VALUES('show_custom_fields_on_registration','0'),
+                    ('force_default_language_for_loggedin','1'),('email_domains_allowed','example.test');
+                UPDATE custom_fields SET is_required=1 WHERE id=41;
+            """)
+            page = await client.get(path)
+            self.assertIn("user[custom_field_values][41]", page.text)
+            self.assertNotIn("user[custom_field_values][42]", page.text)
+            self.assertNotIn("user[language]", page.text)
+            data = self._registration_data()
+            for extra, status in (({"user[custom_field_values][42]": "hidden"}, 403),
+                                  ({"user[language]": "en"}, 400), ({}, 422),
+                                  ({"user[mail]": "name@elsewhere.invalid"}, 422)):
+                self.assertEqual(status, (await self._browser_post(client, path, data | extra, form=page)).status_code)
+            data["user[custom_field_values][41][]"] = ["Red"]
+            self.db.executescript("DROP TABLE python_user_notifications;")
+            self.assertEqual(503, (await self._browser_post(client, path, data, form=page)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM users WHERE login='newuser'").fetchone())
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='register'").fetchone())
+
+    async def test_browser_recovery_reset_revokes_sessions_and_keeps_factors(self):
+        password = self._registration_setup()
+        self.db.executescript("""
+            UPDATE users SET twofa_scheme='totp',must_change_passwd=1 WHERE id=21;
+            INSERT INTO tokens(user_id,action) VALUES(21,'python_twofa'),(21,'twofa_backup_code');
+        """)
+        path = "/account/lost_password"
+        async with self._browser(browser_registration_mode="local") as client:
+            missing = await self._browser_post(client, path, {"mail": "missing@example.test"})
+            result = await self._browser_post(client, path, {"mail": "OTHER@example.test"})
+            self.assertEqual((200, missing.text), (result.status_code, result.text))
+            token = self.db.execute("SELECT value FROM tokens WHERE action='recovery' AND user_id=21").fetchone()[0]
+            message = user_mail.local_queue.claim(self.path)[1]
+            self.assertEqual("other@example.test", str(message["To"]))
+            self.assertFalse(token in str(message.items()))
+            self.assertTrue(path + "?token=" + token in message.get_body(preferencelist=("plain",)).get_content())
+            self.assertEqual(403, (await client.get("/account/activate?token=" + token)).status_code)
+            url = path + "?token=" + token
+            form = await client.get(url)
+            self.assertEqual(200, form.status_code)
+            self.assertFalse(token in form.text)
+            reset = await self._browser_post(client, path, {"intent": "confirm"}, form=form)
+            self.assertEqual(200, reset.status_code)
+            proof = reset.text.split('name="proof" value="')[1].split('"')[0]
+            new = secrets.token_urlsafe(24) + "aA5!"
+            data = {"proof": proof, "new_password": new, "new_password_confirmation": new}
+            for extra, status in (({"new_password_confirmation": "invalid"}, 422), ({"authenticity_token": "bad"}, 403),
+                                  ({"new_password": password, "new_password_confirmation": password}, 422)):
+                self.assertEqual(status, (await self._browser_post(client, path, data | extra, form=reset)).status_code)
+            self.db.executescript("DROP TABLE python_user_notifications;")
+            self.assertEqual(503, (await self._browser_post(client, path, data, form=reset)).status_code)
+            self.assertTrue(self.db.execute("SELECT 1 FROM tokens WHERE action='recovery'").fetchone())
+            user_mail.initialize(self.path)
+            result = await self._browser_post(client, path, data, form=reset)
+            self.assertEqual("/login", result.headers["location"])
+            self.assertEqual(403, (await client.get(url)).status_code)
+            self.assertEqual((0, "totp"), self.db.execute("SELECT must_change_passwd,twofa_scheme FROM users WHERE id=21").fetchone())
+            remaining = {r[0] for r in self.db.execute("SELECT action FROM tokens WHERE user_id=21")}
+            self.assertEqual({"twofa_backup_code", "api", "feeds"}, remaining)
+            self.assertTrue(user_mail.local_queue.claim(self.path)[1])
+
+    async def test_browser_recovery_stale_links_expiry_and_uniform_responses(self):
+        self._registration_setup()
+        path = "/account/lost_password"
+        self.db.executescript("DELETE FROM tokens WHERE action='recovery';")
+        async with self._browser(browser_registration_mode="local") as client:
+            mail = {"mail": "test@example.test"}
+            unknown = await self._browser_post(client, path, {"mail": "missing@example.test"})
+            for values in ("status=3", "status=1,auth_source_id=1"):
+                self.db.executescript(f"UPDATE users SET {values} WHERE id=21;")
+                response = await self._browser_post(client, path, mail)
+                self.assertEqual(unknown.text, response.text)
+                self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='recovery'").fetchone())
+            self.db.executescript("UPDATE users SET auth_source_id=NULL WHERE id=21;")
+            await self._browser_post(client, path, mail)
+            token = self.db.execute("SELECT value FROM tokens WHERE action='recovery'").fetchone()[0]
+            link = path + "?token=" + token
+            self.db.executescript("UPDATE settings SET value='other.test' WHERE name='host_name';")
+            self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
+            self.db.executescript("UPDATE settings SET value='redmine.example' WHERE name='host_name';")
+            landing = await client.get(link)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='lost_password';")
+            self.assertEqual(403, (await client.get(link)).status_code)
+            self.assertEqual(403, (await self._browser_post(client, path, {"intent": "confirm"}, form=landing)).status_code)
+            self.db.executescript("""
+                UPDATE settings SET value='1' WHERE name='lost_password';
+                UPDATE tokens SET created_on='2000-01-01' WHERE action='recovery';
+            """)
+            self.assertEqual(403, (await client.get(link)).status_code)
+            self.assertEqual(403, (await self._browser_post(client, path, {"intent": "confirm"}, form=landing)).status_code)
+            await self._browser_post(client, path, mail)
+            self.db.executescript("UPDATE email_addresses SET address='new@example.test' WHERE is_default=1 AND user_id=21;")
+            self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
 
     def _twofa_user(self, seed=None):
         from cryptography.hazmat.primitives.hashes import SHA1
