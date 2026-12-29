@@ -20970,6 +20970,84 @@ Last & final' WHERE id=1;
                 self.assertEqual(403, (await client.get(path)).status_code)
             self.assertNotIn('href="/admin"', (await client.get("/my/account")).text)
 
+    async def test_site_admin_attachment_settings_control_uploads_and_previews(self):
+        password, (_, key) = self._browser_editor_login()
+        self.db.executescript("""
+            ALTER TABLE settings ADD COLUMN updated_on TEXT;
+            UPDATE users SET admin=1 WHERE id=21;
+            INSERT INTO settings(name,value) VALUES('attachment_extensions_denied',NULL);
+        """)
+        path = "/settings/edit?tab=attachments"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_files(browser_site_admin_mode="edit", browser_attachment_mode="read") as client:
+            first, second = await self._browser_attachment_pair(client, password)
+            page = await client.get(path)
+            data = self._admin_fields(page, path) | {"sudo_password": password}
+            settings = dict(attachment_max_size="1", bulk_download_max_size="0", file_max_size_displayed="1",
+                            diff_max_lines_displayed="2", attachment_extensions_allowed=".txt,\r\nbat, patch",
+                            attachment_extensions_denied=".BAT", repositories_encodings="UTF-8, Windows-31J")
+            data.update({f"settings[{k}]": v for k, v in settings.items()})
+            for name, value, status in (("attachment_max_size", "-1", 422), ("bulk_download_max_size", "5.5", 422),
+                                        ("diff_max_lines_displayed", "2147483648", 422),
+                                        ("attachment_extensions_denied", "x,,bat", 422),
+                                        ("attachment_extensions_allowed", "txt, *.bat", 422),
+                                        ("repositories_encodings", "unicode_escape", 422),
+                                        ("repositories_encodings", "Windows-1258", 422),
+                                        ("repositories_encodings", "UTF-8,\nEUC-JP", 422),
+                                        ("repositories_encodings", "utf-8," * 16 + "utf-8", 422),
+                                        ("file_max_size_displayed", ["0", "1"], 400)):
+                response = await client.post(path, headers=origin, data=data | {f"settings[{name}]": value})
+                self.assertEqual(status, response.status_code, name)
+            self.assertEqual(200, (await client.get("/attachments/issues/1/download")).status_code)
+            self.assertEqual(302, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual(413, (await client.get("/attachments/issues/1/download")).status_code)
+            editor = await client.get("/issues/1/edit")
+            for filename, blob in (("test.Bat", b"x"), ("no.jpg", b"x"), ("over.txt", b"x" * 1025)):
+                await self._browser_upload(client, editor, blob, filename, expected=422)
+            raw = "<script>日本語</script>".encode("cp932").ljust(1024)
+            text = await self._browser_upload(client, editor, raw, "test.TXT")
+            binary = await self._browser_upload(client, editor, b"abc\0def", "binary.txt")
+            patch = await self._browser_upload(client, editor, b"-first\n+<second>\n+hidden", "test.patch")
+            target = f'/attachments/{text["id"]}'
+            self.assertEqual(404, (await client.get(target)).status_code)
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='Issue',container_id=1 WHERE id IN (?,?,?)",
+                                (text["id"], patch["id"], binary["id"]))
+            masked = await client.get(f'/attachments/{binary["id"]}')
+            self.assertIn("Preview unavailable", masked.text)
+            self.assertNotIn("abc", masked.text)
+            self.assertIn(f'href="{target}">Preview', (await client.get("/attachments/issues/1/edit")).text)
+            view = await client.get(target)
+            self.assertEqual(200, view.status_code)
+            self.assertIn("&lt;script&gt;日本語&lt;/script&gt;", view.text)
+            self.assertNotIn("<script>", view.text)
+            self.assertIn("no-store", view.headers["cache-control"])
+            self.assertNotIn("allow-same-origin", view.headers["content-security-policy"])
+            self.assertIn("default-src 'none'", view.headers["content-security-policy"])
+            head = await client.head(target)
+            self.assertEqual((200, b"", str(len(view.content))), (head.status_code, head.content, head.headers["content-length"]))
+            self.assertEqual(raw, (await client.get(f'/attachments/download/{text["id"]}')).content)
+            diff = await client.get(f'/attachments/{patch["id"]}')
+            self.assertIn("+&lt;second&gt;", diff.text)
+            self.assertIn("Diff truncated", diff.text)
+            self.assertNotIn("+hidden", diff.text)
+            self.assertNotEqual(200, (await client.get(target, headers=key)).status_code)
+            self.assertEqual(404, (await client.get(f'/attachments/thumbnail/{first}')).status_code)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='file_max_size_displayed';")
+            self.assertIn("exceeds the preview limit", (await client.get(target)).text)
+            self.assertEqual(b"file B", (await client.get(f"/attachments/download/{second}")).content)
+            self._disk_file(self.path.parent / "files", second).write_bytes(b"file C")
+            self.assertEqual(503, (await client.get(f"/attachments/{second}")).status_code)
+            self.db.executescript("UPDATE projects SET status=9 WHERE id=1;")
+            self.assertEqual(403, (await client.get(target)).status_code)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=1;")
+            client.cookies.clear()
+            self.assertEqual(401, (await client.get(target)).status_code)
+        async with self._browser_files(thumbnails="images") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(target)).status_code)
+
     async def test_site_admin_user_settings_apply_to_new_accounts(self):
         password, _ = self._site_admin_credentials()
         self.db.executescript("""

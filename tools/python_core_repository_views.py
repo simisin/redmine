@@ -7,10 +7,9 @@ from html import escape
 from itertools import zip_longest
 from urllib.parse import quote
 
+import python_core_file_preview as files
 from python_core_wiki_render import MAX_OUTPUT
 
-PREVIEW_BYTES = 512 * 1024
-PREVIEW_LINES = 12_000
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 STYLE = """
 .compare,.actions{display:flex;align-items:end;flex-wrap:wrap;gap:.75rem;padding:1rem;background:#edf4fc}
@@ -166,20 +165,27 @@ def _split(lines):
     return "".join(parts) + "</tbody></table></div>"
 
 
-def preview(data, mode=None):
+def preview(data, policy, mode=None):
     if not data:
         return '<div class="row">No changes</div>' if mode else '<div class="row">Empty file</div>'
-    if b"\0" in data or len(data) > PREVIEW_BYTES or data.count(b"\n") > PREVIEW_LINES:
+    size = files.MAX_BYTES if mode else policy.size
+    count = data.count(b"\n") + (not data.endswith(b"\n"))
+    if b"\0" in data or len(data) > size or (not mode and count > files.MAX_LINES):
         return '<div class="row">Preview unavailable for binary or large content.</div>'
-    text = escape(data.decode("utf-8", "replace"), quote=False)
-    if mode:
-        lines = text.removesuffix("\n").split("\n")
+    notice = ""
+    if not mode:
+        text = escape(files.decode(data, policy.codecs), quote=False)
+    else:
+        if count > policy.lines:
+            notice = f'<p role="status">Diff truncated to {policy.lines:,} lines.</p>'
+        raw = data.removesuffix(b"\n").split(b"\n", policy.lines)[:policy.lines]
+        lines = [escape(files.decode(line, policy.codecs), quote=False) for line in raw]
         if mode == "sbs":
-            return _split(lines)
+            return notice + _split(lines)
         styles = {"+": "add", "-": "del"}
         spans = []
         for line in lines:
             style = "hunk" if line.startswith("@@") else styles.get(line[:1], "")
             spans.append(f'<span class="{style}">{line or " "}</span>')
         text = "".join(spans)
-    return f'<pre tabindex="0"><code>{text}</code></pre>'
+    return notice + f'<pre tabindex="0"><code>{text}</code></pre>'

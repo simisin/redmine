@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from html import escape
 from urllib.parse import quote
 
+import python_core_file_preview as file_preview
 from python_catalog import WriteOperation
 from python_core_attachment_detail import authorize_attachment
 from python_core_attachments import attachment_type, encoded_filename, thumbnail_kind
@@ -130,17 +131,25 @@ def _preview_size(db, requested):
     return thumbnail_size(0, int(value) if value and re.fullmatch(r"[0-9]{1,19}", value) else 100)
 
 
-def _preview_page(identifier, filename, kind, *, use_thumbnail=False):
+def text_preview(filename):
+    media = attachment_type(filename) or ""
+    return media.startswith("text/") or media in ("application/json", "application/xml", "application/javascript")
+
+
+def _preview_page(identifier, filename, kind, *, use_thumbnail=False, content=None):
     name = escape(filename)
     download = f"/attachments/download/{identifier}"
     src = download if kind == "image" and not use_thumbnail else f"/attachments/thumbnail/{identifier}/800"
+    if content is None:
+        content = f'<img src="{src}" alt="{name}">'
     return (f'<!doctype html><html lang="en"><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title>'
             '<style>body{max-width:70rem;margin:2rem auto;padding:0 1rem;color:#172d42;font:1rem/1.5 system-ui}'
             'h1{font-size:1.25rem;overflow-wrap:anywhere}a{color:#155e9c}'
-            'img{display:block;max-width:100%;margin:1rem auto}</style>'
+            'img{display:block;max-width:100%;margin:1rem auto}pre{overflow:auto}'
+            'pre span{display:block}.add{background:#dbf6e6}.del{background:#ffebec}</style>'
             f'<main><h1>{name}</h1><a download href="{download}">Download original</a>'
-            f'<img src="{src}" alt="{name}"></main></html>').encode()
+            f'{content}</main></html>').encode()
 
 
 def _snapshot(path, credential, session, operation=None):
@@ -159,14 +168,27 @@ def _private_headers(session):
 def prepare_preview(path, files, route, method, credential, headers, thumbnails, *, session=None) -> Download:
     identifier = int(route["id"])
     thumbnail = bool(route["thumbnail"])
+    content = None
     with _snapshot(path, credential, session) as (db, caller):
         row = _attachment(db, caller, identifier, session=session)
         name = _text(row["filename"], required=True)
         kind = thumbnail_kind(name, thumbnails)
-        if not kind or "/" in name or "\\" in name or not name.isprintable():
+        if "/" in name or "\\" in name or not name.isprintable():
             raise ProjectNotFound
         size = _preview_size(db, route["size"]) if thumbnail else None
-        chunks = FileChanges(path, files).read_verified(db, row, 0, row["filesize"] if thumbnail else 0)
+        length = row["filesize"] if thumbnail else 0
+        if not kind:
+            if (thumbnail or not session or session.visitor or session.attachment_mode == "off"
+                    or row["container_id"] is None or row["container_type"] in (None, "CustomValue")
+                    or not text_preview(name)):
+                raise ProjectNotFound
+            display = file_preview.policy(db)
+            mode = "inline" if name.lower().endswith((".diff", ".patch")) else None
+            if row["filesize"] > (file_preview.MAX_BYTES if mode else display.size):
+                content = "<p>File exceeds the preview limit.</p>"
+            else:
+                length = row["filesize"]
+        chunks = FileChanges(path, files).read_verified(db, row, 0, length)
         if chunks is None:
             raise ProjectNotFound
 
@@ -184,9 +206,13 @@ def prepare_preview(path, files, route, method, credential, headers, thumbnails,
         result.extend([(b"content-type", b"image/png"), (b"content-disposition", _disposition(filename, "image/png"))])
         policy = CSP
     else:
-        body = _preview_page(identifier, name, kind, use_thumbnail=session is not None)
+        if not kind and content is None:
+            from python_core_repository_views import preview
+
+            content = preview(b"".join(chunks), display, mode)
+        body = _preview_page(identifier, name, kind, use_thumbnail=session is not None, content=content)
         result.append((b"content-type", b"text/html; charset=utf-8"))
-        policy = CSP + (b" allow-same-origin" if session else b"") + b" allow-downloads; img-src 'self'"
+        policy = CSP + (b" allow-same-origin" if session and kind else b"") + b" allow-downloads; img-src 'self'"
     result.extend([(b"content-security-policy", policy), (b"x-content-type-options", b"nosniff"),
                    (b"content-length", str(len(body)).encode())])
     return Download(200, result, [] if method == "HEAD" else [body])

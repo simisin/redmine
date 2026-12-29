@@ -1551,6 +1551,40 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser site admin updates Rails attachment settings and repository encodings' do
+    with_browser_user do |admin, password|
+      admin.update_column(:admin, true)
+      @browser_modes = {'SITE_ADMIN_MODE' => 'edit'}
+      names = %w[attachment_max_size bulk_download_max_size attachment_extensions_allowed attachment_extensions_denied
+                 file_max_size_displayed diff_max_lines_displayed repositories_encodings]
+      with_clean_preferences(names) do
+        browser_login(admin, password)
+        path = '/settings/edit?tab=attachments'
+        form = preference_fields(path, password)
+        assert_equal names.sort.map {|name| "settings[#{name}]"}, form.keys.grep(/\Asettings\[/).sort
+        names.each {|name| assert_equal Setting[name].to_s, form["settings[#{name}]"]}
+        browse(path, form, :status => 302)
+        assert_empty Setting.where(:name => names)
+        form.merge!('settings[attachment_max_size]' => '100', 'settings[bulk_download_max_size]' => '400',
+                    'settings[attachment_extensions_allowed]' => ".txt,\r\npdf, png",
+                    'settings[attachment_extensions_denied]' => 'pDF', 'settings[file_max_size_displayed]' => '30',
+                    'settings[diff_max_lines_displayed]' => '75', 'settings[repositories_encodings]' => 'UTF-8, Windows-31J')
+        browse(path, form, :status => 302, :location => '/settings?tab=attachments')
+        Setting.clear_cache
+        assert_equal '100', Setting.attachment_max_size
+        assert_equal '400', Setting.bulk_download_max_size
+        assert_equal '30', Setting.file_max_size_displayed
+        assert_equal '75', Setting.diff_max_lines_displayed
+        assert Attachment.valid_extension?('TXT')
+        assert Attachment.valid_extension?('.png')
+        assert_not Attachment.valid_extension?('pdf')
+        assert_not Attachment.valid_extension?('jpg')
+        assert_equal '日本語', Redmine::CodesetUtil.to_utf8_by_setting('日本語'.encode('Windows-31J'))
+        browse(path, form, :status => 409)
+      end
+    end
+  end
+
   test 'direct browser site admin saves display preferences for Rails and local pages' do
     with_browser_user do |user, password|
       with_settings(:ui_theme => '', :default_language => 'en', :user_format => :firstname_lastname,
@@ -5064,6 +5098,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       assert list.at_css("a[href='#{edit}']")
       assert list.at_css("a[href='#{release}']")
       action = "/attachments/#{first.id}"
+      assert browse(edit).at_css("a[href='#{action}']")
+      assert_equal data, browse(action).at_css('pre code').text
+      assert_equal 0, first.reload.downloads
       remove = browser_fields(edit, action).merge('confirm' => '1')
       attrs = browser_fields(edit, group).merge("attachments[#{first.id}][filename]" => 'manual.txt',
                                                 "attachments[#{first.id}][description]" => 'Review <draft>')
@@ -6148,7 +6185,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       end
     end
     form.css('select').each {|select| fields[select['name']] = select.at_css('option[selected]')['value']}
-    form.css('textarea').each {|area| fields[area['name']] = area.text}
+    # Nokogiri's HTML4 parser retains the first line feed that browsers drop.
+    form.css('textarea').each {|area| fields[area['name']] = area.text.delete_prefix("\n")}
     fields
   end
 

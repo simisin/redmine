@@ -14,7 +14,7 @@ from python_core_attachment_detail import authorize_attachment
 from python_core_attachment_writes import (
     _settings, authorize_change, metadata_values, remove_attachment, update_metadata,
 )
-from python_core_downloads import CSP, Download, _browser_file, _disposition, _private_headers
+from python_core_downloads import CSP, Download, _browser_file, _disposition, _private_headers, text_preview
 from python_core_field_forms import revision
 from python_core_issue_bulk_form import STYLE, page
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
@@ -115,6 +115,8 @@ def _render(db, caller, session, rows, base, editable, values=None, messages=())
         created = " · " + escape(row["created_on"]) if row["created_on"] else ""
         parts.append(f'<fieldset><legend><a download href="/attachments/download/{aid}">{label}</a></legend>'
                      f'<small>{row["filesize"]:,} B{created}</small>')
+        if text_preview(row["filename"]):
+            parts.append(f'<a href="/attachments/{aid}">Preview</a>')
         attrs = values[aid] if values else row
         description = escape(attrs["description"] or "")
         if editable:

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import git_host_sync_worker as worker
+import python_core_file_preview as files
 from python_core_projects import ProjectNotFound
 
 MAX_BLOB = 2 * 1024**2
@@ -102,19 +103,20 @@ class Git:
             raise ValueError("Invalid checkpoint history")
         return ids
 
-    def annotate(self, path, size, line_limit):
+    def annotate(self, path, policy):
         data = self.blob(path)
-        if not data or b"\0" in data or len(data) > size:
+        if not data or b"\0" in data or len(data) > policy.size:
             return []
-        lines = data.removesuffix(b"\n").split(b"\n")
-        if len(lines) > line_limit:
+        lines = data.removesuffix(b"\n").split(b"\n", files.MAX_LINES)
+        if len(lines) > files.MAX_LINES:
             return []
         raw = self.run("blame", "--line-porcelain", "--encoding=UTF-8", "--no-textconv",
                        self.revision, "--", path, limit=8 * 1024**2)
-        return _annotations(raw, lines)
+        text = files.decode(data.removesuffix(b"\n"), policy.codecs).split("\n")
+        return _annotations(raw, lines, text)
 
 
-def _annotations(raw, lines):
+def _annotations(raw, lines, text):
     """Read one porcelain record per source line, discarding all mail fields."""
     stream = io.BytesIO(raw)
     result = []
@@ -139,7 +141,7 @@ def _annotations(raw, lines):
                     previous = (parent.decode("ascii"), name)
         else:
             raise ValueError("Incomplete annotation")
-        result.append((sha, author, previous, source.decode("utf-8", "replace")))
+        result.append((sha, author, previous, text[number - 1]))
     if stream.read(1):
         raise ValueError("Trailing annotation data")
     return result

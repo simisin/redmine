@@ -573,7 +573,7 @@ browser. The REST API can remain disabled. Use a plugin-free standalone
 database with no concurrent Rails writers.
 
 Set the site administration mode to `edit` to save **General**, **Display**,
-**Projects**, **Users** and **Time tracking**.
+**Projects**, **Users**, **Time tracking** and **Attachments**.
 In addition to the local browser grants, give the server writer permission
 to insert `settings` rows and update only their `value` and `updated_on`
 columns. PostgreSQL also needs usage of the settings ID sequence. Do not
@@ -615,6 +615,19 @@ supported by the local list. The global list includes Project first.
 Totals cover matching visible entries across pages. A numeric project
 value counts once per matching project within each group and once in
 the overall total. Explicit saved totals override site defaults.
+
+Use **Attachments** to set upload and ZIP limits in KiB, allowed and denied
+extensions, the text display limit in KiB, the diff line limit and the ordered
+list of character encodings. Enter one extension per comma-separated item.
+A leading dot is optional, case is ignored and denials override allowances.
+An empty allow list permits any extension that is not denied. Local storage
+limits still apply. Zero sets a limit of zero.
+
+The preview reader tries up to 16 listed encodings in order, such as
+`UTF-8, Windows-31J, EUC-JP`. It falls back to UTF-8 with replacement for
+invalid bytes. The editor lists supported names. Choose a matching encoding
+for the entire text file or annotation. Diffs use a separate choice for each
+line. Raw downloads and patch downloads always retain their original bytes.
 
 Submit the complete form to `/settings/edit` with your current password.
 A stale review returns 409. Reload before resubmitting. A successful save
@@ -2744,6 +2757,14 @@ permissions. Submit the same-origin forms with their original tokens and
 revisions. Changes to the file list invalidate a pending batch edit. Reload
 after a conflict. Forms support up to 256 files and 768 KiB of encoded data.
 
+Use **Preview** on a recognized text file to view escaped content at
+`/attachments/{id}` in the signed-in browser. This requires attachment
+management and access to the parent file. It does not enable thumbnails or
+increment download counters. Text previews respect the site display size.
+Patch and diff files show inline changes up to the configured line limit.
+The viewer checks file integrity and applies local caps of 512 KiB and
+12,000 lines. Download the original for oversized or binary files.
+
 **Download all as ZIP** includes files from that record only. It requires
 a signed-in session even for public news. The smaller of the site's
 `bulk_download_max_size` (KiB) and 100 MiB applies before compression.
@@ -4183,8 +4204,11 @@ allows trees, UTF-8 paths, source preview, attachment downloads and first-parent
 unified diffs. `view_changesets` allows revision lists and commit messages.
 Path history requires both grants. OAuth scopes must also allow these operations.
 Reads are bounded to five seconds of Git work, 2,000 entries per directory,
-1 MiB of tree or patch output, and 2 MiB per blob. Previews stop at 512 KiB or
-12,000 line breaks. Over-budget Git reads fail without returning partial data.
+1 MiB of tree or patch output, and 2 MiB per blob. Source and annotation previews
+respect the site display size and stop at 512 KiB or 12,000 lines. Diff
+previews up to 512 KiB show a notice if truncated at the configured line
+limit (1,500 by default, capped at 12,000). Over-budget Git reads fail
+without returning partial data.
 No network fetch, checkout, plugin callback or issue update runs on this path.
 
 Select a base and target on the revision list or in a path's history. The diff
