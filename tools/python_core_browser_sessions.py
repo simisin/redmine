@@ -211,6 +211,7 @@ class BrowserSession:
     imports: frozenset[str] = frozenset()
     attachment_mode: str = "off"
     attachment_edits: frozenset[str] = frozenset()
+    git_hosts: bool = False
 
     def attachment_link(self, collection, owner):
         if self.attachment_mode == "off" or self.visitor:

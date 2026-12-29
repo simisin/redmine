@@ -163,6 +163,11 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
     iid = issue["id"]
     actions = [(f"/projects/{pid}/issues", "Issues"), (f"/issues/{iid}.atom", "History Atom"),
                (f"/issues/{iid}.pdf", "PDF")]
+    if session and session.git_hosts and access.permits(pid, "view_changesets"):
+        row = db.execute("""SELECT identifier FROM projects WHERE id=? AND status=1 AND EXISTS
+            (SELECT 1 FROM enabled_modules WHERE project_id=? AND name='repository')""", (pid, pid)).fetchone()
+        if row:
+            actions.append((f"/projects/{escape(row[0])}/issues/{iid}/git_host_change_requests", "Change requests"))
     if time_enabled:
         access = project_access(db, caller=caller, project_id=pid)
         if pid in access.show_hours:

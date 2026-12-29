@@ -11,11 +11,10 @@ from urllib.parse import parse_qsl
 
 from python_catalog import GIT_PROTECTED, WriteOperation
 from python_core_server import ServerDatabase
-from python_core_auth import authenticated_snapshot
 from python_core_git_events import GUID, ORG, SHA, parse_json, require
 from python_core_git_evidence import Refused, connection, connection_payload, manager
 from python_core_git_ingress import encrypt_secret
-from python_core_git_links import MAX_ID, _lock
+from python_core_git_links import MAX_ID, _lock, git_snapshot
 from python_git_host_connections_index_shadow import PROVIDERS
 
 FIELDS = {"provider", "secret", "sync_enabled", "repository_id", "provider_instance", "external_repository_id"}
@@ -86,8 +85,8 @@ def _repository(db, pid, rid):
             "SELECT 1 FROM changesets WHERE repository_id=? AND scmid=? LIMIT 1", (rid, sha)).fetchone(), 422)
 
 
-def create(database, credential, project, body, media, key, locks):
-    with authenticated_snapshot(database, credential, record_usage=False) as (db, caller):
+def create(database, credential, project, body, media, key, locks, *, session=None, verify=None):
+    with git_snapshot(database, credential, session) as (db, caller):
         pid = manager(db, caller, project)
         uid = caller.uid
         fields = _fields(body, media)
@@ -112,8 +111,10 @@ def create(database, credential, project, body, media, key, locks):
             rid = host = external = None
 
     with _lock(locks, rid) if sync else nullcontext() as check_lock:
-        with authenticated_snapshot(database, credential, operation=WriteOperation.CREATE_GIT_CONNECTION) as (db, caller):
+        with git_snapshot(database, credential, session, WriteOperation.CREATE_GIT_CONNECTION) as (db, caller):
             require((manager(db, caller, project), caller.uid) == (pid, uid), 403)
+            if session is not None:
+                verify(db, caller, pid)
             if sync:
                 require(caller.admin, 403)
                 _repository(db, pid, rid)
@@ -130,16 +131,18 @@ def create(database, credential, project, body, media, key, locks):
             return item
 
 
-def destroy(database, credential, project, cid, locks):
-    with authenticated_snapshot(database, credential, record_usage=False) as (db, caller):
+def destroy(database, credential, project, cid, locks, *, session=None, verify=None):
+    with git_snapshot(database, credential, session) as (db, caller):
         pid, uid = manager(db, caller, project), caller.uid
         c = connection(db, pid, cid)
         require(c, 404)
         require(not c["sync_enabled"] or caller.admin, 403)
         rid = c["repository_id"] if c["sync_enabled"] else None
     with _lock(locks, rid) if rid else nullcontext() as check_lock:
-        with authenticated_snapshot(database, credential, operation=WriteOperation.DELETE_GIT_CONNECTION) as (db, caller):
+        with git_snapshot(database, credential, session, WriteOperation.DELETE_GIT_CONNECTION) as (db, caller):
             require((manager(db, caller, project), caller.uid) == (pid, uid), 403)
+            if session is not None:
+                verify(db, caller, pid)
             require(not c["sync_enabled"] or caller.admin, 403)
             require(connection(db, pid, cid) == c, 409)
             if isinstance(database, ServerDatabase):

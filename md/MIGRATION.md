@@ -4781,6 +4781,30 @@ reads alone, link commands still use the signed Rails path. Webhook deliveries a
 connection changes stay on Rails unless standalone mode is selected. Native failures never
 replay a request to Rails. Stop the gateway before switching databases or adding plugins.
 
+#### Local Git host pages
+
+With local browser sessions and browser project reads enabled, set
+`REDMINE_PYTHON_CORE_BROWSER_GIT_HOST_MODE` to `read`, `read+links`,
+`read+manage` or `read+links+manage`. The default is `off`. Project managers
+with repository management rights can open **Git hosts** on the overview.
+Issue readers with changeset access can open **Change requests** from the issue
+when browser issue pages are enabled. Both views require the repository module
+and an active project. The connection index supports up to 256 entries.
+Set `REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE=1` separately in the browser
+service for historical comparisons. Provider URLs are displayed as text.
+
+Both write options require the shared `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR`
+described above. The `links` option permits users who can manage issue relations
+to link a connection ID and request number with a current provider snapshot.
+The `manage` option needs the absolute path to the same private 32-byte derived
+key as the standalone gateway in `REDMINE_GIT_HOST_SECRET_KEY_FILE`. Enable it
+only on trusted instances. Each mutation requires the manager's current password.
+Only administrators can create or delete synchronized bindings. Deleting a
+connection removes dependent history and leaves the repository reference-only.
+Keep form bodies out of logs. Browser pages use local sessions even with REST
+disabled. Route signed deliveries and API clients to their existing gateway.
+The browser service does not receive webhooks or poll remote hosts.
+
 #### PostgreSQL and MySQL gateway configuration
 
 Use a disposable, fully migrated server copy without plugins. Install the
