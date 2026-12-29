@@ -21,7 +21,8 @@ from python_core_browser import (
     OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request, browser_response,
     browser_wiki_request, workspace_session,
 )
-from python_core_browser_sessions import BrowserRedirect, LoginAttempts
+from python_core_browser_sessions import COOKIE, BrowserRedirect, LoginAttempts
+from python_core_twofa import CONFIRM, VERIFY, Authenticator
 from python_core_welcome import welcome
 from python_core_personal_account import personal_account
 from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
@@ -147,6 +148,7 @@ class PythonCore:
     def __init__(self, database: Path | ServerDatabase, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
+                 browser_twofa_mode: str = "off",
                  account_write_mode: str = "off", account_email_mode: str = "off", browser_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off", agile_write_mode: str = "off",
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
@@ -245,6 +247,9 @@ class PythonCore:
         self.account_edits = account_write_mode == "api-key" and account_mode == "oauth+api-key"
         self.email_edits = self.account_edits and account_email_mode == "api-key"
         self.browser_attempts = LoginAttempts() if browser_mode == "local" else None
+        if browser_twofa_mode not in ("off", "totp") or browser_twofa_mode == "totp" and not self.browser_attempts:
+            raise ValueError("Two-factor authentication requires local browser authentication and TOTP")
+        self.authenticator = Authenticator() if browser_twofa_mode == "totp" else None
         if browser_user_admin_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser user administration mode")
         if browser_user_admin_mode != "off" and self.browser_attempts is None:
@@ -773,6 +778,8 @@ class PythonCore:
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         browser_page = personal and dashboard_enabled and not header_auth
+        if path in (CONFIRM, VERIFY) and not self.authenticator:
+            return await respond(404)
         browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
@@ -1021,6 +1028,8 @@ class PythonCore:
             allowed = agile_methods(agile, writable, browser=bool(browser_agile))
             if not allowed:
                 return await respond(404)
+        elif browser_account and path in (CONFIRM, VERIFY):
+            allowed = ("GET", "HEAD") if path == CONFIRM else ("POST",)
         elif browser_account:
             allowed = ("POST",) if address_route and address_route["id"] else ("GET", "HEAD", "POST")
         elif emails:
@@ -1233,6 +1242,9 @@ class PythonCore:
             use_workspace = home or autocomplete or browser_route or browser_download or browser_upload or wiki_stream or browser_editor
             use_browser = browser or use_workspace
             if use_browser:
+                if (not self.authenticator and not (path == "/login" and method in ("GET", "HEAD"))
+                        and any(k == b"cookie" and v.startswith((COOKIE + b"=st.", COOKIE + b"=t")) for k, v in credentials)):
+                    return await respond(403)
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
                         or credentials and credentials[0][0] != b"cookie"):
                     return await respond(403)
@@ -1648,7 +1660,7 @@ class PythonCore:
                             language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
                             self.browser_issues, self.browser_time_mode != "off", bool(self.browser_projects),
                             use_users, use_groups, use_roles, use_workflows, use_fields,
-                            manage_emails=self.browser_user_emails,
+                            manage_emails=self.browser_user_emails, authenticator=self.authenticator,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -2135,6 +2147,7 @@ def create_app() -> PythonCore:
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
         account_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE", "off"),
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
+        browser_twofa_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TWOFA_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_field_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_FIELD_ADMIN_MODE", "off"),

@@ -15,6 +15,7 @@ from python_core_browser_sessions import (
     COOKIE_PATTERN, BrowserRedirect, BrowserSession, check_token, cookie_header, csrf, end_session, local_user, new_session,
     password_due, rotate_session, session_user, settings,
 )
+from python_core_twofa import CONFIRM, VERIFY, challenge as start_challenge, pending
 from python_core_browser_relations import RELATION_FORM, relation_request
 from python_core_reactions import REACTION_FORM, reaction_request
 from python_core_browser_watchers import WATCHER_FORM, watcher_request
@@ -46,6 +47,8 @@ from python_core_writes import WriteResponse, check_form_request, decode_body, f
 
 OPERATIONS = {
     "/login": WriteOperation.BROWSER_LOGIN,
+    CONFIRM: WriteOperation.BROWSER_SESSION,
+    VERIFY: WriteOperation.BROWSER_TWOFA,
     "/logout": WriteOperation.BROWSER_TOKENS,
     "/my/account": WriteOperation.BROWSER_ACCOUNT,
     "/my/password": WriteOperation.BROWSER_PASSWORD,
@@ -62,7 +65,7 @@ EMAIL_GRANTS = {
     WriteOperation.DELETE_EMAIL: WriteOperation.BROWSER_DELETE_EMAIL,
 }
 KEYS = {"/my/api_key": ("api", "API key"), "/my/atom_key": ("feeds", "Feeds key")}
-TITLES = {"/login": "Sign in", "/logout": "Sign out", "/my/password": "Change password"}
+TITLES = {VERIFY: "Verify sign-in", "/login": "Sign in", "/logout": "Sign out", "/my/password": "Change password"}
 FORM_STYLE = STYLE + """
 main{max-width:32rem;margin:6vh auto}form{display:grid;gap:1rem}code{overflow-wrap:anywhere}
 nav{display:flex;flex-wrap:wrap;gap:1rem}input{box-sizing:border-box;width:100%}
@@ -94,6 +97,9 @@ def _form(path, token, *, status=200, errors=(), due=False):
     if path == "/login":
         parts.extend(['<label>Login<input name="username" autocomplete="username" required></label>',
                       f"<label>Password{CURRENT}</label>"])
+    elif path == VERIFY:
+        parts.append('<label>Authenticator or backup code<input name="twofa_code" type="password" '
+                     'autocomplete="one-time-code" maxlength="128" required autofocus></label>')
     elif path != "/logout":
         parts.append(f"<label>Current password{CURRENT}</label>")
     if path == "/my/password":
@@ -105,8 +111,10 @@ def _form(path, token, *, status=200, errors=(), due=False):
                       '<button name="intent" value="reset">Reset key</button>'])
     else:
         parts.append(f"<button>{title}</button>")
+    if path == VERIFY:
+        parts.append('<button name="cancel" value="1" formnovalidate>Start over</button>')
     parts.append("</form>")
-    if path != "/login":
+    if path not in ("/login", VERIFY):
         parts.append('<nav><a href="/my/account">My account</a> <a href="/logout">Sign out</a></nav>')
     return page(parts, status)
 
@@ -140,9 +148,11 @@ def _fields(headers, host, body, path, secret):
     else:
         fields.update(unique_fields(rest))
     expected = {
-        "/login": {"username", "password"}, "/logout": set(), "/my/account": {"revision", "data", "password"},
+        VERIFY: {"twofa_code"}, "/login": {"username", "password"}, "/logout": set(), "/my/account": {"revision", "data", "password"},
         "/my/password": {"password", "new_password", "new_password_confirmation"},
     }
+    if path == VERIFY and fields.get("cancel") == "1" and fields.keys() <= {"cancel", "twofa_code"}:
+        return {"cancel": "1"}
     if fields.keys() != expected.get(path, {"password", "intent"}):
         raise InvalidProjectQuery
     if any("\x00" in fields.get(k, "") for k in ("username", "password", "new_password", "new_password_confirmation")):
@@ -347,11 +357,42 @@ def browser_issue_request(database, session, route, query, headers, language, ag
     return _document(doc)
 
 
+def _finish_login(db, host, user, policy, now):
+    target = "/my/password" if password_due(user, policy, now) else "/my/account"
+    return _redirect(target, new_session(db, host, user, now, login=True))
+
+
+def _verify_factor(db, host, secret, policy, now, fields, attempts, authenticator):
+    row = pending(db, host, secret, now, consume=fields is not None)
+    if not row:
+        return _redirect("/login", b"" if secret.startswith(b"t") else None)
+    user = local_user(db, policy, uid=row["user_id"], allow_totp=True)
+    if not user or user["twofa_scheme"] != "totp":
+        return _redirect("/login", b"")
+    if fields is None:
+        return _document(_form(VERIFY, csrf(secret, host, VERIFY)))
+    if "cancel" in fields:
+        return _redirect("/login", b"")
+    if attempts.limited(user["login"]):
+        return _document(page([_start("Sign in", FORM_STYLE), '<a href="/login">Try again later</a>'], 429), b"")
+    if authenticator.verify(db, user, fields["twofa_code"], now):
+        return _finish_login(db, host, user, policy, now)
+    attempts.failed(user["login"])
+    attempt = int(secret[1:2])
+    if attempt >= 3:
+        return _redirect("/login", b"")
+    replacement = start_challenge(db, host, user["id"], row["created_on"], attempt + 1)
+    return _document(_form(VERIFY, csrf(replacement, host, VERIFY), status=401,
+                           errors=["Check your code and try again."]), replacement)
+
+
 def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
                     personal, dashboard_mode, issue_links, time_links, project_links, user_admin=False, group_admin=False,
-                    role_admin=False, workflow_admin=False, field_admin=False, *, manage_emails=False):
+                    role_admin=False, workflow_admin=False, field_admin=False, *, manage_emails=False, authenticator=None):
     secret = _cookie(headers, credential)
     post = method == "POST"
+    if path == "/login" and not post and not authenticator and secret.startswith((b"st.", b"t")):
+        secret = b""
     operation = WriteOperation.BROWSER_SESSION
     retry = path
     if personal:
@@ -385,11 +426,15 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             end_session(db, host, secret)
             return _redirect("/login", b"")
         policy = settings(db)
+        if path in (CONFIRM, VERIFY):
+            return _verify_factor(db, host, secret, policy, now, fields, attempts, authenticator)
         user = session_user(db, host, secret, policy, now)
         if path == "/login":
             if user:
                 return _redirect("/my/password" if password_due(user, policy, now) else "/my/account")
             if not post:
+                if pending(db, host, secret, now, consume=False):
+                    return _redirect(CONFIRM)
                 challenge = secret if secret.startswith(b"p") else b"p" + secrets.token_hex(32).encode()
                 return _document(_form(path, csrf(challenge, host, path)), challenge)
             if not secret.startswith(b"p"):
@@ -397,13 +442,15 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             login = fields["username"].strip()
             if not 1 <= len(login) <= 255:
                 raise InvalidProjectQuery
-            user = local_user(db, policy, login=login)
+            user = local_user(db, policy, login=login, allow_totp=authenticator is not None)
             status = attempts.verify(login, fields["password"], user)
             if status != 200:
                 message = "Try again later." if status == 429 else "Unable to sign in."
                 return _document(_form(path, csrf(secret, host, path), status=status, errors=[message]))
-            target = "/my/password" if password_due(user, policy, now) else "/my/account"
-            return _redirect(target, new_session(db, host, user, now, login=True))
+            if user["twofa_scheme"] == "totp":
+                stamp = now.replace(tzinfo=None, microsecond=0).isoformat(" ")
+                return _redirect(CONFIRM, start_challenge(db, host, user["id"], stamp))
+            return _finish_login(db, host, user, policy, now)
         if not user:
             return _redirect("/login", b"" if secret.startswith(b"s") else None)
         token = csrf(secret, host, path)

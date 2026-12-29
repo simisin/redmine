@@ -729,7 +729,7 @@ Use the prefix `REDMINE_PYTHON_CORE_BROWSER_` for each switch.
 Enter your own current password to save. Before removing members, review
 the selected accounts and type the displayed confirmation. Group deletion
 also requires typed confirmation. Reload stale forms before retrying.
-Use Rails for accounts that require a two-factor sign-in.
+See [registered authenticator sign-in](#registered-authenticator-sign-in) for existing TOTP accounts.
 
 ## Browser user administration
 
@@ -876,8 +876,8 @@ Use `read` for a fixed dashboard or `off` to hide it. These pages work
 with REST disabled except for API key management. Header authentication
 remains independent. Enable [projects](#direct-browser-projects),
 [issues](#direct-browser-issues) and [time tracking](#direct-browser-time-tracking)
-separately. Keep external sign-in, two-factor authentication and plugin
-traffic on Rails.
+separately. Existing TOTP accounts can use [registered authenticator sign-in](#registered-authenticator-sign-in).
+Keep external sign-in, enrollment and plugin traffic on Rails.
 
 Run the server integration suite with `-i /direct_browser/` to check the
 account flow on each isolated database. To disable these pages, set both
@@ -1678,12 +1678,44 @@ invalidate existing interactive logins and recovery tokens, then issue a
 fresh session for this browser. The session limit is ten per user. Shorter
 site limits apply within a maximum 24-hour lifetime and 60-minute idle timeout.
 
-Use Rails for external authentication, two-factor authentication (including
-mandatory enrollment), account recovery, account deletion, plugin traffic
+Use Rails for external authentication, two-factor enrollment and management,
+account recovery, account deletion, plugin traffic
 and other session-based pages. Use Rails or the authorized API key flow below
 to edit another user's addresses. The [personal dashboard](#personal-dashboard)
 and [issue pages](#browser-issue-reads) have separate browser settings.
 Browser mode does not grant cookie access to REST resources or project settings.
+
+#### Registered authenticator sign-in
+
+Set `REDMINE_PYTHON_CORE_BROWSER_TWOFA_MODE=totp` with local browser mode to
+enable sign-in for active local users already enrolled in Redmine's TOTP
+scheme. The default is `off`. Use the dependencies from
+`requirements-python-front-controller.txt`. Include the `BROWSER_TWOFA`
+writer grants, initialize the user notification queue and run the local
+user mail worker. Upgrade the worker before enabling this option.
+Accounts requiring enrollment and other schemes still need Rails.
+
+Plain Base32 keys work directly. For encrypted keys, point
+`REDMINE_PYTHON_CORE_TWOFA_KEY_FILE` to an absolute private regular file
+owned by the application user with mode 0600. Provision the 32 ASCII bytes
+of `Redmine::Ciphering.cipher_key` without a newline through your secret
+manager. This derived key can decrypt other protected Redmine fields.
+Restrict access accordingly and keep it separate from the Git host key.
+Do not log form submissions, cookie contents, keys or codes.
+
+After password verification, open `/account/twofa/confirm` and submit
+the authenticator or backup code to `/account/twofa` using the form.
+Only the latest pending challenge for each account can be used.
+It permits three attempts within two minutes. A failed attempt rotates the
+cookie without extending the deadline. The browser accepts the current
+or previous 30-second period and persists the most recent accepted period.
+A backup code is consumed in the same transaction as the security notice
+and session. The notice is delivered asynchronously. Keep the application
+clocks synchronized and rate-limit both steps across all instances.
+Keep the Python and Rails writers on separate database copies during
+validation. Use **Start over** to cancel an outstanding challenge.
+Sign out before disabling the option. Opening `/login` after disabling
+the option replaces an old factor cookie with a new sign-in form.
 
 ### My account
 
