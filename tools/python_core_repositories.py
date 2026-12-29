@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from html import escape
 from urllib.parse import quote
 
+import python_core_file_preview as file_preview
 import python_core_repository_issues as links
 import python_core_repository_views as views
 from python_catalog import MAX_ROWS
@@ -262,8 +263,7 @@ def read_repository(database, credential, route, query, registry, root, overview
         if repo.action == "revision":
             candidates = _neighbors(db, repo, links.changeset(db, repo))
         elif repo.action == "annotate":
-            setting = db.execute("SELECT value FROM settings WHERE name='file_max_size_displayed'").fetchone()
-            size = int(setting[0]) * 1024 if setting else views.PREVIEW_BYTES
+            initial = file_preview.policy(db)
     if request.page and repo.action not in ("revisions", "changes"):
         raise InvalidProjectQuery
     ids, more, content = [], False, None
@@ -275,7 +275,7 @@ def read_repository(database, credential, route, query, registry, root, overview
         elif repo.action in ("entry", "raw"):
             content = git.blob(path)
         elif repo.action == "annotate":
-            content = git.annotate(path, min(size, views.PREVIEW_BYTES), views.PREVIEW_LINES)
+            content = git.annotate(path, initial)
         elif repo.action in ("statistics", "graph"):
             content = git.history_ids()
         elif repo.action in ("changes", "revisions"):
@@ -305,10 +305,13 @@ def read_repository(database, credential, route, query, registry, root, overview
             raise ProjectUnavailable
         if session and not (request.graph or request.patch or repo.action == "raw"):
             navigation = session.workspace_nav() + _switcher(db, repo, mapping, route["key"])
+        policy = file_preview.policy(db) if repo.action in ("entry", "annotate", "diff") and not request.patch else None
         messages = _messages(db, repo.id, ids)
         if repo.action == "revision":
             content = _detail(db, caller, repo, route["key"], content, issues, writable, session)
         elif repo.action == "annotate":
+            if policy != initial:
+                raise ProjectUnavailable
             _check_annotations(db, repo.id, content)
         elif repo.action in ("statistics", "graph"):
             content = statistics(db, repo, content)
@@ -324,7 +327,7 @@ def read_repository(database, credential, route, query, registry, root, overview
     if request.graph:
         document = WikiDocument(json.dumps(content[request.graph]).encode(), "json", None)
     else:
-        document = _render(route, repo, request, content, messages, ids, more, overview, navigation)
+        document = _render(route, repo, request, content, messages, ids, more, overview, navigation, policy)
     return document.content, document.headers()
 
 
@@ -370,7 +373,7 @@ def _directory(entries, path, revision):
     return "".join(rows) or '<div class="row">Empty directory</div>'
 
 
-def _render(route, repo, request, content, messages, ids, more, overview, navigation):
+def _render(route, repo, request, content, messages, ids, more, overview, navigation, policy):
     path, page = request.path, request.page or 1
     more = more and page < LAST_PAGE
     project = "/projects/" + route["key"]
@@ -410,10 +413,10 @@ def _render(route, repo, request, content, messages, ids, more, overview, naviga
     if repo.action in ("browse", "show"):
         parts.append(_directory(content, path, revision))
     elif repo.action == "entry":
-        parts.append(views.preview(content))
+        parts.append(views.preview(content, policy))
     elif repo.action == "diff":
         parts.append(views.diff_actions(revision, request))
-        parts.append(views.preview(content, request.mode))
+        parts.append(views.preview(content, policy, request.mode))
     elif repo.action == "annotate":
         parts.append(views.annotations(content, base, repo.history, valid_path))
     elif repo.action == "statistics":

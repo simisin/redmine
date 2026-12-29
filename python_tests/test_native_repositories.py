@@ -511,6 +511,45 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         await self.get("/1/annotate", expected=404)
         await self.get("/1/annotate/src", expected=404)
 
+    async def test_repository_display_settings_preserve_original_bytes(self):
+        raw = "先頭\n<日本語>\n".encode("cp932")
+        (self.work / "original").write_bytes(raw)
+        git("commit", "-am", "Legacy", cwd=self.work)
+        git("push", "origin", "main", cwd=self.work)
+        latest = git("rev-parse", "HEAD", cwd=self.work)
+        with self.db:
+            self.insert(latest, "Legacy")
+            self.db.execute("UPDATE repositories SET git_host_checkpoint_sha=?", (latest,))
+            self.db.execute("INSERT INTO settings VALUES('repositories_encodings','UTF-8, Windows-31J')")
+        for action in ("entry", "annotate", "diff"):
+            response = await self.get(f"/1/{action}/original")
+            self.assertIn("先頭", response.text)
+            self.assertIn("&lt;日本語&gt;", response.text)
+        patch_file = await self.get("/1/diff.diff/original")
+        self.assertIn("+<日本語>".encode("cp932"), patch_file.content)
+        self.db.executescript("""
+            INSERT INTO settings VALUES('file_max_size_displayed','0'),('diff_max_lines_displayed','2');
+        """)
+        self.assertIn("Preview unavailable", (await self.get("/1/entry/original")).text)
+        self.assertIn("No annotation", (await self.get("/1/annotate/original")).text)
+        for style in ("inline", "sbs"):
+            response = await self.get("/1/diff/original?type=" + style)
+            self.assertIn("Diff truncated to 2 lines", response.text)
+            self.assertNotIn("先頭", response.text)
+        self.assertEqual(raw, (await self.get("/1/raw/original")).content)
+        self.assertEqual(patch_file.content, (await self.get("/1/diff.diff/original")).content)
+
+    async def test_annotation_rechecks_display_policy_after_git(self):
+        original = reader.Git.blob
+
+        def changed(instance, path):
+            data = original(instance, path)
+            self.db.executescript("INSERT INTO settings VALUES('file_max_size_displayed','0');")
+            return data
+
+        with patch.object(reader.Git, "blob", changed):
+            await self.get("/1/annotate/original", expected=403)
+
     async def test_annotation_tracks_renamed_source(self):
         name = "src/renamed file.txt"
         git("mv", "original", name, cwd=self.work)

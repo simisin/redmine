@@ -617,6 +617,11 @@ class PythonCore:
                     download = PREVIEW_PATH.fullmatch(scope["path"])
                     if download and not download["thumbnail"] and scope["method"] == "POST" and self.browser_attachment_mode != "off":
                         download = None
+                elif (not download and self.browser_attachment_mode != "off" and scope["method"] in ("GET", "HEAD")
+                      and not any(k.lower() in (b"authorization", b"x-redmine-api-key") for k, _ in scope["headers"])):
+                    preview = PREVIEW_PATH.fullmatch(scope["path"])
+                    if preview and not preview["thumbnail"]:
+                        download = preview
             if not download:
                 return await self._http(scope, receive, send)
             if self.downloads.locked():

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from html import escape
 
+import python_core_site_attachments as attachments
 import python_core_site_display as display
 import python_core_site_projects as project_prefs
 import python_core_site_timelog as time_prefs
@@ -26,7 +27,8 @@ from python_news_detail_xml_route import _text as bounded_text
 SETTINGS_LIMIT = MAX_TEXT * 6 + 32 * 1024
 EDIT = "/settings/edit"
 TABS = {"general": "General settings", "display": "Display settings", "projects": "Project settings",
-        "users": "User settings", "timelog": "Time tracking settings"}
+        "users": "User settings", "timelog": "Time tracking settings", "attachments": "Attachment settings"}
+SCALAR = {"display": display, "attachments": attachments}
 STRUCTURED = {"projects": project_prefs, "users": user_prefs, "timelog": time_prefs}
 META = {"revision", "authenticity_token", "sudo_password"}
 SITE_PATHS = {"/admin", "/settings", EDIT}
@@ -82,19 +84,22 @@ def _index(projects, users, groups, roles, workflows, fields):
 
 def _current(db, uid, tab):
     editor = STRUCTURED.get(tab)
-    defaults = editor.DEFAULTS if editor else display.DEFAULTS if tab == "display" else DEFAULTS | ORIGIN
+    defaults = editor.DEFAULTS if editor else SCALAR[tab].DEFAULTS if tab in SCALAR else DEFAULTS | ORIGIN
+    nullable_names = editor.NULLABLE if editor else attachments.EXTENSIONS if tab == "attachments" else ()
     marks = ",".join("?" for _ in defaults)
     rows = db.execute(f"SELECT name,value,updated_on FROM settings WHERE name IN ({marks}) LIMIT ?",
                       (*defaults, len(defaults) + 1)).fetchall()
     stored = {}
     for name, value, updated in rows:
         # Server collations can match names differing in case or trailing spaces.
-        nullable = editor and name in editor.NULLABLE and value is None
+        nullable = value is None and name in nullable_names
         if name not in defaults or name in stored or not (nullable or isinstance(value, str) and len(value.encode()) <= MAX_TEXT):
             raise ValueError("Invalid or ambiguous site settings")
         stored[name] = (value, updated)
     values = defaults.copy()
     for name, (raw, _) in stored.items():
+        if tab == "attachments" and name in attachments.EXTENSIONS:
+            raw = attachments.normalize(raw)
         values[name] = editor.decode(name, raw) if editor else raw
     if tab == "general" and values["text_formatting"] == "none":
         values["text_formatting"] = ""
@@ -150,8 +155,8 @@ def _render(session, values, revision, writable, errors=(), *, tab, options):
     disabled = "" if writable else " disabled"
     if tab in STRUCTURED:
         parts.extend(STRUCTURED[tab].controls(values, options, disabled))
-    elif tab == "display":
-        parts.extend(display.controls(values, disabled))
+    elif tab in SCALAR:
+        parts.extend(SCALAR[tab].controls(values, disabled))
     else:
         parts.extend(_general_controls(values, disabled))
     if writable:
@@ -207,7 +212,7 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             raise InvalidProjectQuery
         if not editor:
             form = unique_fields(inputs)
-            defaults = display.DEFAULTS if tab == "display" else DEFAULTS
+            defaults = SCALAR[tab].DEFAULTS if tab in SCALAR else DEFAULTS
             if form.keys() != {f"settings[{k}]" for k in defaults}:
                 raise InvalidProjectQuery
     with session.snapshot(database, WriteOperation.BROWSER_GENERAL_SETTINGS if post else None) as (db, caller):
@@ -227,7 +232,7 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             if not editor.supported(current, options):
                 raise ValueError("Unsupported site defaults")
         else:
-            choices = display.CHOICES if tab == "display" else CHOICES
+            choices = SCALAR[tab].CHOICES if tab in SCALAR else CHOICES
             if any(current[k] not in allowed for k, (_, allowed) in choices.items()):
                 raise ValueError("Unsupported site setting")
         if not post:
@@ -236,7 +241,7 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             values, errors = editor.submitted(inputs, options)
         else:
             values = {key: form[f"settings[{key}]"] for key in defaults}
-            errors = display.validate(values) if tab == "display" else _validate(values)
+            errors = SCALAR[tab].validate(values) if tab in SCALAR else _validate(values)
         if errors:
             return _render(session, current | (values or {}), revision, True, errors, tab=tab, options=options)
         stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(" ")
