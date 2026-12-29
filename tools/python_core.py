@@ -22,6 +22,7 @@ from python_core_browser import (
     browser_wiki_request, workspace_session,
 )
 from python_core_browser_sessions import COOKIE, BrowserRedirect, LoginAttempts
+from python_core_pairing import pairing_methods, pairing_request
 from python_core_twofa import CONFIRM, VERIFY, Authenticator
 from python_core_welcome import welcome
 from python_core_personal_account import personal_account
@@ -247,9 +248,10 @@ class PythonCore:
         self.account_edits = account_write_mode == "api-key" and account_mode == "oauth+api-key"
         self.email_edits = self.account_edits and account_email_mode == "api-key"
         self.browser_attempts = LoginAttempts() if browser_mode == "local" else None
-        if browser_twofa_mode not in ("off", "totp") or browser_twofa_mode == "totp" and not self.browser_attempts:
+        if browser_twofa_mode not in ("off", "totp", "totp+manage") or browser_twofa_mode != "off" and not self.browser_attempts:
             raise ValueError("Two-factor authentication requires local browser authentication and TOTP")
-        self.authenticator = Authenticator() if browser_twofa_mode == "totp" else None
+        self.manage_factors = browser_twofa_mode == "totp+manage"
+        self.authenticator = Authenticator(manage=self.manage_factors) if browser_twofa_mode != "off" else None
         if browser_user_admin_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser user administration mode")
         if browser_user_admin_mode != "off" and self.browser_attempts is None:
@@ -780,7 +782,9 @@ class PythonCore:
         browser_page = personal and dashboard_enabled and not header_auth
         if path in (CONFIRM, VERIFY) and not self.authenticator:
             return await respond(404)
-        browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
+        factor_admin = self.manage_factors and self.browser_user_admin_mode == "edit"
+        factor_methods = pairing_methods(path, factor_admin) if self.manage_factors else None
+        browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route or factor_methods) and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
         home = self.browser_attempts is not None and path in ("/", "/robots.txt")
@@ -1028,6 +1032,8 @@ class PythonCore:
             allowed = agile_methods(agile, writable, browser=bool(browser_agile))
             if not allowed:
                 return await respond(404)
+        elif factor_methods:
+            allowed = factor_methods
         elif browser_account and path in (CONFIRM, VERIFY):
             allowed = ("GET", "HEAD") if path == CONFIRM else ("POST",)
         elif browser_account:
@@ -1423,6 +1429,7 @@ class PythonCore:
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
                             self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files, self.browser_search,
                             user_directory=use_users, imports=self.browser_imports, git_hosts=bool(self.git_pages),
+                            factor_admin=factor_admin,
                             attachment_mode=self.browser_attachment_mode, attachment_edits=self.browser_attachment_edits,
                         )
                     if home:
@@ -1654,6 +1661,12 @@ class PythonCore:
                             journal_edits=self.browser_journals, reaction_mode=self.browser_reaction_mode,
                         )
                         return await respond(status, content, extra)
+                    if factor_methods:
+                        result = await asyncio.to_thread(
+                            pairing_request, self.database, self.host, path, method, credential, headers, bytes(payload),
+                            self.browser_attempts, self.authenticator, factor_admin,
+                        )
+                        return await respond(*result)
                     if browser:
                         status, content, extra = await asyncio.to_thread(
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),

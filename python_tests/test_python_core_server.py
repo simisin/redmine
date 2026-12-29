@@ -341,6 +341,16 @@ class ServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.execute(server.SESSION_UPDATE)
 
+    def test_browser_pairing_grants_exclude_password_and_role_changes(self):
+        db = MagicMock()
+        writer = server.Writer(db, "mysql", True, WriteOperation.BROWSER_PAIRING, browser=True)
+        for column in ("twofa_scheme", "twofa_totp_key", "twofa_totp_last_used_at"):
+            writer.execute(f"UPDATE users SET {column}=? WHERE id=?", (None, 1))
+        for column in ("hashed_password", "salt", "admin", "auth_source_id"):
+            with self.assertRaises(ValueError):
+                writer.execute(f"UPDATE users SET {column}=? WHERE id=?", (None, 1))
+        self.assertEqual(3, db.cursor.call_count)
+
     def test_browser_twofa_grants_are_separate_from_password_login(self):
         db = MagicMock()
         sql = "UPDATE users SET twofa_totp_last_used_at=? WHERE id=?"

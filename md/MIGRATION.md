@@ -877,7 +877,7 @@ with REST disabled except for API key management. Header authentication
 remains independent. Enable [projects](#direct-browser-projects),
 [issues](#direct-browser-issues) and [time tracking](#direct-browser-time-tracking)
 separately. Existing TOTP accounts can use [registered authenticator sign-in](#registered-authenticator-sign-in).
-Keep external sign-in, enrollment and plugin traffic on Rails.
+Enable [authenticator management](#authenticator-management) separately. Keep external sign-in and plugin traffic on Rails.
 
 Run the server integration suite with `-i /direct_browser/` to check the
 account flow on each isolated database. To disable these pages, set both
@@ -1678,8 +1678,7 @@ invalidate existing interactive logins and recovery tokens, then issue a
 fresh session for this browser. The session limit is ten per user. Shorter
 site limits apply within a maximum 24-hour lifetime and 60-minute idle timeout.
 
-Use Rails for external authentication, two-factor enrollment and management,
-account recovery, account deletion, plugin traffic
+Use Rails for external authentication, account recovery, account deletion, plugin traffic
 and other session-based pages. Use Rails or the authorized API key flow below
 to edit another user's addresses. The [personal dashboard](#personal-dashboard)
 and [issue pages](#browser-issue-reads) have separate browser settings.
@@ -1693,7 +1692,7 @@ scheme. The default is `off`. Use the dependencies from
 `requirements-python-front-controller.txt`. Include the `BROWSER_TWOFA`
 writer grants, initialize the user notification queue and run the local
 user mail worker. Upgrade the worker before enabling this option.
-Accounts requiring enrollment and other schemes still need Rails.
+Sign-in alone does not enable enrollment. Other schemes still need Rails.
 
 Plain Base32 keys work directly. For encrypted keys, point
 `REDMINE_PYTHON_CORE_TWOFA_KEY_FILE` to an absolute private regular file
@@ -1716,6 +1715,38 @@ Keep the Python and Rails writers on separate database copies during
 validation. Use **Start over** to cancel an outstanding challenge.
 Sign out before disabling the option. Opening `/login` after disabling
 the option replaces an old factor cookie with a new sign-in form.
+
+#### Authenticator management
+
+Set `REDMINE_PYTHON_CORE_BROWSER_TWOFA_MODE=totp+manage` to include pairing,
+backup code replacement and removal for local TOTP users. Add the
+`BROWSER_PAIRING` grants and update the local mail worker first. Supply the
+private Rails key file described above. Only for installations that already
+store unencrypted secrets, explicitly set `REDMINE_PYTHON_CORE_TWOFA_STORAGE=plain`
+instead of providing a key file. This stores readable Base32 keys in the
+database and its backups. Keep the database and backups private.
+
+Open **My account** and select **Two-factor authentication**. When enrollment
+is required, a successful password check permits only a required password
+change and setup. The account cannot enter the workspace until verification
+succeeds. Optional setup requires password confirmation and ends the current
+session. Scan the locally generated QR code or enter the key manually.
+Complete verification within two minutes and three attempts. A new setup
+replaces any unfinished key. Cancel to erase it and return to sign-in.
+An expired proof cannot retrieve the unfinished key. Only the latest proof
+per account is accepted.
+
+To replace all ten backup codes or remove the authenticator, confirm with
+the current password and a fresh authenticator or backup code. Save the new
+codes immediately. Replacement invalidates the submitted form without extending
+the session. Codes are shown only in the creation response and stored
+in the standard Redmine token table. Enrollment and removal invalidate prior
+interactive logins and backup codes. Site, administrator and group requirements
+still apply on the next sign-in. Browser user administration in `edit` mode
+also lets an administrator reset another active local user's authenticator
+after confirming their own password. Pairing, removal and backup events enqueue
+security notices. Keep all authentication forms and responses out of logs.
+Revert to `totp` to stop management while retaining registered sign-in.
 
 ### My account
 

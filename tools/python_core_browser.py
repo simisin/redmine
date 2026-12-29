@@ -13,8 +13,9 @@ from python_core_agile import AGILE, agile_page
 from python_core_auth import Caller
 from python_core_browser_sessions import (
     COOKIE_PATTERN, BrowserRedirect, BrowserSession, check_token, cookie_header, csrf, end_session, local_user, new_session,
-    password_due, rotate_session, session_user, settings,
+    _stamp, enrollment_required, password_due, rotate_session, session_user, settings,
 )
+from python_core_pairing import ACTIVATE, SELECT
 from python_core_twofa import CONFIRM, VERIFY, challenge as start_challenge, pending
 from python_core_browser_relations import RELATION_FORM, relation_request
 from python_core_reactions import REACTION_FORM, reaction_request
@@ -247,11 +248,12 @@ def browser_response(result, *, workspace=None):
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
                       issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled, content_files,
                       search, *, user_directory=False, imports=frozenset(), attachment_mode="off",
-                      attachment_edits=frozenset(), git_hosts=False):
+                      attachment_edits=frozenset(), git_hosts=False, factor_admin=False):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
                           file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode,
                           wiki_admin_enabled, content_files, search, user_directory=user_directory, imports=imports,
-                          attachment_mode=attachment_mode, attachment_edits=attachment_edits, git_hosts=git_hosts)
+                          attachment_mode=attachment_mode, attachment_edits=attachment_edits, git_hosts=git_hosts,
+                          factor_admin=factor_admin)
 
 
 def browser_wiki_request(database, session, route, method, query, headers, body, language, thumbnails,
@@ -428,7 +430,22 @@ def browser_request(database, host, path, method, credential, headers, body, lan
         policy = settings(db)
         if path in (CONFIRM, VERIFY):
             return _verify_factor(db, host, secret, policy, now, fields, attempts, authenticator)
+        manage = bool(authenticator and authenticator.manage and policy.get("twofa", "1") != "0")
+        restricted = manage and secret.startswith((b"e.", b"q"))
         user = session_user(db, host, secret, policy, now)
+        if restricted and (path == "/my/password" or path == "/login" and not post):
+            proof = pending(db, host, secret, now, consume=False, enrollment=True)
+            if proof:
+                subject = local_user(db, policy, uid=proof["user_id"], enrolling=True)
+                if subject:
+                    if password_due(subject, policy, now):
+                        if not secret.startswith(b"e."):
+                            return _redirect("/login", b"")
+                        if path == "/login":
+                            return _redirect("/my/password")
+                        user = subject
+                    else:
+                        return _redirect(SELECT if secret.startswith(b"e.") else ACTIVATE + "/confirm")
         if path == "/login":
             if user:
                 return _redirect("/my/password" if password_due(user, policy, now) else "/my/account")
@@ -442,14 +459,16 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             login = fields["username"].strip()
             if not 1 <= len(login) <= 255:
                 raise InvalidProjectQuery
-            user = local_user(db, policy, login=login, allow_totp=authenticator is not None)
+            user = local_user(db, policy, login=login, allow_totp=authenticator is not None, enrolling=manage)
             status = attempts.verify(login, fields["password"], user)
             if status != 200:
                 message = "Try again later." if status == 429 else "Unable to sign in."
                 return _document(_form(path, csrf(secret, host, path), status=status, errors=[message]))
             if user["twofa_scheme"] == "totp":
-                stamp = now.replace(tzinfo=None, microsecond=0).isoformat(" ")
-                return _redirect(CONFIRM, start_challenge(db, host, user["id"], stamp))
+                return _redirect(CONFIRM, start_challenge(db, host, user["id"], _stamp(now)))
+            if manage and enrollment_required(db, policy, user):
+                target = "/my/password" if password_due(user, policy, now) else SELECT
+                return _redirect(target, start_challenge(db, host, user["id"], _stamp(now), stage="e"))
             return _finish_login(db, host, user, policy, now)
         if not user:
             return _redirect("/login", b"" if secret.startswith(b"s") else None)
@@ -493,7 +512,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
                                   user_admin=user_admin and bool(user["admin"]), group_admin=group_admin and bool(user["admin"]),
                                   role_admin=role_admin and bool(user["admin"]),
                                   workflow_admin=workflow_admin and bool(user["admin"]),
-                                  field_admin=field_admin and bool(user["admin"]))
+                                  field_admin=field_admin and bool(user["admin"]), factor_management=manage)
             return _account(db, user, fields, browser, language, host, now, dashboard_mode != "off")
         if not post:
             return _document(_form(path, token, due=due))
@@ -501,6 +520,8 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             failure = _change_password(db, user, fields, token, language, now)
             if failure:
                 return _document(failure)
+            if restricted:
+                return _redirect(SELECT, start_challenge(db, host, user["id"], _stamp(now), stage="e"))
             return _redirect("/my/account", new_session(db, host, user, now))
         document = _key(db, path, user["id"], fields["intent"], now)
         replacement = rotate_session(db, host, secret, user["id"]) if fields["intent"] == "reset" else None

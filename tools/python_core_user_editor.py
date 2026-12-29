@@ -101,6 +101,7 @@ class Editor:
     forced: bool
     show_memberships: bool = False
     show_emails: bool = False
+    reset_form: str = ""
 
 
 def _editor(db, caller, uid, old, address, groups, *, personal=False):
@@ -324,6 +325,7 @@ def _render(editor, messages=(), notify=False, session=None):
         parts.append('<button type="submit">Create</button>'
                      '<button type="submit" name="continue" value="1">Create and continue</button>')
     parts.append('<a href="/users">Cancel</a></div></form>')
+    parts.append(editor.reset_form)
     return page(parts, 422 if messages else 200)
 
 
@@ -444,6 +446,10 @@ def edit_user(path, route, method, credential, query, headers, body, host, langu
             editor.revision = assignment_revision(db, digest.hexdigest())
         editor.show_memberships = projects
         editor.show_emails = emails and address is not None
+        if session and session.factor_admin and uid and not editor.own:
+            from python_core_pairing import reset_form
+
+            editor.reset_form = reset_form(db, session, uid)
         if operation:
             return _save(db, caller, editor, old, address, method, submitted, language, session)
         generate = params.get("user[generate_password]", "0")
