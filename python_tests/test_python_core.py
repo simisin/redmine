@@ -21325,6 +21325,120 @@ Last & final' WHERE id=1;
             self.assertIsNone(user_mail.queue.claim(self.path)[1])
         self.assertNotIn(secret.encode(), self.path.read_bytes())
 
+    async def _browser_import(self, client, path, kind, csv, mapping, *, private=False):
+        headers = {"Origin": "https://redmine.example"}
+        page = await client.get(path + "/imports/new")
+        fields = self._admin_fields(page, "/imports")
+        fields["type"] = kind
+        if not private:
+            fields["project_id"] = "1"
+        files = {"file": ("rows.csv", csv, "text/csv")}
+        result = await client.post("/imports", data=fields, files=files)
+        self.assertEqual(403, result.status_code)
+        for token in ("", "wrong"):
+            result = await client.post("/imports", data=dict(fields, authenticity_token=token), files=files, headers=headers)
+            self.assertEqual(403, result.status_code)
+        result = await client.post("/imports", data=fields, files=files, headers=headers)
+        self.assertEqual(302, result.status_code)
+        base = result.headers["location"].removesuffix("/settings")
+        options = {"encoding": "UTF-8", "wrapper": '"', "separator": ";", "date_format": "%Y-%m-%d"}
+        for stage, params in (("settings", options), ("mapping", mapping)):
+            url = base + "/" + stage
+            form = await client.get(url)
+            self.assertEqual(200, form.status_code)
+            if private:
+                self.assertNotIn("worker@example.org", form.text)
+            prefix = "import_settings" + ("[mapping]" if stage == "mapping" else "")
+            data = {f"{prefix}[{k}]": v for k, v in params.items()}
+            data.update(revision=self._time_revision(form), next="1")
+            bad = await client.post(url, data=data | fields, headers=headers)
+            self.assertEqual(403, bad.status_code)
+            result = await self._browser_post(client, url, data, form=form)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(409, (await self._browser_post(client, url, data, form=form)).status_code)
+        return base
+
+    async def test_browser_import_issue_and_scope(self):
+        password, (_, key) = self._browser_editor_login()
+        self._issue_import_schema()
+        for kind in ("issue", "time", "user"):
+            with self.assertRaises(ValueError):
+                self._browser(**{f"browser_{kind}_import_mode": "import"})
+        modes = dict(browser_issue_mode="read", browser_issue_write_mode="create")
+        async with self._browser(**modes) as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get("/issues/imports/new")).status_code)
+        async with self._browser(**modes, browser_issue_import_mode="import") as client:
+            await self._sign_in(client, password)
+            self.assertIn("/issues/imports/new", (await client.get("/issues")).text)
+            self.assertEqual(403, (await client.get("/users/imports/new")).status_code)
+            base = await self._browser_import(client, "/issues", "IssueImport", b"Subject;Key\nCSV task;1\n",
+                                              {"subject": "0", "tracker": "value:1"})
+            url = base + "/run"
+            async with self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth+api-key") as api:
+                self.assertEqual(404, (await api.get(url, headers=key)).status_code)
+            form = await client.get(url)
+            params = dict(revision=self._time_revision(form), next="1")
+            self.db.executescript("UPDATE imports SET user_id=23;")
+            self.assertEqual(404, (await self._browser_post(client, url, params, form=form)).status_code)
+            self.db.executescript("UPDATE imports SET user_id=21;")
+            self.assertEqual(302, (await self._browser_post(client, url, params, form=form)).status_code)
+            self.assertIn("1 saved, 0 failed", (await client.get(base)).text)
+            self.assertEqual((21,), self.db.execute("SELECT author_id FROM issues WHERE subject='CSV task'").fetchone())
+
+    async def test_browser_import_time_rechecks_permissions(self):
+        password, _ = self._browser_time_login()
+        self._import_schema()
+        async with self._browser(browser_time_mode="edit", browser_time_import_mode="import") as client:
+            await self._sign_in(client, password)
+            self.assertIn("/time_entries/imports/new", (await client.get("/time_entries")).text)
+            base = await self._browser_import(client, "/time_entries", "TimeEntryImport", b"Date;Hours\n2025-01-05;1:30\n",
+                                              {"spent_on": "0", "hours": "1", "activity": "value:2"})
+            url = base + "/run"
+            form = await client.get(url)
+            params = dict(revision=self._time_revision(form), next="1")
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,'import_time_entries','other');")
+            self.assertEqual(403, (await self._browser_post(client, url, params, form=form)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM import_items").fetchone())
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :import_time_entries\n' WHERE id=9;")
+            self.assertEqual(302, (await self._browser_post(client, url, params, form=form)).status_code)
+            self.assertIn("1 saved, 0 failed", (await client.get(base)).text)
+
+    async def test_browser_import_users_password_privacy_and_cancel(self):
+        password, _ = self._browser_user_admin()
+        modes = dict(browser_user_admin_mode="edit", browser_user_import_mode="import")
+        with self.assertRaises(ValueError):
+            self._browser(**modes)
+        async with self._browser(**modes, user_import_key=self.import_key) as client:
+            await self._sign_in(client, password)
+            self.assertIn("/users/imports/new", (await client.get("/users")).text)
+            data = b"Login;First;Last;Mail\ncsvworker;CSV;Worker;worker@example.org\n"
+            mapping = dict(login="0", firstname="1", lastname="2", mail="3")
+            base = await self._browser_import(client, "/users", "UserImport", data, mapping, private=True)
+            stored = json.loads(self.db.execute("SELECT settings FROM imports").fetchone()[0])
+            self.assertNotIn(b"csvworker", base64.b64decode(stored["data"]))
+            url = base + "/run"
+            form = await client.get(url)
+            self.assertNotIn("worker@example.org", form.text)
+            self.assertIn('name="sudo_password"', form.text)
+            params = dict(revision=self._time_revision(form), next="1")
+            for value in ("", "wrong"):
+                denied = await self._browser_post(client, url, dict(params, sudo_password=value), form=form)
+                self.assertEqual(403, denied.status_code)
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM import_items").fetchone())
+            result = await self._browser_post(client, url, dict(params, sudo_password=password), form=form)
+            self.assertEqual(302, result.status_code)
+            self.assertIn("1 saved, 0 failed", (await client.get(base)).text)
+            base = await self._browser_import(client, "/users", "UserImport", data, mapping, private=True)
+            url = base + "/run"
+            form = await client.get(url)
+            params = dict(revision=self._time_revision(form), cancel="1")
+            self.assertEqual(400, (await self._browser_post(client, url, dict(params, next="1"), form=form)).status_code)
+            self.assertEqual(302, (await self._browser_post(client, url, params, form=form)).status_code)
+            self.assertIn("Import cancelled", (await client.get(base)).text)
+            for settings, in self.db.execute("SELECT settings FROM imports"):
+                self.assertNotIn("data", json.loads(settings))
+
     def _user_import_client(self, mode="oauth+api-key", index="oauth+api-key"):
         return self._account_client(user_import_mode=mode, user_index_mode=index, user_import_key=self.import_key)
 

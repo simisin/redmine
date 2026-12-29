@@ -167,6 +167,8 @@ class PythonCore:
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_search_mode: str = "off",
+                 browser_issue_import_mode: str = "off", browser_time_import_mode: str = "off",
+                 browser_user_import_mode: str = "off",
                  browser_user_email_mode: str = "off",
                  browser_user_admin_mode: str = "off", browser_user_delete_mode: str = "off",
                  browser_field_admin_mode: str = "off", browser_field_delete_mode: str = "off",
@@ -494,7 +496,17 @@ class PythonCore:
         self.user_delete_mode = user_delete_mode
         self.user_bulk_mode = user_bulk_mode
         self.user_import_mode = user_import_mode
-        self.user_import_cipher = load_cipher(user_import_key) if user_import_mode != "off" else None
+        import_options = {
+            "issues": (browser_issue_import_mode, "create" in self.browser_writes),
+            "time": (browser_time_import_mode, browser_time_mode in ("edit", "edit+files")),
+            "users": (browser_user_import_mode, browser_user_admin_mode == "edit"),
+        }
+        for kind, (mode, writable) in import_options.items():
+            if mode not in ("off", "import") or mode == "import" and not writable:
+                raise ValueError(f"Invalid browser import mode or missing write access for {kind}")
+        self.browser_imports = frozenset(key for key, (mode, _) in import_options.items() if mode == "import")
+        import_users = user_import_mode != "off" or "users" in self.browser_imports
+        self.user_import_cipher = load_cipher(user_import_key) if import_users else None
         self.custom_field_mode = custom_field_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
@@ -722,7 +734,9 @@ class PythonCore:
         use_time_session = not header_auth and self.browser_time_mode != "off"
         time_page = TIME_FORM.fullmatch(path) if use_time_session or self.time_entry_mode != "off" else None
         imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
-        wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
+        use_imports = not header_auth and bool(self.browser_imports)
+        wizard = IMPORT_PATH.fullmatch(path) if use_imports or any(mode != "off" for mode in imports) else None
+        browser_import = use_imports and wizard is not None
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         browser_page = personal and dashboard_enabled and not header_auth
@@ -827,7 +841,7 @@ class PythonCore:
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_deletion or browser_settings or browser_members or browser_roadmap
                           or browser_files or browser_content or content_reaction or browser_users or browser_groups
-                          or browser_roles or browser_workflows or browser_fields)
+                          or browser_roles or browser_workflows or browser_fields or browser_import)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -1136,7 +1150,9 @@ class PythonCore:
         if not streaming:
             try:
                 async with asyncio.timeout(5):
-                    for _ in range(16):
+                    # Multipart clients can send four events per field plus the closing boundary and EOF.
+                    events = 20 if browser_import and path == "/imports" else 16
+                    for _ in range(events):
                         event = await receive()
                         if event["type"] == "http.disconnect":
                             return
@@ -1345,7 +1361,7 @@ class PythonCore:
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
                             self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files, self.browser_search,
-                            user_directory=use_users,
+                            user_directory=use_users, imports=self.browser_imports,
                         )
                     if home:
                         result = await asyncio.to_thread(
@@ -1425,6 +1441,16 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(*browser_response(result))
+                    if browser_import:
+                        result = await asyncio.to_thread(
+                            import_page, self.database, wizard, method, None, raw_query, headers, bytes(payload),
+                            host=self.host, language=language, session=session, attempts=self.browser_attempts,
+                            issues="issues" in session.imports, time="time" in session.imports,
+                            users="users" in session.imports, cipher=self.user_import_cipher,
+                            relations=self.browser_relation_mode == "edit",
+                            versions=self.browser_roadmap_mode == "edit", categories=self.browser_roadmap_mode == "edit",
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if browser_fields:
                         if field_page["project"]:
                             mode = self.browser_project_activity_mode
@@ -1471,7 +1497,8 @@ class PythonCore:
                         result = await asyncio.to_thread(
                             user_admin, self.database, user_page, method, None, raw_query, headers, bytes(payload),
                             host=self.host, language=language, status=edit, remove=self.browser_user_delete_mode != "off",
-                            imports=False, files=storage, writable=edit, groups=self.browser_group_admin_mode == "edit",
+                            imports="users" in session.imports, files=storage, writable=edit,
+                            groups=self.browser_group_admin_mode == "edit",
                             directory=use_groups, projects=use_members, grants=self.browser_membership_mode == "edit",
                             emails=self.browser_user_emails, session=session, attempts=self.browser_attempts,
                             issues=self.browser_issues,
@@ -2058,6 +2085,9 @@ def create_app() -> PythonCore:
         browser_role_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ROLE_DELETE_MODE", "off"),
         browser_group_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GROUP_ADMIN_MODE", "off"),
         browser_group_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GROUP_DELETE_MODE", "off"),
+        browser_issue_import_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_IMPORT_MODE", "off"),
+        browser_time_import_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_IMPORT_MODE", "off"),
+        browser_user_import_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_USER_IMPORT_MODE", "off"),
         browser_user_email_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_USER_EMAIL_MODE", "off"),
         browser_user_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_USER_ADMIN_MODE", "off"),
         browser_user_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_USER_DELETE_MODE", "off"),

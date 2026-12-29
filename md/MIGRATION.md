@@ -834,7 +834,8 @@ uncertain delivery automatically. Treat the queue as private account data.
 On these server copies, `USER_INDEX_MODE` now also enables the administrator
 directory at `/users` and CSV export at `/users.csv`. Restrict access to
 trusted HTTPS clients that supply the same authorized credential on each
-request. Keep browser sessions on Rails. See [direct CSV imports](#direct-csv-imports) for user uploads.
+request. For local sessions, configure [browser accounts](#direct-browser-accounts)
+and [direct CSV imports](#direct-csv-imports) separately.
 
 - For [account forms](#administrator-user-forms), add `USER_WRITE_MODE` and
   the `CREATE_USER_FORM` and `UPDATE_USER_FORM` grants. These operations
@@ -1220,7 +1221,7 @@ table. Start with empty queues and a distinct bound root per database.
 
 On an exclusive, plugin-free PostgreSQL or MySQL copy, configure the
 [dedicated writer](#direct-project-and-issue-writes) and the server queues.
-Use the same HTTPS header credential throughout the import. Preserve the
+For header clients, use the same HTTPS credential throughout. Preserve the
 original Origin on each POST. The switches below use the
 `REDMINE_PYTHON_CORE_` prefix. Grant `STAGE_IMPORT` and the applicable
 batch operations, including PostgreSQL sequence usage for inserted rows.
@@ -1231,12 +1232,29 @@ batch operations, including PostgreSQL sequence usage for inserted rows.
 | [Time entries](#time-feeds-and-csv-imports) at `/time_entries/imports/new` | `TIME_ENTRY_MODE` and `TIME_ENTRY_WRITE_MODE` | `RUN_TIME_IMPORT` |
 | [Users](#user-csv-imports) at `/users/imports/new` | `USER_INDEX_MODE` and `USER_IMPORT_MODE` | `RUN_USER_IMPORT` |
 
-Issue links and automatic category or version creation also require
+For header clients, issue links and automatic category or version creation require
 `RELATION_WRITE_MODE`, `CATEGORY_WRITE_MODE` or `VERSION_WRITE_MODE`
 respectively and the corresponding project permissions. User imports
 require an active administrator and a private [encryption key](#user-csv-imports).
 Use the [server mail worker](#direct-user-administration) for queued
 account notices. Do not run the SQLite queue initializer on server databases.
+
+For [local sign-in](#direct-browser-accounts) on a plugin-free copy, enable
+only the required browser imports. Each defaults to `off`. These settings
+work with REST disabled and use the same prefix and batch operations.
+
+| Set to `import` | Required browser access |
+| --- | --- |
+| `BROWSER_ISSUE_IMPORT_MODE` | Issue reads and `BROWSER_ISSUE_WRITE_MODE=create` or `create+update` |
+| `BROWSER_TIME_IMPORT_MODE` | `BROWSER_TIME_MODE=edit` or `edit+files` |
+| `BROWSER_USER_IMPORT_MODE` | `BROWSER_USER_ADMIN_MODE=edit` and the private user import key |
+
+Issue relations require `BROWSER_RELATION_MODE=edit`. Creating categories or
+versions requires `BROWSER_ROADMAP_MODE=edit`. Project permissions still apply.
+Submit the original same-origin forms, including their hidden tokens. Each
+user batch requires the current administrator password. Resume through the
+same channel (local session or header client) as the upload. A new upload
+replaces the owner's unfinished upload of that type across both channels.
 
 Upload a CSV with headers, verify the format and mapping, then confirm up
 to five rows at a time. A failed issue row rolls back its new category and
@@ -1250,7 +1268,7 @@ store reversible Base64 data in `imports.settings`. User uploads are encrypted.
 Completing, cancelling or replacing an upload removes the staged data from
 the current record. Previously committed rows remain. Finish or cancel
 imports before switching back to Rails or rotating the key. Run the
-server suite with `-i /direct_CSV_imports/` on each adapter to verify
+server suite with `-i /direct_.*CSV_imports/` on each adapter to verify
 authorization, recovery, row errors and persisted data.
 
 ## Direct browser time tracking
@@ -3169,7 +3187,7 @@ Finish pending standalone project deletions owned by the user first. User custom
 
 ### User CSV imports
 
-Only active administrators can use `/users/imports/new`. For OAuth, grant the `admin` scope. Enable both `REDMINE_PYTHON_CORE_USER_INDEX_MODE` and `REDMINE_PYTHON_CORE_USER_IMPORT_MODE` for the same credential (`oauth` or `oauth+api-key`). User imports default to off. Install the Python front controller requirements. For PostgreSQL or MySQL, follow the [direct CSV setup](#direct-csv-imports). Only on a private standalone SQLite copy, initialize the notification table as follows.
+Only active administrators can use `/users/imports/new`. For OAuth, grant the `admin` scope. For header clients, enable both `REDMINE_PYTHON_CORE_USER_INDEX_MODE` and `REDMINE_PYTHON_CORE_USER_IMPORT_MODE` for the same credential (`oauth` or `oauth+api-key`). User imports default to off. Install the Python front controller requirements. For PostgreSQL or MySQL, follow the [direct CSV setup](#direct-csv-imports). Only on a private standalone SQLite copy, initialize the notification table as follows.
 
 ```sh
 python3 tools/python_core_user_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"
