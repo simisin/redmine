@@ -1613,6 +1613,7 @@ class PythonCore:
                             site_admin, self.database, path, method, raw_query, headers, bytes(payload), session,
                             self.browser_attempts, writable=self.browser_site_admin_mode == "edit", projects=use_management,
                             users=use_users, groups=use_groups, roles=use_roles, workflows=use_workflows, fields=use_fields,
+                            authenticator=self.authenticator,
                         )
                         return await respond(*browser_response(result, workspace=session))
                     if browser_users:

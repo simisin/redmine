@@ -362,6 +362,32 @@ class ServerTest(unittest.TestCase):
             session.execute("UPDATE settings SET value=? WHERE name=?", ("Site", "app_title"))
         self.assertEqual(2, db.cursor.call_count)
 
+    def test_site_admin_security_settings_keep_factor_removal_separate(self):
+        config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
+        for op in (WriteOperation.BROWSER_SECURITY_SETTINGS, WriteOperation.BROWSER_DISABLE_TWOFA):
+            with patch.object(server, "_open") as connect:
+                with self.assertRaisesRegex(ValueError, "local browser"):
+                    with server.server_snapshot(config, False, op):
+                        self.fail("Unexpected REST access")
+                connect.assert_not_called()
+            db = MagicMock()
+            writer = server.Writer(db, "mysql", False, op, browser=True)
+            writer.execute("UPDATE settings SET value=? WHERE name=?", ("1", "login_required"))
+            writer.execute("INSERT INTO python_user_notifications(kind) VALUES(?)", ("settings",))
+            for query in ("INSERT INTO tokens(value) VALUES(?)", "UPDATE users SET admin=TRUE WHERE id=?",
+                          "DELETE FROM settings WHERE name=?"):
+                with self.assertRaises(ValueError):
+                    writer.execute(query, (1,))
+            for query in ("UPDATE users SET twofa_scheme=NULL WHERE id=?", "DELETE FROM tokens WHERE user_id=?"):
+                if op is WriteOperation.BROWSER_DISABLE_TWOFA:
+                    writer.execute(query, (1,))
+                else:
+                    with self.assertRaises(ValueError):
+                        writer.execute(query, (1,))
+        general = server.Writer(MagicMock(), "mysql", False, WriteOperation.BROWSER_GENERAL_SETTINGS, browser=True)
+        with self.assertRaises(ValueError):
+            general.execute("INSERT INTO python_user_notifications(kind) VALUES(?)", ("settings",))
+
     def test_browser_self_delete_grants_only_add_factor_replay_protection(self):
         db = MagicMock()
         writer = server.Writer(db, "mysql", True, WriteOperation.BROWSER_SELF_DELETE, browser=True)

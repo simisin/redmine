@@ -866,6 +866,14 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "settings", "value"),
         (sqlite3.SQLITE_UPDATE, "settings", "updated_on"),
     }
+    BROWSER_SECURITY_SETTINGS = BROWSER_GENERAL_SETTINGS | {
+        (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+    }
+    BROWSER_DISABLE_TWOFA = BROWSER_SECURITY_SETTINGS | {
+        (sqlite3.SQLITE_DELETE, "tokens", None),
+        *((sqlite3.SQLITE_UPDATE, "users", column)
+          for column in ("twofa_totp_key", "twofa_totp_last_used_at", "twofa_scheme", "updated_on")),
+    }
     BROWSER_TOKENS = BROWSER_SESSION | {
         (sqlite3.SQLITE_INSERT, "tokens", None),
         (sqlite3.SQLITE_DELETE, "tokens", None),
@@ -1042,7 +1050,8 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
               local: bool = False, git_worker: str | None = None,
               project_worker: bool = False) -> Iterator[sqlite3.Connection]:
     worker = git_worker is not None
-    if operation is WriteOperation.BROWSER_GENERAL_SETTINGS and not local:
+    if not local and operation in (WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
+                                   WriteOperation.BROWSER_DISABLE_TWOFA):
         raise ValueError("Site settings require a local browser")
     if project_worker and (worker or local or anonymous or delivery or record_token_use or operation not in (
             WriteOperation.SCHEDULE_PROJECT, WriteOperation.DELETE_PROJECT, WriteOperation.DELIVER_PROJECT)):
@@ -1191,7 +1200,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                          WriteOperation.BROWSER_PASSWORD, WriteOperation.BROWSER_REGISTER,
                          WriteOperation.BROWSER_ACTIVATE, WriteOperation.BROWSER_SEND_LINK,
                          WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_DASHBOARD,
-                         WriteOperation.BROWSER_GENERAL_SETTINGS,
+                         WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
+                         WriteOperation.BROWSER_DISABLE_TWOFA,
                          WriteOperation.BROWSER_ADD_EMAIL,
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")

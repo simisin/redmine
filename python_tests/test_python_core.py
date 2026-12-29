@@ -20918,6 +20918,7 @@ Last & final' WHERE id=1;
         password, key = self._browser_user_admin()
         self.db.executescript("""
             ALTER TABLE settings ADD COLUMN updated_on TEXT;
+            ALTER TABLE users ADD COLUMN twofa_totp_key TEXT;
             DELETE FROM settings WHERE name IN ('app_title','host_name','protocol','welcome_text');
             INSERT INTO settings(name,value) VALUES('app_title','Original'),('host_name','redmine.example'),
                 ('protocol','https'),('sys_api_key','private-setting');
@@ -20964,11 +20965,191 @@ Last & final' WHERE id=1;
                 self.assertEqual((200, b""), (head.status_code, head.content))
             self.assertIn("https://redmine.example", response.text)
             self.assertIn('value="Original"', response.text)
-            self.assertEqual(400, (await client.get("/settings?tab=authentication")).status_code)
+            self.assertEqual(400, (await client.get("/settings?tab=unknown")).status_code)
+            for tab in ("authentication", "integrations"):
+                review = await client.get("/settings?tab=" + tab)
+                self.assertEqual(200, review.status_code)
+                self.assertNotIn("<form", review.text)
+                self.assertIn("<fieldset disabled>", review.text)
+                self.assertNotIn("private-setting", review.text)
             self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
             for path in ("/admin", "/settings", "/settings/edit"):
                 self.assertEqual(403, (await client.get(path)).status_code)
             self.assertNotIn('href="/admin"', (await client.get("/my/account")).text)
+
+    def _auth_settings(self, page, password):
+        values = dict(login_required="1", autologin="7", self_registration="0", show_custom_fields_on_registration="0",
+                      password_min_length="12", password_max_age="0", lost_password="0", twofa="1",
+                      session_lifetime="240", session_timeout="60")
+        return (self._admin_fields(page, "/settings/edit?tab=authentication") | {"sudo_password": password}
+                | {f"settings[{k}]": v for k, v in values.items()}
+                | {"settings[password_required_char_classes][]": ["", "uppercase", "digits"]})
+
+    async def test_site_admin_authentication_policy_and_delivery(self):
+        password, _ = self._site_admin_credentials()
+        self.db.executescript("""
+            DELETE FROM settings WHERE name IN ('twofa','login_required');
+            UPDATE users SET admin=1 WHERE id=23;
+            UPDATE email_addresses SET notify=0 WHERE is_default=0;
+        """)
+        path = "/settings/edit?tab=authentication"
+        headers = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit", browser_registration_mode="local") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            data = self._auth_settings(page, password)
+            login = page.text.split('name="settings[login_required]"')[1].split("</select>")[0]
+            self.assertIn('value="1" selected', login)
+            classes = "settings[password_required_char_classes][]"
+            for key, value, status in (("settings[twofa]", "2", 422), ("settings[twofa]", "3", 422),
+                                       ("settings[password_min_length]", "1025", 422),
+                                       ("settings[password_min_length]", "0", 422),
+                                       ("settings[session_lifetime]", "1", 400), ("settings[autologin]", "2", 400),
+                                       (classes, ["", "digits", "digits"], 400), (classes, ["", "unknown"], 400),
+                                       ("settings[login_required]", ["0", "1"], 400),
+                                       ("settings[rest_api_enabled]", "1", 400), ("settings[twofa]", "4", 400)):
+                result = await client.post(path, data=data | {key: value}, headers=headers)
+                self.assertEqual(status, result.status_code, key)
+                self.assertNotIn(password, result.text)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_user_notifications").fetchone())
+            self.assertEqual(302, (await client.post(path, data=data, headers=headers)).status_code)
+            self.assertEqual(409, (await client.post(path, data=data, headers=headers)).status_code)
+            stored = dict(self.db.execute("SELECT name,value FROM settings"))
+            self.assertNotIn("login_required", stored)
+            self.assertEqual("---\n- uppercase\n- digits\n", stored["password_required_char_classes"])
+            self.assertEqual("12", stored["password_min_length"])
+            self.assertEqual("7", stored["autologin"])
+            review = await client.get(path)
+            data.update(self._admin_fields(review, path))
+            data[classes] = ["", "digits", "uppercase"]
+            self.assertEqual(302, (await client.post(path, data=data, headers=headers)).status_code)
+            notices = self.db.execute("SELECT user_id,event_address FROM python_user_notifications ORDER BY user_id").fetchall()
+            self.assertEqual([21, 23], [uid for uid, _ in notices])
+            self.assertEqual(["lost_password", "password_min_length", "password_required_char_classes",
+                              "self_registration", "session_lifetime", "session_timeout"], json.loads(notices[0][1]))
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=23;")
+            mails = [user_mail.local_queue.claim(self.path)[1] for _ in notices]
+            self.assertEqual(1, mails.count(None))
+            message = next(m for m in mails if m)
+            self.assertEqual("Test@example.test", message["To"])
+            self.assertEqual("https://redmine.example/settings", message["X-Redmine-Url"])
+            body = message.get_body(preferencelist=("plain",)).get_content()
+            self.assertIn("Minimum password length", body)
+            self.assertNotIn(password, body)
+            self.assertNotIn("uppercase", body)
+            self.assertNotIn("private-setting", body)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post(path, data=data, headers=headers)).status_code)
+            client.cookies.clear()
+            login_page = await client.get("/login")
+            self.assertNotIn("/account/register", login_page.text)
+            self.assertNotIn("/account/lost_password", login_page.text)
+
+    async def test_site_admin_integrations_toggle_api_and_atomic_notice(self):
+        password, _ = self._site_admin_credentials()
+        path = "/settings/edit?tab=integrations"
+        headers = {"Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='login_required';
+            DELETE FROM settings WHERE name IN ('webhooks_enabled','jsonp_enabled');
+            UPDATE email_addresses SET notify=0 WHERE is_default=0;
+        """)
+        async with self._browser(browser_site_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            data = self._admin_fields(await client.get(path), path) | {"sudo_password": password,
+                    "settings[rest_api_enabled]": "1", "settings[webhooks_enabled]": "1", "settings[jsonp_enabled]": "1"}
+            self.assertEqual(403, (await self.client.get("/projects.json")).status_code)
+            invalid = data | {"settings[webhooks_enabled]": "yes"}
+            self.assertEqual(400, (await client.post(path, data=invalid, headers=headers)).status_code)
+            self.db.executescript("ALTER TABLE python_user_notifications RENAME TO unavailable;")
+            self.assertEqual(503, (await client.post(path, data=data, headers=headers)).status_code)
+            self.assertEqual(403, (await self.client.get("/projects.json")).status_code)
+            self.db.executescript("ALTER TABLE unavailable RENAME TO python_user_notifications;")
+            result = await client.post(path, data=data, headers=headers)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/settings?tab=integrations", result.headers["location"])
+            self.assertEqual(200, (await self.client.get("/projects.json")).status_code)
+            self.assertEqual(400, (await self.client.get("/projects.json?callback=example")).status_code)
+            self.assertEqual(409, (await client.post(path, data=data, headers=headers)).status_code)
+            event = self.db.execute("SELECT event_address FROM python_user_notifications WHERE kind='settings'").fetchone()
+            self.assertEqual(["jsonp_enabled", "rest_api_enabled", "webhooks_enabled"], json.loads(event[0]))
+            self.db.executescript("UPDATE python_user_notifications SET event_address='[\"sys_api_key\"]';")
+            self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
+            data.update(self._admin_fields(await client.get(path), path))
+            data["settings[rest_api_enabled]"] = "0"
+            self.assertEqual(302, (await client.post(path, data=data, headers=headers)).status_code)
+            self.assertEqual(403, (await self.client.get("/projects.json")).status_code)
+            self.db.executescript("UPDATE email_addresses SET address='changed@example.test' WHERE user_id=21;")
+            self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
+
+    async def test_site_admin_authentication_optional_policy_reactivates_group_requirements(self):
+        password, _ = self._site_admin_credentials()
+        self.db.executescript("""
+            DELETE FROM settings WHERE name='twofa';
+            INSERT INTO settings(name,value) VALUES('twofa','0');
+            UPDATE users SET twofa_required=1 WHERE id=40;
+            INSERT INTO groups_users VALUES(40,21);
+        """)
+        path = "/settings/edit?tab=authentication"
+        for manage in (False, True):
+            browser = self._pairing_client if manage else self._browser
+            async with browser(browser_site_admin_mode="edit") as client:
+                await self._sign_in(client, password)
+                data = self._auth_settings(await client.get(path), password)
+                result = await client.post(path, data=data, headers={"Origin": "https://redmine.example"})
+                self.assertEqual(302 if manage else 422, result.status_code)
+                if manage:
+                    client.cookies.clear()
+                    result = await self._browser_post(client, "/login", {"username": "test", "password": password})
+                    self.assertEqual("/my/twofa/select_scheme", result.headers["location"])
+                else:
+                    self.assertEqual(200, (await client.get("/my/account")).status_code)
+                    self.assertFalse(self.db.execute("SELECT 1 FROM python_user_notifications").fetchone())
+
+    async def test_site_admin_authentication_disable_rechecks_pairings_and_revokes_logins(self):
+        password, _ = self._site_admin_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN twofa_totp_last_used_at INTEGER;
+            DELETE FROM settings WHERE name='twofa';
+            INSERT INTO settings(name,value) VALUES('twofa','1');
+            UPDATE users SET twofa_scheme='totp' WHERE id IN (21,23);
+            INSERT INTO tokens(user_id,action,value) VALUES(23,'session','old'),(23,'twofa_backup_code','stale');
+        """)
+        initial, backup = secrets.token_hex(6), secrets.token_hex(6)
+        with self.db:
+            for uid in (21, 23):
+                seed = base64.b32encode(secrets.token_bytes(20)).decode()
+                self.db.execute("UPDATE users SET twofa_totp_key=? WHERE id=?", (seed, uid))
+            self.db.executemany("INSERT INTO tokens(user_id,action,value) VALUES(21,'twofa_backup_code',?)",
+                                [(initial,), (backup,)])
+        path = "/settings/edit?tab=authentication"
+        headers = {"Origin": "https://redmine.example"}
+        async with self._pairing_client(browser_site_admin_mode="edit", browser_user_admin_mode="edit") as client:
+            login = await self._twofa_login(client, password)
+            result = await self._browser_post(client, "/account/twofa", dict(twofa_code=initial), form=login)
+            self.assertEqual("/my/account", result.headers["location"])
+            page = await client.get(path)
+            self.assertNotIn(seed, page.text)
+            data = self._auth_settings(page, password) | {"settings[twofa]": "0", "twofa_code": backup}
+            self.assertEqual(422, (await client.post(path, data=data, headers=headers)).status_code)
+            data["confirm_unpair"] = "1"
+            self.db.executescript("UPDATE users SET twofa_totp_key='changed' WHERE id=23;")
+            self.assertEqual(409, (await client.post(path, data=data, headers=headers)).status_code)
+            data.update(self._admin_fields(await client.get(path), path))
+            failed = await client.post(path, data=data | {"twofa_code": initial}, headers=headers)
+            self.assertEqual(422, failed.status_code)
+            self.assertNotIn(initial, failed.text)
+            self.db.executescript("ALTER TABLE python_user_notifications RENAME TO unavailable;")
+            self.assertEqual(503, (await client.post(path, data=data, headers=headers)).status_code)
+            self.db.executescript("ALTER TABLE unavailable RENAME TO python_user_notifications;")
+            self.assertEqual(2, self.db.execute("SELECT COUNT(*) FROM users WHERE twofa_scheme='totp'").fetchone()[0])
+            result = await client.post(path, data=data, headers=headers)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/login", result.headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM users WHERE twofa_scheme IS NOT NULL OR twofa_totp_key IS NOT NULL").fetchone())
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action IN ('session','twofa_backup_code')").fetchone())
+            self.assertTrue(self.db.execute("SELECT 1 FROM tokens WHERE action='api'").fetchone())
+            self.assertEqual("0", self.db.execute("SELECT value FROM settings WHERE name='twofa'").fetchone()[0])
 
     async def test_site_admin_attachment_settings_control_uploads_and_previews(self):
         password, (_, key) = self._browser_editor_login()

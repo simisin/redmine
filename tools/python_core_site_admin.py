@@ -7,17 +7,21 @@ from hashlib import sha256
 from html import escape
 
 import python_core_site_attachments as attachments
+import python_core_site_auth as authentication
 import python_core_site_display as display
+import python_core_site_integrations as integrations
 import python_core_site_issues as issue_prefs
 import python_core_site_projects as project_prefs
 import python_core_site_timelog as time_prefs
 import python_core_site_users as user_prefs
 from python_catalog import MAX_ROWS, WriteOperation
+from python_core_browser_sessions import BrowserRedirect
 from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters
 from python_core_time_html import _hidden
 from python_core_user_editor import STYLE, YES_NO, admin_confirmation, verify_admin
+from python_core_user_mail import enqueue_settings
 from python_core_welcome import DEFAULT_TEXT
 from python_core_wiki import MAX_TEXT
 from python_core_wiki_render import _start, theme_style
@@ -27,11 +31,14 @@ from python_news_detail_xml_route import _text as bounded_text
 # Browsers expand newlines to CRLF and percent-encode both bytes on submission.
 SETTINGS_LIMIT = MAX_TEXT * 6 + 32 * 1024
 EDIT = "/settings/edit"
-TABS = {"general": "General settings", "display": "Display settings", "projects": "Project settings",
+TABS = {"general": "General settings", "display": "Display settings",
+        "authentication": "Authentication settings", "integrations": "Integration settings", "projects": "Project settings",
         "users": "User settings", "issues": "Issue tracking settings",
         "timelog": "Time tracking settings", "attachments": "Attachment settings"}
-SCALAR = {"display": display, "attachments": attachments}
-STRUCTURED = {"projects": project_prefs, "users": user_prefs, "timelog": time_prefs, "issues": issue_prefs}
+SCALAR = {"display": display, "attachments": attachments, "integrations": integrations}
+STRUCTURED = {"projects": project_prefs, "users": user_prefs, "timelog": time_prefs, "issues": issue_prefs,
+              "authentication": authentication}
+SECURITY_TABS = {"authentication", "integrations"}
 META = {"revision", "authenticity_token", "sudo_password"}
 SITE_PATHS = {"/admin", "/settings", EDIT}
 DEFAULTS = {
@@ -196,11 +203,13 @@ def _validate(values):
 
 
 def site_admin(database, path, method, query, headers, body, session, attempts, *, writable, projects, users,
-               groups, roles, workflows, fields):
+               groups, roles, workflows, fields, authenticator):
     post = method == "POST"
     params = query_parameters(query, {"tab"} if path != "/admin" else set())
     tab = params.get("tab", "general")
     editor = STRUCTURED.get(tab)
+    operation = None
+    proof = {}
     if tab not in TABS:
         raise InvalidProjectQuery
     if post:
@@ -210,6 +219,15 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
         pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=1024)
         meta = unique_fields([(k, v) for k, v in pairs if k in META])
         inputs = [(k, v) for k, v in pairs if k not in META]
+        operation = WriteOperation.BROWSER_GENERAL_SETTINGS
+        if tab in SECURITY_TABS:
+            operation = WriteOperation.BROWSER_SECURITY_SETTINGS
+        if editor is authentication:
+            confirmation = {"confirm_unpair", "twofa_code"}
+            proof = unique_fields([(k, v) for k, v in inputs if k in confirmation])
+            inputs = [(k, v) for k, v in inputs if k not in confirmation]
+            if session.factor_admin and proof.get("confirm_unpair") == "1":
+                operation = WriteOperation.BROWSER_DISABLE_TWOFA
         if meta.keys() != META:
             raise InvalidProjectQuery
         if not editor:
@@ -217,7 +235,7 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             defaults = SCALAR[tab].DEFAULTS if tab in SCALAR else DEFAULTS
             if form.keys() != {f"settings[{k}]" for k in defaults}:
                 raise InvalidProjectQuery
-    with session.snapshot(database, WriteOperation.BROWSER_GENERAL_SETTINGS if post else None) as (db, caller):
+    with session.snapshot(database, operation) as (db, caller):
         if not caller.admin:
             raise ProjectUnavailable
         if path == "/admin":
@@ -244,9 +262,13 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
         else:
             values = {key: form[f"settings[{key}]"] for key in defaults}
             errors = SCALAR[tab].validate(values) if tab in SCALAR else _validate(values)
+        if not errors and editor is authentication:
+            errors = authentication.apply_policy(db, caller.user, current, values, options, proof, attempts,
+                                                 authenticator, session.factor_admin)
         if errors:
             return _render(session, current | (values or {}), revision, True, errors, tab=tab, options=options)
         stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(" ")
+        changes = []
         for name, value in values.items():
             if editor:
                 if editor.unchanged(name, current[name], value):
@@ -254,9 +276,14 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
                 value = editor.encode(name, value)
             elif value == current[name]:
                 continue
+            changes.append(name)
             if name in stored:
                 if db.execute("UPDATE settings SET value=?,updated_on=? WHERE name=?", (value, stamp, name)).rowcount != 1:
                     raise ValueError("Setting changed during save")
             else:
                 db.execute("INSERT INTO settings(name,value,updated_on) VALUES(?,?,?)", (name, value, stamp))
+        if tab in SECURITY_TABS:
+            enqueue_settings(db, caller.user["login"], changes)
+        if editor is authentication and "twofa" in changes and values["twofa"] == "0" and options:
+            return BrowserRedirect("/login", b"")
     return WriteResponse(302, location=("/settings?tab=" + tab).encode())

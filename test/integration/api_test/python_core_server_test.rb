@@ -1551,6 +1551,95 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser site admin disables paired authentication with fresh proof and user administration' do
+    with_browser_user do |admin, password|
+      admin.update_column(:admin, true)
+      with_settings(:twofa => '1', :rest_api_enabled => '0') do
+        assert_empty User.where.not(:twofa_scheme => nil)
+        Dir.mktmpdir do |directory|
+          @browser_modes = {'TWOFA_MODE' => 'totp+manage', 'SITE_ADMIN_MODE' => 'edit'}
+          @twofa_key = File.join(directory, 'derived')
+          seed = ROTP::Base32.random
+          Redmine::Configuration.with 'database_cipher_key' => SecureRandom.hex(32) do
+            File.open(@twofa_key, 'wb', 0o600) {|file| file.write(Redmine::Ciphering.cipher_key)}
+            admin.update!(:twofa_totp_key => seed, :twofa_scheme => 'totp')
+          end
+          backup = Token.create!(:user => admin, :action => 'twofa_backup_code')
+          backup.update_column(:value, SecureRandom.hex(6))
+          target = '/account/twofa'
+          browser_login(admin, password, "#{target}/confirm")
+          fields = browser_fields("#{target}/confirm", target).merge('twofa_code' => backup.value)
+          browse(target, fields, :status => 302, :location => '/my/account')
+          assert_equal [admin.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+          path = '/settings/edit?tab=authentication'
+          form = preference_fields(path, password).merge('settings[twofa]' => '0', 'confirm_unpair' => '1')
+          browse(path, form.merge('twofa_code' => backup.value), :status => 422)
+          assert_equal 'totp', admin.reload.twofa_scheme
+          @browser_modes['USER_ADMIN_MODE'] = 'edit'
+          browse(path, form, :status => 422)
+          code = ROTP::TOTP.new(seed).at(Process.clock_gettime(Process::CLOCK_REALTIME).to_i)
+          browse(path, form.merge('twofa_code' => code), :status => 302, :location => '/login')
+          Setting.clear_cache
+          assert_not Setting.twofa?
+          assert_nil @browser_cookie
+          assert_nil admin.reload.twofa_scheme
+          assert_nil admin[:twofa_totp_key]
+          assert_not Token.exists?(:user => admin, :action => 'session')
+          assert_equal 2, native([], {}, :method => 'USER_LOCAL_MAIL').count(admin.mail)
+        end
+      end
+    end
+  end
+
+  test 'direct browser site admin saves authentication and integrations and queues security notices' do
+    with_browser_user do |admin, password|
+      admin.update_column(:admin, true)
+      @browser_modes = {'SITE_ADMIN_MODE' => 'edit'}
+      names = %w[login_required autologin self_registration show_custom_fields_on_registration password_min_length
+                 password_required_char_classes password_max_age lost_password twofa session_lifetime session_timeout
+                 rest_api_enabled jsonp_enabled webhooks_enabled]
+      with_clean_preferences(names) do
+        browser_login(admin, password)
+        path = '/settings/edit?tab=authentication'
+        form = preference_fields(path, password)
+        assert_equal '1', form['settings[login_required]']
+        browse(path, form, :status => 302)
+        assert_empty Setting.where(:name => names)
+        assert_equal 0, queued('python_user_notifications', 'user_id', admin.id, admin.id)
+        classes = %w[uppercase digits special_chars]
+        form.merge!('settings[login_required]' => '0', 'settings[autologin]' => '30',
+                    'settings[password_required_char_classes][]' => ['', *classes],
+                    'settings[password_min_length]' => '14', 'settings[session_lifetime]' => '480',
+                    'settings[session_timeout]' => '120', 'settings[self_registration]' => '1',
+                    'settings[lost_password]' => '0', 'settings[show_custom_fields_on_registration]' => '0')
+        browse(path, form, :status => 302, :location => '/settings?tab=authentication')
+        Setting.clear_cache
+        assert_equal classes, Setting.password_required_char_classes
+        assert_equal '14', Setting.password_min_length
+        assert_equal '30', Setting.autologin
+        assert_equal '480', Setting.session_lifetime
+        assert_equal '120', Setting.session_timeout
+        assert_equal '1', Setting.self_registration
+        assert_not Setting.lost_password?
+        assert_not Setting.show_custom_fields_on_registration?
+        assert_not Setting.login_required?
+        assert_equal 1, queued('python_user_notifications', 'user_id', admin.id, admin.id)
+        assert_includes native([], {}, :method => 'USER_LOCAL_MAIL'), admin.mail
+        path = '/settings/edit?tab=integrations'
+        form = preference_fields(path, password)
+        form.merge!('settings[rest_api_enabled]' => '1', 'settings[jsonp_enabled]' => '1',
+                    'settings[webhooks_enabled]' => '1')
+        browse(path, form, :status => 302, :location => '/settings?tab=integrations')
+        Setting.clear_cache
+        assert Setting.rest_api_enabled?
+        assert Setting.jsonp_enabled?
+        assert Setting.webhooks_enabled?
+        assert_equal 1, queued('python_user_notifications', 'user_id', admin.id, admin.id)
+        assert_includes native([], {}, :method => 'USER_LOCAL_MAIL'), admin.mail
+      end
+    end
+  end
+
   test 'direct browser site admin updates Rails issue settings and list totals' do
     with_time_browser do |_user, project, password|
       @browser_modes = {'SITE_ADMIN_MODE' => 'edit', 'ISSUE_MODE' => 'read'}

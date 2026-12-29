@@ -573,7 +573,8 @@ browser. The REST API can remain disabled. Use a plugin-free standalone
 database with no concurrent Rails writers.
 
 Set the site administration mode to `edit` to save **General**, **Display**,
-**Projects**, **Users**, **Issue tracking**, **Time tracking** and **Attachments**.
+**Authentication**, **Integrations**, **Projects**, **Users**, **Issue tracking**,
+**Time tracking** and **Attachments**.
 In addition to the local browser grants, give the server writer permission
 to insert `settings` rows and update only their `value` and `updated_on`
 columns. PostgreSQL also needs usage of the settings ID sequence. Do not
@@ -582,6 +583,36 @@ message, page sizes, search limit, activity window, feed size, text format,
 Rails cache preference, Wiki compression and reactions at `/settings`.
 The site address and protocol are read-only. Keep other tabs, plugin
 configuration and initial data loading on Rails.
+
+Initialize the user mail queue and run the local user mail worker before
+editing **Authentication** or **Integrations**. The server writer needs
+insert access to `python_user_notifications` and usage of its PostgreSQL
+sequence. Saving a change to a security-notified setting queues the changed
+setting names and actor for active administrators in the same transaction.
+The worker rechecks each recipient and skips stale or demoted accounts.
+The notification omits request IP addresses and setting values.
+
+Use **Authentication** for access, registration, password and session
+policies. Missing `login_required` rows require sign-in locally. Select
+public access explicitly to allow visitors. Registration and recovery
+also require the standalone registration mode. The editor accepts password
+lengths from 1 through 1024. Rails can use the saved automatic login and
+longer session settings. Local sessions still expire after at most 24
+hours or one idle hour. Require two-factor authentication only after
+enabling `REDMINE_PYTHON_CORE_BROWSER_TWOFA_MODE=totp+manage`.
+
+Disabling two-factor authentication with existing pairings requires the
+same writer grants as authenticator removal, user administration in
+`edit` mode, and a paired administrator. Check the count and confirm with
+your password and a fresh authenticator or backup code. This clears all
+reviewed pairings, backup codes and interactive login tokens and signs you
+out. The standalone editor supports up to 256 TOTP pairings. Use Rails
+for other schemes or larger sets.
+
+Use **Integrations** for REST access, outgoing webhook delivery and the
+Rails JSONP preference. Python continues to reject script callbacks.
+Existing route permissions, credentials and worker requirements apply.
+Git host ingress has separate controls.
 
 Use **Display** for the language, date, time and user formats, avatars,
 thumbnail preferences, creation menu and Wiki sorting. The local theme
