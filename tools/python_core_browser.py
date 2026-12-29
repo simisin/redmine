@@ -399,7 +399,7 @@ def _verify_factor(db, host, secret, policy, now, fields, attempts, authenticato
 def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
                     personal, dashboard_mode, issue_links, time_links, project_links, user_admin=False, group_admin=False,
                     role_admin=False, workflow_admin=False, field_admin=False, *, manage_emails=False, authenticator=None,
-                    registration=False, self_delete=False):
+                    registration=False, self_delete=False, site_admin=False):
     secret = _cookie(headers, credential)
     post = method == "POST"
     if path == "/login" and not post and not authenticator and secret.startswith((b"st.", b"t")):
@@ -522,6 +522,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
                                   user_admin=user_admin and bool(user["admin"]), group_admin=group_admin and bool(user["admin"]),
                                   role_admin=role_admin and bool(user["admin"]),
                                   workflow_admin=workflow_admin and bool(user["admin"]),
+                                  site_admin=site_admin and bool(user["admin"]),
                                   self_delete=self_delete and can_remove_self(db, user),
                                   field_admin=field_admin and bool(user["admin"]), factor_management=manage)
             return _account(db, user, fields, browser, language, host, now, dashboard_mode != "off")

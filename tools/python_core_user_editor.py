@@ -261,7 +261,7 @@ def verify_admin(session, attempts, caller, action, meta, method="post"):
     if status != 200:
         message = "Try again later." if status == 429 else "Check your current password."
         section = action.split("/")[1]
-        if section not in ("users", "groups", "roles", "workflows", "trackers", "issue_statuses",
+        if section not in ("settings", "users", "groups", "roles", "workflows", "trackers", "issue_statuses",
                            "custom_fields", "enumerations"):
             section = "users"
         back = f'<a href="/{section}">Return to {section.replace("_", " ")}</a>'

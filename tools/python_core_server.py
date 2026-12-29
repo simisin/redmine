@@ -176,7 +176,7 @@ GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_r
                  "changesets"}
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_TWOFA", "BROWSER_PAIRING",
-    "BROWSER_PASSWORD", "BROWSER_SELF_DELETE", "BROWSER_REGISTER", "BROWSER_ACTIVATE", "BROWSER_SEND_LINK",
+    "BROWSER_GENERAL_SETTINGS", "BROWSER_PASSWORD", "BROWSER_SELF_DELETE", "BROWSER_REGISTER", "BROWSER_ACTIVATE", "BROWSER_SEND_LINK",
     "BROWSER_ACCOUNT", "BROWSER_DASHBOARD", "BROWSER_ADD_EMAIL", "BROWSER_TOGGLE_EMAIL", "BROWSER_DELETE_EMAIL",
     "CREATE_TIME_ENTRY", "UPDATE_TIME_ENTRY", "DELETE_TIME_ENTRY", "CREATE_TIME_ENTRY_UPLOAD", "UPDATE_TIME_ENTRY_UPLOAD",
     "LINK_CHANGESET", "UNLINK_CHANGESET", "UPLOAD_FILES", "REMOVE_FILE", "DOWNLOAD",
@@ -435,6 +435,8 @@ def server_snapshot(config, token_use, operation=None, *, browser=False, git_wor
         check_git_worker(git_worker, operation, mixed=token_use or browser)
     elif operation is not None and operation.name in GIT_WORKER_OPERATIONS:
         raise ValueError("Git worker operation requires a private transaction")
+    if not browser and operation is not None and operation.name == "BROWSER_GENERAL_SETTINGS":
+        raise ValueError("Site settings require a local browser")
     if browser and (operation is None or operation.name not in SERVER_BROWSER_OPERATIONS):
         raise ValueError("Unsupported local server operation")
     if operation is not None:
