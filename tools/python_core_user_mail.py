@@ -71,20 +71,37 @@ FACTOR_EVENTS = {
 }
 
 
+SECURITY_SETTINGS = frozenset({
+    "login_required", "self_registration", "lost_password", "twofa", "password_required_char_classes",
+    "password_min_length", "password_max_age", "session_lifetime", "session_timeout",
+    "rest_api_enabled", "jsonp_enabled", "webhooks_enabled",
+})
+
+
+def enqueue_settings(db, actor, changes):
+    names = sorted(SECURITY_SETTINGS.intersection(changes))
+    if not names:
+        return
+    _admin_notice(db, "settings", actor, names)
+
+
 def enqueue_approval(db, host, uid, login):
-    origin = require_mail_origin(db, host)
+    _admin_notice(db, "approval", login, [uid, require_mail_origin(db, host)])
+
+
+def _admin_notice(db, event, login, details):
     recipients = db.execute("""
-        SELECT 'approval',u.id,e.id,e.address FROM users u JOIN email_addresses e ON u.id=e.user_id
+        SELECT u.id,e.id,e.address FROM users u JOIN email_addresses e ON u.id=e.user_id
         WHERE u.type='User' AND u.admin=TRUE AND u.status=1 AND (e.is_default=TRUE OR e.notify=TRUE)
         AND e.address<>'admin@dummy.invalid' LIMIT ?
     """, (MAX_ROWS + 1,)).fetchall()
     if len(recipients) > MAX_ROWS:
-        raise ValueError("Too many account approval recipients")
+        raise ValueError("Too many administrator notification recipients")
     db.executemany("""
         INSERT INTO python_user_notifications(kind,actor_login,subject_login,user_id,address_id,address,message_id,event_address)
         VALUES(?,?,?,?,?,?,?,?)
-    """, [(kind, login, login, user, aid, address, make_msgid(domain="redmine.local"), json.dumps([uid, origin]))
-          for kind, user, aid, address in recipients])
+    """, [(event, login, login, user, aid, address, make_msgid(domain="redmine.local"), json.dumps(details))
+          for user, aid, address in recipients])
 
 
 def enqueue_factor(db, user, event, *, actor=None):
@@ -213,6 +230,21 @@ def _message(db, row):
         lines = [translate("mail_body_" + name), link]
         if kind == "recovery":
             lines.append(translate("mail_body_lost_password_validity"))
+    elif kind == "settings":
+        raw = row["event_address"]
+        if not raw or len(raw) > 1024:
+            return None
+        try:
+            names = json.loads(raw)
+        except ValueError:
+            return None
+        if (not isinstance(names, list) or not names or not all(isinstance(n, str) and n in SECURITY_SETTINGS for n in names)
+                or len(set(names)) != len(names)):
+            return None
+        url = origin + "/settings"
+        subject = f"[{title}] {translate('mail_subject_security_notification')}"
+        lines = [translate("mail_body_settings_updated"), *(" * " + translate("setting_" + n) for n in names),
+                 url, f"{translate('field_user')}: {row['actor_login']}", f"{translate('label_date')}: {row['created_on']} UTC"]
     elif kind == "approval":
         if account_policy(db)["self_registration"] != "2":
             return None
@@ -274,7 +306,7 @@ def _recipient(db, row):
                 OR (:kind='register' AND e.is_default=TRUE AND u.status=2)
                 OR (:kind='recovery' AND u.status=1)
                 OR (:kind IN ('password','backup_used','backup_generated','paired','unpaired') AND (e.is_default=TRUE OR e.notify=TRUE))
-                OR (:kind IN ('admin','removed','approval') AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)))))
+                OR (:kind IN ('admin','removed','approval','settings') AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)))))
     """, dict(row)).fetchone()
     # A case-insensitive server collation can match a stale delivery target.
     if not user or (row["kind"] != "email" and user["address"] != row["address"]):
@@ -288,7 +320,7 @@ def _format_message(row, settings, url, subject, lines):
     kind = row["kind"]
     stamp = datetime.fromisoformat(row["created_on"]).replace(tzinfo=UTC)
     message = envelope(settings, row, url, stamp, subject, row["actor_login"])
-    if kind not in ("admin", "removed"):
+    if kind not in ("admin", "removed", "settings"):
         del message["X-Redmine-Sender"]
     body = "\n\n".join(filter(None, (settings.get("emails_header"), "\n".join(lines), settings.get("emails_footer"))))
     message.set_content(body)

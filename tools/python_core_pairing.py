@@ -76,7 +76,7 @@ def reset_form(db, session, uid):
             + _form(path, token, PASSWORD + CONFIRM, "Reset authenticator"))
 
 
-def _remove(db, target, actor, now):
+def remove_pairing(db, target, actor, now):
     uid = target["id"]
     db.execute("""UPDATE users SET twofa_scheme=NULL,twofa_totp_key=NULL,twofa_totp_last_used_at=NULL,
                   updated_on=? WHERE id=?""", (_stamp(now), uid))
@@ -214,7 +214,7 @@ def pairing_request(database, host, path, method, credential, headers, body, att
             failure = _verify(db, user, fields, attempts, auth, now)
             if failure:
                 return failure
-            _remove(db, target, user, now)
+            remove_pairing(db, target, user, now)
             return _redirect(f"/users/{target_id}/edit")
         if path in (ACTIVATE, ACTIVATE + "/confirm"):
             if not proof:
@@ -260,7 +260,7 @@ def pairing_request(database, host, path, method, credential, headers, body, att
         if failure:
             return failure
         if remove:
-            _remove(db, user, user, now)
+            remove_pairing(db, user, user, now)
             return _redirect("/login", b"")
         codes = _codes(db, user, now)
         return _page("Backup codes", codes, cookie=rotate_session(db, host, secret, uid))
