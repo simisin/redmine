@@ -11,7 +11,7 @@ module Redmine
     SOURCE_SHA256 = Redmine::ProjectVersionsIndexXmlOwnerGuard::SOURCE_SHA256.merge(
       'app/models/token.rb' => '8bd0bff5777dc4021ebe01b001b9302b4388215197283f6bdeb18f2b2f077a15', # gitleaks:allow -- public source SHA-256
       'app/views/versions/show.api.rsb' => '7ccc57267756f9dbff7e4a1d5004b447ac69214214b0af8c2f0a534e77e0d522', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/project_versions_index_xml_owner_guard.rb' => 'aa7a9462fac3c9bb3f10d175f6e4cd296a5ff0764bd931c3ce85aedb4e2fa77a', # gitleaks:allow -- public source SHA-256
+      'lib/redmine/project_versions_index_xml_owner_guard.rb' => 'ca85a9eed51f5d88e5cef774dfb807479b1eefdb17f95e6ca2d634ec67c0b43f', # gitleaks:allow -- public source SHA-256
       'tools/python_version_detail_xml_route.py' => '5f3b507d6c2c778a0b9eafde98fa17273bc4a2e64990f4ff1e4dbe9ff418f338' # gitleaks:allow -- public source SHA-256
     ).freeze
 

@@ -167,34 +167,53 @@ COLUMN_KEYS = {
 DEFAULT_COLUMNS = ["spent_on", "user", "activity", "issue", "comments", "hours"]
 
 
-def _defaults(db, pid):
-    row = db.execute("SELECT value FROM settings WHERE name='time_entry_list_defaults'").fetchone()
-    names = DEFAULT_COLUMNS
-    if row and row[0]:
-        # Redmine stores two arrays in a settings hash. Only accept literal field names.
-        groups = {}
-        current = None
-        for line in _text(row[0], required=True).splitlines():
-            if line.rstrip() == "---":
-                continue
-            if match := re.fullmatch(r":?(column_names|totalable_names):(?: \[\])?", line):
-                current = match[1]
-                if current in groups:
-                    raise ValueError("Ambiguous time entry defaults")
-                groups[current] = []
-            elif current and (match := re.fullmatch(r" *- :?([a-z][a-z0-9_.]*)", line)):
-                groups[current].append(match[1])
-            else:
-                raise ValueError("Unsupported time entry defaults")
-        names = groups.get("column_names") or DEFAULT_COLUMNS
+def read_lists(raw):
+    """Read literal Rails list names, including symbol keys and blank hidden controls."""
+    header, *lines = _text(raw, required=True).splitlines()
+    if header.rstrip() != "---" or not lines:
+        raise ValueError("Invalid time entry defaults")
+    groups = {}
+    current = None
+    pending = False
+    for line in lines:
+        if match := re.fullmatch(r":?(column_names|totalable_names):( \[\])?", line):
+            key = match[1]
+            if pending or key in groups:
+                raise ValueError("Ambiguous time entry defaults")
+            groups[key] = []
+            current = None if match[2] else key
+            pending = current is not None
+        elif current and (match := re.fullmatch(r" *- :?([a-z][a-z0-9_.]*)", line)):
+            pending = False
+            groups[current].append(match[1])
+        elif not current or line.strip() not in ("- ''", '- ""'):
+            raise ValueError("Unsupported time entry defaults")
+        else:
+            pending = False
+    if pending:
+        raise ValueError("Missing time entry list")
+    return groups
+
+
+def list_defaults(db):
+    rows = db.execute("SELECT value FROM settings WHERE name='time_entry_list_defaults' LIMIT 2").fetchall()
+    if len(rows) > 1:
+        raise ValueError("Ambiguous time entry settings")
+    return read_lists(rows[0][0]) if rows and rows[0][0] else {}
+
+
+def _defaults(lists, pid):
+    names = lists.get("column_names") or DEFAULT_COLUMNS
     return names if pid else list(dict.fromkeys(["project", *names]))
 
 
-def choices(db, access, pid, params, locale="en"):
+def choices(db, access, pid, params, locale="en", *, lists=None):
+    if lists is None:
+        lists = list_defaults(db)
     fields = custom_fields(db, access, pid)
     available = {k: label(locale, key) for k, key in COLUMN_KEYS.items()}
     available.update({key: _text(field["name"], required=True) for key, (field, _) in fields.items()})
-    defaults = {k: available[k] for k in _defaults(db, pid) if k in available}
+    defaults = {k: available[k] for k in _defaults(lists, pid) if k in available}
     selected = params.get("c[]")
     if selected:
         if set(selected) - available.keys() - {"all_inline"}:

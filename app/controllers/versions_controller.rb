@@ -68,7 +68,12 @@ class VersionsController < ApplicationController
         @versions.reject! {|version| !project_ids.include?(version.project_id) && @issues_by_version[version].blank?}
       end
       format.api do
-        @versions = @project.shared_versions.to_a
+        versions = @project.shared_versions
+        # Match the API's native ID order while preserving explicit plugin ordering.
+        if versions.is_a?(ActiveRecord::Relation) && !versions.loaded? && versions.order_values.empty?
+          versions = versions.order(:id)
+        end
+        @versions = versions.to_a
         return if python_project_versions_index_xml_preflight?
         return if python_versions_preflight?
       end

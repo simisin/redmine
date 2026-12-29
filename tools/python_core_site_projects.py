@@ -12,13 +12,14 @@ from python_core_membership_writes import bounded_rows
 from python_core_project_query import COLUMNS, DEFAULT_COLUMNS
 from python_core_project_writes import DEFAULT_MODULES, tracker_defaults
 from python_core_projects import InvalidProjectQuery
+from python_core_site_fields import column_controls, fields, ordered_columns, position_name
 from python_core_time_html import _hidden
 from python_core_user_editor import YES_NO
-from python_core_writes import unique_fields
 from python_trackers_route import _id, _text
 
 MODULES = "default_projects_modules"
 TRACKERS = "default_projects_tracker_ids"
+NULLABLE = {TRACKERS}
 COLUMNS_KEY = "project_list_defaults"
 DEFAULTS = {
     "default_projects_public": "1", MODULES: tuple(DEFAULT_MODULES), TRACKERS: None,
@@ -32,7 +33,7 @@ LABELS = {
 }
 
 
-def choices(db):
+def choices(db, current):
     def options(sql):
         return {str(_id(key)): _text(name, required=True) for key, name in bounded_rows(db, sql, (), MAX_ROWS)}
 
@@ -95,10 +96,6 @@ def supported(values, options):
     return True
 
 
-def _position(key):
-    return f"settings[project_list_defaults][column_names][{key}]"
-
-
 def _multi(key):
     return f"settings[{key}][]"
 
@@ -122,45 +119,25 @@ def controls(values, options, disabled):
             parts.append(f'<label><input type="checkbox" name="{_multi(key)}" value="{item}"{mark}>{escape(label)}</label>')
         parts.append('</div></fieldset>')
     parts.extend(['</fieldset>', f'<fieldset{disabled}><legend>Project directory</legend>',
-                  select("project_list_display_type"), select("default_project_query"),
-                  '<p>Number the columns in display order. Leave a field blank to hide that column.</p>'])
-    positions = {key: index for index, key in enumerate(values[COLUMNS_KEY], 1)}
-    for key, label in options[COLUMNS_KEY].items():
-        parts.append(f'<label>{escape(label)}<input type="number" min="1" max="{MAX_ROWS}" name="{_position(key)}" '
-                     f'value="{positions.get(key, "")}"></label>')
+                  select("project_list_display_type"), select("default_project_query")])
+    parts.extend(column_controls(COLUMNS_KEY, options[COLUMNS_KEY], values[COLUMNS_KEY]))
     return parts + ['</fieldset></div>']
 
 
 def submitted(pairs, options):
-    lists = {_multi(key): [] for key in (MODULES, TRACKERS)}
-    for key, value in pairs:
-        if key in lists:
-            lists[key].append(value)
-    scalar = unique_fields([(key, value) for key, value in pairs if key not in lists])
     columns = options[COLUMNS_KEY]
-    if scalar.keys() != {f"settings[{key}]" for key in LABELS} | {_position(key) for key in columns}:
-        raise InvalidProjectQuery
-    values = {k: scalar[f"settings[{k}]"] for k in LABELS}
+    names = {f"settings[{key}]" for key in LABELS} | {position_name(COLUMNS_KEY, key) for key in columns}
+    form = fields(pairs, names, (_multi(MODULES), _multi(TRACKERS)))
+    values = {k: form[f"settings[{k}]"] for k in LABELS}
     for key in (MODULES, TRACKERS):
-        items = lists[_multi(key)]
-        if not items or items[0] != "" or "" in items[1:]:
-            raise InvalidProjectQuery
-        values[key] = tuple(items[1:])
+        values[key] = form[_multi(key)]
     if values[TRACKERS] == ("*",):
         values[TRACKERS] = None
     elif "*" in values[TRACKERS]:
         return None, ["Select all current and future trackers or choose individual trackers."]
-    positions = {}
-    for key in columns:
-        position = scalar[_position(key)]
-        if not position:
-            continue
-        if not re.fullmatch(r"[1-9][0-9]{0,2}", position) or int(position) > MAX_ROWS or int(position) in positions:
-            return None, [f"Use unique column positions from 1 to {MAX_ROWS}."]
-        positions[int(position)] = key
-    if not positions:
-        return None, ["Choose at least one project column."]
-    values[COLUMNS_KEY] = tuple(positions[n] for n in sorted(positions))
+    values[COLUMNS_KEY], errors = ordered_columns(COLUMNS_KEY, columns, form)
+    if errors:
+        return None, errors
     if not supported(values, options):
         raise InvalidProjectQuery
     if len(encode(COLUMNS_KEY, values[COLUMNS_KEY]).encode()) > 4096:

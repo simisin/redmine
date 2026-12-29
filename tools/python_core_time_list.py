@@ -10,10 +10,11 @@ from python_core_issue_list import _parameters
 from python_core_locale import anonymous_locale, caller_language, label
 from python_core_projects import InvalidProjectQuery
 from python_core_time_atom import feed
-from python_core_time_columns import choices, csv_document, date_cells, detail_rows, field_values
+from python_core_time_columns import choices, csv_document, date_cells, detail_rows, field_values, list_defaults
 from python_core_time_entries import DIRECT, PARAMS, read_time_entries, rounded_minutes
 from python_core_time_html import listing
 from python_core_time_policy import _format
+from python_core_time_totals import summaries
 from python_core_wiki_names import _titleize
 from python_core_wiki_render import MAX_OUTPUT
 from python_tracker_xml_route import _text
@@ -122,7 +123,8 @@ def _table(db, access, pid, params, settings, where, args, order, metadata, *,
         params["c[]"] = columns
     locale = anonymous_locale(caller_language(db, access.uid, settings), language)
     settings.update(db.execute("SELECT name,value FROM settings WHERE name IN ('time_format','timespan_format')"))
-    available, selected, fields, _ = choices(db, access, pid, params, locale)
+    lists = list_defaults(db)
+    available, selected, fields, _ = choices(db, access, pid, params, locale, lists=lists)
     saved = None
     if "query_id" in params:
         saved = db.execute("SELECT * FROM queries WHERE id=? AND type='TimeEntryQuery'", (params["query_id"],)).fetchone()
@@ -137,7 +139,8 @@ def _table(db, access, pid, params, settings, where, args, order, metadata, *,
         stem = re.sub(r"[^\w-]+", "_", _titleize(title).lower()).strip("_") or "timelog"
         return csv_document(selected.values(), (values for _, values in cells), locale,
                             filename=stem + ".csv", **options)
-    metadata["hours"] = _format(metadata["hours"], settings)
+    metadata["summary"], subtotals = summaries(db, access, fields, saved, settings, where, args, group,
+                                                rows, metadata["hours"], lists)
     items = dict(cells)
     headings = {}
     if group:
@@ -148,7 +151,7 @@ def _table(db, access, pid, params, settings, where, args, order, metadata, *,
             if previous != row["group_id"]:
                 previous = row["group_id"]
                 name = items[tid][index] or "[" + label(locale, "label_none") + "]"
-                headings[tid] = (name, row["group_count"], _format(row["group_hours"], settings))
+                headings[tid] = (name, row["group_count"], subtotals[row["group_id"]])
             if group not in selected:
                 items[tid].pop()
     return listing(db, access, pid, items, params, metadata, available, selected, saved, headings, **modes)

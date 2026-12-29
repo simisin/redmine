@@ -14,16 +14,7 @@ from python_core_projects import InvalidProjectQuery, permissions_for
 from python_core_ranges import parse_hours
 from python_core_time_entries import rounded_minutes
 from python_core_writes import FieldError
-
-# Rails accepts both friendly names and IANA identifiers.
-ZONES = {
-    "Tokyo": "Asia/Tokyo", "Osaka": "Asia/Tokyo", "Sapporo": "Asia/Tokyo",
-    "Seoul": "Asia/Seoul", "Beijing": "Asia/Shanghai", "Hong Kong": "Asia/Hong_Kong",
-    "Singapore": "Asia/Singapore", "Mumbai": "Asia/Kolkata", "Sydney": "Australia/Sydney",
-    "London": "Europe/London", "Berlin": "Europe/Berlin", "Paris": "Europe/Paris",
-    "Eastern Time (US & Canada)": "America/New_York", "Central Time (US & Canada)": "America/Chicago",
-    "Mountain Time (US & Canada)": "America/Denver", "Pacific Time (US & Canada)": "America/Los_Angeles",
-}
+from python_core_zones import ZONES
 
 
 def local_day(db, uid: int, now: datetime) -> date:
