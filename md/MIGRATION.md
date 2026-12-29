@@ -573,7 +573,7 @@ browser. The REST API can remain disabled. Use a plugin-free standalone
 database with no concurrent Rails writers.
 
 Set the site administration mode to `edit` to save **General**, **Display**,
-**Projects**, **Users**, **Time tracking** and **Attachments**.
+**Projects**, **Users**, **Issue tracking**, **Time tracking** and **Attachments**.
 In addition to the local browser grants, give the server writer permission
 to insert `settings` rows and update only their `value` and `updated_on`
 columns. PostgreSQL also needs usage of the settings ID sequence. Do not
@@ -615,6 +615,23 @@ supported by the local list. The global list includes Project first.
 Totals cover matching visible entries across pages. A numeric project
 value counts once per matching project within each group and once in
 the overall total. Explicit saved totals override site defaults.
+
+Use **Issue tracking** for copy and relation policies, assignee grouping,
+progress, parent calculations, non-working days, dates and list defaults.
+A blank due date offset leaves the date unset. Zero means today. The local
+editor accepts offsets through 365000 days and requires at least one working
+day. Export limits run from 0 to 5000 issues. Gantt limits run from 0 to
+500 items and 1 to 24 months. The default query must be public and global.
+Choose visible global custom fields and number columns in display order.
+Subtasks and related issues always include the tracker and linked subject.
+Their additional columns and table headers are optional.
+
+HTML issue lists total the filtered issues across all pages. Saved query
+totals override site defaults, including an explicitly empty selection.
+Estimates and remaining hours use stored estimates and progress. Spent
+hours use time entry permissions. Numeric custom fields contribute only
+where the field is visible for the project and tracker. The assignee
+display order does not grant project membership or assignment rights.
 
 Use **Attachments** to set upload and ZIP limits in KiB, allowed and denied
 extensions, the text display limit in KiB, the diff line limit and the ordered

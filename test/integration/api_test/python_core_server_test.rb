@@ -1551,6 +1551,50 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser site admin updates Rails issue settings and list totals' do
+    with_time_browser do |_user, project, password|
+      @browser_modes = {'SITE_ADMIN_MODE' => 'edit', 'ISSUE_MODE' => 'read'}
+      names = %w[cross_project_issue_relations link_copied_issue copy_attachments_on_issue_copy cross_project_subtasks
+                 close_duplicate_issues issue_group_assignment assignee_dropdown_display_format
+                 default_issue_start_date_to_creation_date default_issue_due_date_offset display_subprojects_issues
+                 issue_done_ratio issue_done_ratio_interval non_working_week_days issues_export_limit gantt_items_limit
+                 gantt_months_limit parent_issue_dates parent_issue_priority parent_issue_done_ratio issue_list_default_columns
+                 issue_list_default_totals default_issue_query related_issues_default_columns display_related_issues_table_headers]
+      with_clean_preferences(names) do
+        path = '/settings/edit?tab=issues'
+        form = preference_fields(path, password)
+        assert_equal names.sort, form.keys.grep(/\Asettings\[/).map {|key| key.split(/[\[\]]/)[1]}.uniq.sort
+        browse(path, form, :status => 302)
+        assert_empty Setting.where(:name => names)
+        form.keys.grep(/\[column_names\]/).each {|name| form[name] = ''}
+        totals = %w[estimated_hours estimated_remaining_hours spent_hours]
+        form.merge!('settings[non_working_week_days][]' => ['', '1', '7'],
+                    'settings[issue_list_default_totals][]' => ['', *totals],
+                    'settings[issue_list_default_columns][column_names][subject]' => '2',
+                    'settings[issue_list_default_columns][column_names][status]' => '1',
+                    'settings[related_issues_default_columns][column_names][status]' => '1',
+                    'settings[default_issue_due_date_offset]' => '0',
+                    'settings[assignee_dropdown_display_format]' => 'groups_then_users')
+        browse(path, form, :status => 302, :location => '/settings?tab=issues')
+        Setting.clear_cache
+        assert_equal %w[1 7], Setting.non_working_week_days
+        assert_equal %w[status subject], Setting.issue_list_default_columns
+        assert_equal %w[status], Setting.related_issues_default_columns
+        assert_equal totals, Setting.issue_list_default_totals
+        assert_equal '0', Setting.default_issue_due_date_offset
+        assert_equal 'groups_then_users', Setting.assignee_dropdown_display_format
+        issue = Issue.generate!(:project => project, :tracker_id => 1, :estimated_hours => 4, :done_ratio => 50)
+        TimeEntry.generate!(:issue => issue, :hours => 1, :spent_on => '2025-01-05')
+        page = browse("/projects/#{project.id}/issues?status_id=*&limit=1")
+        assert_equal %w[status subject], page.css('tr.ticket td[data-column]').pluck('data-column')
+        summary = page.at_css('.issue-totals').text
+        assert_includes summary, 'Estimated hours: 4.00'
+        assert_includes summary, 'Estimated remaining hours: 2.00'
+        assert_includes summary, 'Spent hours: 1.00'
+      end
+    end
+  end
+
   test 'direct browser site admin updates Rails attachment settings and repository encodings' do
     with_browser_user do |admin, password|
       admin.update_column(:admin, true)

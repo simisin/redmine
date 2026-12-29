@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlencode
 
 import python_core_issue_atom as atom
 import python_core_issue_export as export
+import python_core_issue_totals as totals
 import python_core_search_filters as search_filters
 from python_core_issue_columns import choices, table
 from python_core_issue_deletion import selected_ids
@@ -200,7 +201,7 @@ def saved_links(db, access, pid, target, *, suffix="", css=""):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
-            params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled,
+            selection, params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled,
             thumbnails, actions_enabled, session):
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Issues"
@@ -260,6 +261,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     trackers, available, selected, custom = choices(db, access, pid, params)
     parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available,
                            selected, save_action, metadata["total_count"]))
+    parts.append(totals.summary(db, access, params, available, custom, *selection))
     parts.append(_navigation(base, params, **metadata))
     if rows:
         parts.append(table(db, access, rows, settings, resolve, selected, custom, base=base, bulk_enabled=bulk_enabled,

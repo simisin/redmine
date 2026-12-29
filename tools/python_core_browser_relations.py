@@ -8,6 +8,7 @@ from html import escape
 from python_catalog import MAX_VALUES, WriteOperation
 from python_core_field_forms import revision
 from python_core_issue_bulk_form import page
+from python_core_issue_columns import related_table
 from python_core_issue_includes import RELATION_TYPES, _rows, relations_for
 from python_core_issues import _marks, editor_snapshot, project_access
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
@@ -82,14 +83,14 @@ def _current(db, access, iid):
     return source, manage, peers
 
 
-def relation_panel(db, access, iid, mode):
+def relation_panel(db, access, iid, mode, language, thumbnails):
     _, manage, peers = _current(db, access, iid)
     edit = mode == "edit" and (manage or any(p.removable for p in peers))
     if not peers and not edit:
         return ""
-    items = "".join(f"<li>{p.link()}</li>" for p in peers)
+    items = related_table(db, access, [(p.issue, p.link()) for p in peers], language, thumbnails)
     link = f'<a href="/issues/{iid}/relations">Manage relations</a>' if edit else ""
-    return f'<section id="relations"><h2>Related issues</h2>{link}<ul>{items}</ul></section>'
+    return f'<section id="relations"><h2>Related issues</h2>{link}{items}</section>'
 
 
 def _heading(session, iid):

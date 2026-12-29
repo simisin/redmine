@@ -12,20 +12,20 @@ from python_core_time_entries import BASE, GROUPS
 from python_core_time_policy import _format
 
 
-def _selection(lists, saved):
+def saved_totals(saved):
     if saved and "options" in saved.keys() and saved["options"]:
         # Saved totals take precedence even if the user explicitly selected none.
         lines = saved["options"].splitlines()
         starts = [i for i, line in enumerate(lines) if line.startswith(("totalable_names:", ":totalable_names:"))]
         if len(starts) > 1:
-            raise ValueError("Ambiguous saved time totals")
+            raise ValueError("Ambiguous saved totals")
         if starts:
             start = starts[0]
             end = start + 1
             while end < len(lines) and lines[end].lstrip().startswith("- "):
                 end += 1
             return read_lists("---\n" + "\n".join(lines[start:end]))["totalable_names"]
-    return lists.get("totalable_names", ["hours"])
+    return None
 
 
 def _custom(db, access, fields, selected, predicate, args, group, groups):
@@ -77,7 +77,8 @@ def _custom(db, access, fields, selected, predicate, args, group, groups):
 
 
 def summaries(db, access, fields, saved, settings, predicate, args, group, rows, hours, lists):
-    selected = list(dict.fromkeys(_selection(lists, saved)))
+    override = saved_totals(saved)
+    selected = list(dict.fromkeys(lists.get("totalable_names", ["hours"]) if override is None else override))
     groups = {row["group_id"]: row["group_hours"] for row in rows} if group else {}
     values, numeric = _custom(db, access, fields, selected, predicate, args, group, groups)
 

@@ -21111,6 +21111,160 @@ Last & final' WHERE id=1;
             self.assertNotIn("- issue_created", other)
             self.assertEqual(("only_assigned",), self.db.execute("SELECT mail_notification FROM users WHERE id=21").fetchone())
 
+    async def test_site_admin_issue_defaults_and_stale_columns(self):
+        import re
+
+        password, _ = self._browser_time_login()
+        self.db.executescript("""
+            ALTER TABLE settings ADD COLUMN updated_on TEXT;
+            UPDATE users SET admin=1 WHERE id=21;
+            UPDATE custom_fields SET field_format='int',name='Budget <A>' WHERE id=171;
+        """)
+        path = "/settings/edit?tab=issues"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit", browser_issue_mode="read",
+                                 browser_issue_write_mode="create+update") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            data = self._admin_fields(page, path) | {"sudo_password": password}
+            self.assertIn("Budget &lt;A&gt;", page.text)
+            self.assertNotIn("[cf_172]", page.text)
+            for name in re.findall(r'name="(settings\[\w+\]\[column_names\]\[\w+\])"', page.text):
+                data[name] = ""
+            days = "settings[non_working_week_days][]"
+            totals = "settings[issue_list_default_totals][]"
+            query = "settings[default_issue_query]"
+            offset = "settings[default_issue_due_date_offset]"
+            subject = "settings[issue_list_default_columns][column_names][subject]"
+            data.update({days: ["", "1", "7"], totals: ["", "estimated_hours", "cf_171"], query: "4", offset: "0",
+                         subject: "2", "settings[issue_list_default_columns][column_names][status]": "1",
+                         "settings[cross_project_issue_relations]": "1", "settings[link_copied_issue]": "yes",
+                         "settings[copy_attachments_on_issue_copy]": "no", "settings[cross_project_subtasks]": "",
+                         "settings[close_duplicate_issues]": "1", "settings[issue_group_assignment]": "1",
+                         "settings[assignee_dropdown_display_format]": "users_by_group",
+                         "settings[default_issue_start_date_to_creation_date]": "1",
+                         "settings[display_subprojects_issues]": "0", "settings[issue_done_ratio]": "issue_field",
+                         "settings[issue_done_ratio_interval]": "5", "settings[issues_export_limit]": "100",
+                         "settings[gantt_items_limit]": "50", "settings[gantt_months_limit]": "3",
+                         "settings[parent_issue_dates]": "derived", "settings[parent_issue_priority]": "independent",
+                         "settings[parent_issue_done_ratio]": "derived", "settings[display_related_issues_table_headers]": "1"})
+            for key, bad, status in ((days, ["", *"1234567"], 422), (days, ["", "2", "2"], 400), (offset, "-1", 422),
+                                     (query, "1", 400), (query, "2", 400), (totals, ["", "cf_172"], 400),
+                                     ("settings[gantt_months_limit]", "25", 422), ("settings[issues_export_limit]", "5001", 422),
+                                     ("settings[gantt_items_limit]", "501", 422), (subject, "1", 422)):
+                result = await client.post(path, headers=origin, data=data | {key: bad})
+                self.assertEqual(status, result.status_code, key)
+            self.db.executescript("UPDATE custom_fields SET name='Cost' WHERE id=171;")
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+            data.update(self._admin_fields(await client.get(path), path))
+            saved = await client.post(path, headers=origin, data=data)
+            self.assertEqual(302, saved.status_code)
+            self.assertEqual("/settings?tab=issues", saved.headers["location"])
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+            settings = dict(self.db.execute("SELECT name,value FROM settings"))
+            self.assertEqual("---\n- status\n- subject\n", settings["issue_list_default_columns"])
+            self.assertEqual("--- []\n", settings["related_issues_default_columns"])
+            self.assertEqual("4", settings["default_issue_query"])
+            draft = await client.get("/projects/1/issues/new")
+            self.assertEqual(200, draft.status_code)
+            dates = re.findall(r'name="issue\[(?:start|due)_date\]" value="([0-9-]+)"', draft.text)
+            self.assertEqual(2, len(dates))
+            self.assertEqual(dates[0], dates[1])
+
+    async def test_issue_totals_before_pagination_and_saved_empty_override(self):
+        password, _ = self._browser_time_login()
+        self.db.executescript("""
+            ALTER TABLE queries ADD COLUMN options TEXT;
+            UPDATE issues SET estimated_hours=100,done_ratio=0;
+            UPDATE issues SET estimated_hours=4,done_ratio=50 WHERE id=1;
+            UPDATE issues SET estimated_hours=3,done_ratio=0 WHERE id=5;
+            UPDATE issues SET is_private=1,author_id=23,assigned_to_id=NULL WHERE id=2;
+            UPDATE roles SET issues_visibility='default',time_entries_visibility='own' WHERE id=9;
+            UPDATE custom_fields SET field_format='int',name='Budget <A>' WHERE id=171;
+            UPDATE custom_fields SET field_format='int',name='Restricted amount' WHERE id=172;
+            DELETE FROM custom_values WHERE custom_field_id IN (171,172);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'9'),('Issue',2,171,'20'),('Issue',1,172,'10');
+            UPDATE time_entries SET issue_id=1,project_id=1,user_id=23,hours=100;
+            UPDATE time_entries SET user_id=21,hours=2.25 WHERE id=1;
+            INSERT INTO settings VALUES('issue_list_default_totals',
+                '---\n- estimated_hours\n- estimated_remaining_hours\n- spent_hours\n- cf_171\n- cf_172\n');
+        """)
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            path = "/projects/1/issues?"
+            page = await client.get(path + "status_id=*&limit=1&subproject_id=!*")
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Estimated hours: 7.00", page.text)
+            self.assertIn("Estimated remaining hours: 5.00", page.text)
+            self.assertIn("Spent hours: 2.25", page.text)
+            self.assertIn("Budget &lt;A&gt;: 9", page.text)
+            self.assertNotIn("Restricted amount", page.text)
+            self.db.executescript("""
+                UPDATE custom_fields SET field_format='float' WHERE id=171;
+                UPDATE custom_values SET value='-1.125' WHERE custom_field_id=171 AND customized_id=1;
+                UPDATE time_entries SET hours=1.125 WHERE id=1;
+            """)
+            rounded = await client.get(path + "status_id=*&subproject_id=!*")
+            self.assertEqual(200, rounded.status_code)
+            self.assertIn("Budget &lt;A&gt;: -1.13", rounded.text)
+            self.assertIn("Spent hours: 1.13", rounded.text)
+            self.db.executescript("UPDATE queries SET options='---\n:totalable_names: []\n' WHERE id=1;")
+            saved = await client.get(path + "query_id=1")
+            self.assertEqual(200, saved.status_code)
+            self.assertNotIn('class="issue-totals"', saved.text)
+
+    async def test_related_issue_columns_and_optional_headers(self):
+        password, _ = self._browser_relation_login()
+        self.db.executescript("""
+            INSERT INTO issue_relations VALUES(1,1,2,'blocks',NULL),(2,7,1,'precedes',-1);
+            INSERT INTO settings VALUES('related_issues_default_columns','---\n- due_date\n- status\n'),
+                ('display_related_issues_table_headers','1');
+        """)
+        async with self._browser(browser_issue_mode="read", browser_relation_mode="read") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/issues/1")
+            self.assertEqual(200, page.status_code)
+            tables = page.text.split('<div class="related"')[1:]
+            self.assertEqual(2, len(tables))
+            for table in tables:
+                head = table.split("</thead>")[0]
+                self.assertLess(head.index(">Due date<"), head.index(">Status<"))
+            self.assertNotIn("Hidden issue", page.text)
+            self.assertIn("Follows #7 (-1 day) · A &amp; &lt;peer&gt;", page.text)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='display_related_issues_table_headers';")
+            page = await client.get("/issues/1")
+            self.assertEqual(2, page.text.count('class="related"'))
+            self.assertNotIn('scope="col">Due date', page.text)
+
+    async def test_assignee_sections_preserve_selection_and_candidates(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :view_members\n' WHERE id=9;
+            INSERT INTO settings VALUES('issue_group_assignment','1'),('assignee_dropdown_display_format','users_by_group');
+            INSERT INTO users(id,type,status,admin,lastname) VALUES(40,'Group',1,0,'Second'),(41,'User',1,0,'Excluded');
+            INSERT INTO members(id,user_id,project_id) VALUES(40,40,1);
+            INSERT INTO member_roles(member_id,role_id,id) VALUES(40,8,40);
+            CREATE TABLE IF NOT EXISTS groups_users(group_id INTEGER,user_id INTEGER);
+            INSERT INTO groups_users VALUES(22,21),(40,21),(22,41);
+            UPDATE issues SET assigned_to_id=21 WHERE id=1;
+        """)
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create+update") as client:
+            await self._sign_in(client, password)
+            for style in ("users_by_group", "groups_then_users", "users_then_groups"):
+                self.db.execute("UPDATE settings SET value=? WHERE name='assignee_dropdown_display_format'", (style,))
+                self.db.commit()
+                page = await client.get("/issues/1/edit")
+                self.assertEqual(200, page.status_code)
+                choices = page.text.split('name="issue[assigned_to_id]"')[1].split("</select>")[0]
+                self.assertNotIn("Excluded", choices)
+                self.assertEqual(1, choices.count('value="21" selected'))
+                if style == "users_by_group":
+                    self.assertIn('<optgroup label="QA &amp; Ops">', choices)
+                    self.assertIn('<optgroup label="Second">', choices)
+                else:
+                    self.assertEqual(style == "groups_then_users", choices.index('value="22"') < choices.index('value="21"'))
+
     async def test_site_admin_timelog_policies_and_list_defaults(self):
         import re
 
