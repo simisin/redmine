@@ -142,6 +142,9 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
         except ProjectUnavailable:
             editor_enabled = False
     if browser:
+        if issue.get("attachments"):
+            preview = db.execute("SELECT value FROM settings WHERE name='thumbnails_enabled'").fetchone()
+            issue["previews"] = not preview or preview[0] == "1"
         private = quote and access.permits(pid, "set_notes_private")
         issue["quote_description"] = quote
         for entry in issue["journals"]:
@@ -256,9 +259,10 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
         if session:
             parts.append(session.attachment_link("issues", issue["id"]))
         parts.append("<ul>")
+        preview_mode = thumbnails if issue.get("previews", True) else "none"
         for file in issue["attachments"]:
             if session:
-                parts.append(f'<li>{IssueFile(file["id"], file["filename"]).html(thumbnails)}</li>')
+                parts.append(f'<li>{IssueFile(file["id"], file["filename"]).html(preview_mode)}</li>')
             else:
                 parts.append(f'<li><a href="{escape(file["content_url"])}">{escape(file["filename"])}</a></li>')
         parts.append("</ul></section>")

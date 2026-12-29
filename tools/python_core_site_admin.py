@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Local site administration and Redmine's scalar general settings."""
+"""Local site administration and Redmine site preferences."""
 
 import re
 from datetime import UTC, datetime
 from hashlib import sha256
 from html import escape
 
+import python_core_site_display as display
+import python_core_site_projects as project_prefs
 from python_catalog import MAX_ROWS, WriteOperation
 from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
@@ -14,13 +16,15 @@ from python_core_time_html import _hidden
 from python_core_user_editor import STYLE, YES_NO, admin_confirmation, verify_admin
 from python_core_welcome import DEFAULT_TEXT
 from python_core_wiki import MAX_TEXT
-from python_core_wiki_render import _start
+from python_core_wiki_render import _start, theme_style
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 from python_news_detail_xml_route import _text as bounded_text
 
 # Browsers expand newlines to CRLF and percent-encode both bytes on submission.
 SETTINGS_LIMIT = MAX_TEXT * 6 + 32 * 1024
 EDIT = "/settings/edit"
+TABS = {"general": "General settings", "display": "Display settings", "projects": "Project settings"}
+META = {"revision", "authenticity_token", "sudo_password"}
 SITE_PATHS = {"/admin", "/settings", EDIT}
 DEFAULTS = {
     "app_title": "Redmine", "welcome_text": DEFAULT_TEXT, "per_page_options": "25,50,100",
@@ -44,6 +48,8 @@ SITE_STYLE = STYLE + """
 .sections a{padding:1rem;border:1px solid #c5d5e1;border-radius:.6rem;color:#145992;background:#f8fbfd}
 .sections a:hover,.sections a:focus-visible{background:#e8f3fa}
 .sections span{display:block;color:#415e70;font-size:.92rem;margin-top:.45rem}
+.tabs{display:flex;flex-wrap:wrap;gap:1rem;margin-bottom:1rem}.tabs [aria-current]{font-weight:bold}
+.choices input{width:auto;margin-right:.5rem}
 textarea{width:100%;box-sizing:border-box;resize:vertical}fieldset{min-width:0}
 fieldset:disabled :is(input,select,textarea){color:#20364a;opacity:1}code{overflow-wrap:anywhere}
 """
@@ -70,45 +76,42 @@ def _index(projects, users, groups, roles, workflows, fields):
     return page(parts + ['</nav>'])
 
 
-def _current(db, uid):
-    defaults = DEFAULTS | ORIGIN
+def _current(db, uid, tab, options):
+    defaults = {"general": DEFAULTS | ORIGIN, "display": display.DEFAULTS, "projects": project_prefs.DEFAULTS}[tab]
     marks = ",".join("?" for _ in defaults)
     rows = db.execute(f"SELECT name,value,updated_on FROM settings WHERE name IN ({marks}) LIMIT ?",
                       (*defaults, len(defaults) + 1)).fetchall()
     stored = {}
     for name, value, updated in rows:
         # Server collations can match names differing in case or trailing spaces.
-        if name not in defaults or name in stored or not isinstance(value, str) or len(value.encode()) > MAX_TEXT:
-            raise ValueError("Invalid or ambiguous general settings")
+        nullable = name == project_prefs.TRACKERS and value is None
+        if name not in defaults or name in stored or not (nullable or isinstance(value, str) and len(value.encode()) <= MAX_TEXT):
+            raise ValueError("Invalid or ambiguous site settings")
         stored[name] = (value, updated)
-    revision = sha256(repr((uid, sorted(stored.items()))).encode()).hexdigest()
-    values = defaults | {name: pair[0] for name, pair in stored.items()}
-    if values["text_formatting"] == "none":
+    revision = sha256(repr((uid, tab, sorted(stored.items()), options)).encode()).hexdigest()
+    values = defaults.copy()
+    for name, (raw, _) in stored.items():
+        values[name] = project_prefs.decode(name, raw) if tab == "projects" else raw
+    if tab == "general" and values["text_formatting"] == "none":
         values["text_formatting"] = ""
-    if any(values[key] not in options for key, (_, options) in CHOICES.items()):
-        raise ValueError("Unsupported general setting")
+    if tab == "display":
+        language = display.LOCALES.get(values["default_language"].lower())
+        if language:
+            values["default_language"] = language.stem
     return values, stored.keys(), revision
 
 
-def _render(session, values, revision, writable, errors=()):
-    parts = [_start("General settings", SITE_STYLE), '<a href="/admin">Administration</a><h1>General settings</h1>']
-    if errors:
-        parts.append('<ul role="alert">' + "".join(f"<li>{escape(error)}</li>" for error in errors) + '</ul>')
-    if writable:
-        parts.extend([f'<form action="{EDIT}" method="post">', _hidden("revision", revision)])
-    else:
-        parts.append('<p>Read only</p>')
-    disabled = "" if writable else " disabled"
-    parts.extend(['<div class="panels">', f'<fieldset{disabled}><legend>Site identity</legend>',
-                  '<label>Application title<input name="settings[app_title]" maxlength="255" required '
-                  f'value="{escape(values["app_title"])}"></label>',
-                  f'<label>Welcome text<textarea name="settings[welcome_text]" rows="9">' + "\n"
-                  + escape(values["welcome_text"]) + '</textarea></label>',
-                  '<p>Configured site address (read only)<br><code>'
-                  f'{escape(values["protocol"])}://{escape(values["host_name"])}</code></p></fieldset>',
-                  f'<fieldset{disabled}><legend>Lists and feeds</legend>',
-                  '<label>Items per page, separated by commas<input name="settings[per_page_options]" maxlength="512" '
-                  f'value="{escape(values["per_page_options"])}" required></label>'])
+def _general_controls(values, disabled):
+    parts = ['<div class="panels">', f'<fieldset{disabled}><legend>Site identity</legend>',
+             '<label>Application title<input name="settings[app_title]" maxlength="255" required '
+             f'value="{escape(values["app_title"])}"></label>',
+             f'<label>Welcome text<textarea name="settings[welcome_text]" rows="9">' + "\n"
+             + escape(values["welcome_text"]) + '</textarea></label>',
+             '<p>Configured site address (read only)<br><code>'
+             f'{escape(values["protocol"])}://{escape(values["host_name"])}</code></p></fieldset>',
+             f'<fieldset{disabled}><legend>Lists and feeds</legend>',
+             '<label>Items per page, separated by commas<input name="settings[per_page_options]" maxlength="512" '
+             f'value="{escape(values["per_page_options"])}" required></label>']
     for name, (label, low, high) in NUMBERS.items():
         parts.append(f'<label>{label}<input type="number" min="{low}" max="{high}" name="settings[{name}]" '
                      f'value="{escape(values[name])}" required></label>')
@@ -116,10 +119,39 @@ def _render(session, values, revision, writable, errors=()):
     for name, (label, options) in CHOICES.items():
         parts.append(_select(f"settings[{name}]", label, options, values[name]))
     parts.append('</fieldset></div>')
+    return parts
+
+
+def _action(tab):
+    return EDIT if tab == "general" else EDIT + "?tab=" + tab
+
+
+def _render(session, values, revision, writable, errors=(), *, tab, options):
+    title = TABS[tab]
+    parts = [_start(title, SITE_STYLE + theme_style(values.get("ui_theme"))),
+             f'<a href="/admin">Administration</a><h1>{title}</h1>', '<nav class="tabs" aria-label="Settings">']
+    for key, label in TABS.items():
+        active = ' aria-current="page"' if tab == key else ""
+        parts.append(f'<a href="/settings?tab={key}"{active}>{label}</a>')
+    parts.append("</nav>")
+    if errors:
+        parts.append('<ul role="alert">' + "".join(f"<li>{escape(error)}</li>" for error in errors) + '</ul>')
+    action = _action(tab)
     if writable:
-        parts.extend([admin_confirmation(session, EDIT, revision),
+        parts.extend([f'<form action="{action}" method="post">', _hidden("revision", revision)])
+    else:
+        parts.append('<p>Read only</p>')
+    disabled = "" if writable else " disabled"
+    if tab == "projects":
+        parts.extend(project_prefs.controls(values, options, disabled))
+    elif tab == "display":
+        parts.extend(display.controls(values, disabled))
+    else:
+        parts.extend(_general_controls(values, disabled))
+    if writable:
+        parts.extend([admin_confirmation(session, action, revision),
                       '<div class="actions"><button type="submit">Save changes</button> '
-                      '<a href="/settings">Cancel</a></div></form>'])
+                      f'<a href="/settings?tab={tab}">Cancel</a></div></form>'])
     return page(parts, 422 if errors else 200)
 
 
@@ -154,40 +186,64 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
                groups, roles, workflows, fields):
     post = method == "POST"
     params = query_parameters(query, {"tab"} if path != "/admin" else set())
-    if params.get("tab", "general") != "general":
+    tab = params.get("tab", "general")
+    if tab not in TABS:
         raise InvalidProjectQuery
     if post:
         if not writable or path != EDIT:
             raise ProjectUnavailable
         check_form_request(headers, session.host)
-        form = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields)
-        if form.keys() != {"revision", "authenticity_token", "sudo_password"} | {f"settings[{k}]" for k in DEFAULTS}:
+        pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=1024)
+        meta = unique_fields([(k, v) for k, v in pairs if k in META])
+        inputs = [(k, v) for k, v in pairs if k not in META]
+        if meta.keys() != META:
             raise InvalidProjectQuery
+        if tab != "projects":
+            form = unique_fields(inputs)
+            defaults = display.DEFAULTS if tab == "display" else DEFAULTS
+            if form.keys() != {f"settings[{k}]" for k in defaults}:
+                raise InvalidProjectQuery
     with session.snapshot(database, WriteOperation.BROWSER_GENERAL_SETTINGS if post else None) as (db, caller):
         if not caller.admin:
             raise ProjectUnavailable
         if path == "/admin":
             return _index(projects, users, groups, roles, workflows, fields)
-        current, stored, revision = _current(db, caller.uid)
+        options = project_prefs.choices(db) if tab == "projects" else None
+        current, stored, revision = _current(db, caller.uid, tab, options)
+        if post:
+            failure = verify_admin(session, attempts, caller, _action(tab), meta)
+            if failure:
+                return failure
+            if meta["revision"] != revision:
+                return page([_start("Settings changed", SITE_STYLE), '<h1>Settings changed</h1>',
+                             f'<p role="alert">Nothing was saved. <a href="/settings?tab={tab}">Review current settings</a></p>'], 409)
+        if tab == "projects":
+            if not project_prefs.supported(current, options):
+                raise ValueError("Unsupported project defaults")
+        else:
+            choices = display.CHOICES if tab == "display" else CHOICES
+            if any(current[k] not in allowed for k, (_, allowed) in choices.items()):
+                raise ValueError("Unsupported site setting")
         if not post:
-            return _render(session, current, revision, writable)
-        failure = verify_admin(session, attempts, caller, EDIT, form)
-        if failure:
-            return failure
-        if form["revision"] != revision:
-            return page([_start("Settings changed", SITE_STYLE), '<h1>Settings changed</h1>',
-                         '<p role="alert">Nothing was saved. <a href="/settings">Review current settings</a></p>'], 409)
-        values = {key: form[f"settings[{key}]"] for key in DEFAULTS}
-        errors = _validate(values)
+            return _render(session, current, revision, writable, tab=tab, options=options)
+        if tab == "projects":
+            values, errors = project_prefs.submitted(inputs, options)
+        else:
+            values = {key: form[f"settings[{key}]"] for key in defaults}
+            errors = display.validate(values) if tab == "display" else _validate(values)
         if errors:
-            return _render(session, current | values, revision, True, errors)
+            return _render(session, current | (values or {}), revision, True, errors, tab=tab, options=options)
         stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(" ")
         for name, value in values.items():
-            if value == current[name]:
+            if tab == "projects":
+                if project_prefs.unchanged(name, current[name], value):
+                    continue
+                value = project_prefs.encode(name, value)
+            elif value == current[name]:
                 continue
             if name in stored:
                 if db.execute("UPDATE settings SET value=?,updated_on=? WHERE name=?", (value, stamp, name)).rowcount != 1:
                     raise ValueError("Setting changed during save")
             else:
                 db.execute("INSERT INTO settings(name,value,updated_on) VALUES(?,?,?)", (name, value, stamp))
-    return WriteResponse(302, location=b"/settings?tab=general")
+    return WriteResponse(302, location=("/settings?tab=" + tab).encode())

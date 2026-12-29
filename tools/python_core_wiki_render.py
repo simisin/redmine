@@ -20,6 +20,7 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
+from python_core_wiki_tables import sortable_tables
 from python_core_thumbnail import MAX_PIXELS, RASTERS, restrict_image_math, thumbnail_png, thumbnail_size
 from python_core_wiki_names import (
     ISSUE_REFERENCE, MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels,
@@ -80,6 +81,13 @@ def _pretty(title):
 
 def _path(title):
     return quote(title, safe=SEGMENT_SAFE)
+
+
+def theme_style(theme):
+    return {
+        "alternate": "body{background:#f5f9fb;color:#173950}a{color:#005c72}h1,h2{color:#125566}",
+        "classic": "body{font-family:Verdana,sans-serif}a{color:#164e87}h1{border-bottom:3px solid #507aaa}",
+    }.get(theme, "")
 
 
 def _start(title, extra_style="", *, head="", language="en"):
@@ -815,7 +823,7 @@ def _file_list(attachments):
     return "".join(parts) + "</ul></section>"
 
 
-def _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, expansions):
+def _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, expansions, table_sort):
     multiple = targets.multiple
     title = page["title"]
     parser = WikiMarkup(title, links, targets=targets, origin=None if inline else origin,
@@ -828,6 +836,8 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
     if page.get("sections"):
         targets.used.update(f"section-{number}" for number in range(2, len(page["sections"]) + 1))
     markup = parser.result(base, page)
+    if table_sort is not None:
+        markup = sortable_tables(markup, table_sort)
     if multiple:
         parts.append(f'<a name="{escape(title)}"></a>')
     first = re.match(r'\s*<h([1-6]) [^>]+>(.*?)</h\1>', markup, flags=re.S)
@@ -850,9 +860,9 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
 
 
 def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, links, origin,
-           create=False, recent=None, includes=None, issues=None):
+           create=False, recent=None, includes=None, issues=None, table_sort=None, theme=None):
     title = project if multiple else pages[0]["title"].replace("_", " ")
-    output = bytearray(_start(title).encode())
+    output = bytearray(_start(title, theme_style(theme)).encode())
     if multiple:
         tree, order = _hierarchy(pages, None)
         output.extend(f'<h1>{escape(project)}</h1>'.encode())
@@ -870,7 +880,7 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     targets = HeadingTargets((page["title"] for page in pages) if multiple else (), multiple)
     expansions = Expansions(includes, pdf=pdf, issues=issues)
     for page in pages:
-        article = _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, expansions)
+        article = _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, expansions, table_sort)
         output.extend(article.encode())
         if len(output) > MAX_OUTPUT:
             raise ValueError("Excessive markup")

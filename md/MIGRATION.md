@@ -568,23 +568,39 @@ withdraw access. Already committed transfers and removals persist.
 Set `REDMINE_PYTHON_CORE_BROWSER_MODE=local` and
 `REDMINE_PYTHON_CORE_BROWSER_SITE_ADMIN_MODE=read` to open **Administration**
 from **My account** as an active administrator. The `/admin` menu links to
-general settings and the management areas enabled separately for this
+site settings and the management areas enabled separately for this
 browser. The REST API can remain disabled. Use a plugin-free standalone
 database with no concurrent Rails writers.
 
-Set the site administration mode to `edit` to save **General settings**.
+Set the site administration mode to `edit` to save **General**, **Display** and **Projects**.
 In addition to the local browser grants, give the server writer permission
 to insert `settings` rows and update only their `value` and `updated_on`
 columns. PostgreSQL also needs usage of the settings ID sequence. Do not
 add these grants to readers or queue workers. Review the title, welcome
 message, page sizes, search limit, activity window, feed size, text format,
 Rails cache preference, Wiki compression and reactions at `/settings`.
-The site address and protocol are read-only. Keep additional tabs, plugin
+The site address and protocol are read-only. Keep other tabs, plugin
 configuration and initial data loading on Rails.
+
+Use **Display** for the language, date, time and user formats, avatars,
+thumbnail preferences, creation menu and Wiki sorting. The local theme
+variants use built-in styles on the home page, Display tab, project overview
+and individual Wiki pages. The overview offers creation links for enabled
+actions. Disabling attachment previews removes preview links in the issue
+file list while retaining authorized downloads. Sorting links work on
+simple tables in current browser Wiki pages with a header, 2 to 511 data
+rows and up to 64 columns. Only the first 64 top-level tables are eligible.
+Downloads and historical versions keep the source order.
+
+Use **Projects** to set visibility, modules, trackers, creator role and
+sequential identifiers for future projects. Choose all current and future
+trackers or a fixed set. Uncheck all options to select none. Number the
+directory columns in the desired order and choose a layout and optional
+public global project query. Reload if the available choices change.
 
 Submit the complete form to `/settings/edit` with your current password.
 A stale review returns 409. Reload before resubmitting. A successful save
-changes only the edited scalar settings in one transaction. Existing
+changes only the edited settings in one transaction. Existing
 formatted content uses the selected formatter on subsequent reads.
 The cache preference is stored for Rails. Restart Rails or clear its
 settings cache before switching back to it. Set the mode to `read` to

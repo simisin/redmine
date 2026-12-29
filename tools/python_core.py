@@ -1651,6 +1651,9 @@ class PythonCore:
                         return await respond(*browser_response(result))
                     if browser_project:
                         enabled = {"directory", "overview", "activity", *local_content}
+                        if session_issues and can_create:
+                            enabled.add("create_issue")
+                        enabled.update("create_" + key for key, mode in local_content.items() if mode.startswith("edit"))
                         if use_settings:
                             enabled.add("settings")
                         if use_members:

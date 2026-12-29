@@ -16,7 +16,7 @@ from python_core_projects import global_permission, timestamp
 from python_core_wiki import MAX_TEXT
 from python_core_wiki_export import WikiDocument, _render, wiki_format
 from python_core_wiki_issues import resolve_issues
-from python_core_wiki_render import _start
+from python_core_wiki_render import _start, theme_style
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -133,7 +133,7 @@ def welcome(database, session, path, language, *, news, issues):
             return _robots(db, login_required(db))
 
     with session.public_read(database) as (db, caller):
-        rows = db.execute("SELECT name,value FROM settings WHERE name IN ('welcome_text','app_title') LIMIT 3").fetchall()
+        rows = db.execute("SELECT name,value FROM settings WHERE name IN ('welcome_text','app_title','ui_theme') LIMIT 4").fetchall()
         site = dict(rows)
         if len(rows) != len(site):
             raise ValueError("Invalid home settings")
@@ -154,7 +154,7 @@ def welcome(database, session, path, language, *, news, issues):
         feeds += discovery("/news.atom", title + ": " + _label(locale, "label_news_latest", html=False))
     if caller and session.project_links:
         feeds += discovery("/activity.atom", title + ": " + _label(locale, "label_activity", html=False))
-    parts = [_start(title, STYLE, head=feeds, language=locale),
+    parts = [_start(title, STYLE + theme_style(site.get("ui_theme")), head=feeds, language=locale),
              f"<header>{home}<h1>{escape(title)}</h1>{nav}</header>", '<div class="columns">']
     if text.strip():
         payload = dict(blocks={"welcome": text}, formatting=formatting, issues=references,

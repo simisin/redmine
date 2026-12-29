@@ -34,6 +34,7 @@ from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_names import SEGMENT_SAFE, _titleize
 from python_core_wiki_recent import resolve_recent
 from python_core_wiki_render import MAX_OUTPUT, index_html
+from python_core_wiki_tables import valid_selection
 from python_core_wiki_sections import section_levels
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
@@ -150,7 +151,12 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     allowed = set() if index or route["version"] else {"version"}
     if not index and not route["version"] and not route["format"]:
         allowed.add("parent")
+        if session:
+            allowed.add("sort_table")
     params = query_parameters(query, allowed)
+    preferences = {}
+    if "sort_table" in params and (len(params) != 1 or not valid_selection(params["sort_table"])):
+        raise InvalidProjectQuery
     if "version" in params and "parent" in params:
         raise InvalidProjectQuery
     version = route["version"] or params.get("version")
@@ -232,6 +238,14 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 storage = FileChanges(path, files) if download else None
                 prepare_images(db, pages, includes, storage=storage, thumbnails=thumbnails)
             formatting = wiki_format(db)
+            if session and not download and not version:
+                site = dict(db.execute("SELECT name,value FROM settings WHERE name IN ('ui_theme','wiki_tablesort_enabled')"))
+                if site.get("ui_theme"):
+                    preferences["theme"] = site["ui_theme"]
+                if site.get("wiki_tablesort_enabled") == "1":
+                    preferences["table_sort"] = params.get("sort_table", "")
+                elif "sort_table" in params:
+                    raise InvalidProjectQuery
             texts = [page["text"] for group in (pages, includes) for page in group.values()]
             issues = resolve_issues(db, caller, texts, language, formatting) if issue_links else {}
             recent = resolve_recent(db, caller, project, texts)
@@ -250,7 +264,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
                                create=create and not download, links=links, includes=includes, recent=recent, origin=origin,
                                issues=issues, multiple=bool(index), inline=not download, export=export,
-                               edits=edits, version=version))
+                               edits=edits, version=version, **preferences))
     if subscription:
         # Only a navigation link enters the sandbox. The form lives on its own page.
         content = content.replace(b"<main>", f"<main><nav>{subscription}</nav>".encode(), 1)

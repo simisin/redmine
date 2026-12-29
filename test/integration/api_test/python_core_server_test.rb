@@ -1448,6 +1448,87 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser site admin saves display preferences for Rails and local pages' do
+    with_browser_user do |user, password|
+      with_settings(:ui_theme => '', :default_language => 'en', :user_format => :firstname_lastname,
+                    :thumbnails_size => '100', :wiki_tablesort_enabled => '0') do
+        user.update_column(:admin, true)
+        @browser_modes = {'SITE_ADMIN_MODE' => 'edit'}
+        browser_login(user, password)
+        path = '/settings/edit?tab=display'
+        fields = preference_fields(path, password)
+        assert_equal 15, fields.keys.grep(/\Asettings\[/).size
+        fields.merge!('settings[ui_theme]' => 'alternate', 'settings[default_language]' => 'ja',
+                      'settings[user_format]' => 'username', 'settings[thumbnails_size]' => '120',
+                      'settings[wiki_tablesort_enabled]' => '1')
+        browse(path, fields.merge('settings[thumbnails_size]' => '-1'), :status => 422)
+        browse(path, fields, :status => 302, :location => '/settings?tab=display')
+        Setting.clear_cache
+        assert_equal 'alternate', Setting.ui_theme
+        assert_equal 'ja', Setting.default_language
+        assert_equal :username, Setting.user_format
+        assert_equal '120', Setting.thumbnails_size
+        assert Setting.wiki_tablesort_enabled?
+        assert_includes browse('/').at_css('style').text, 'color:#125566'
+        browse(path, fields, :status => 409)
+      end
+    end
+  end
+
+  test 'direct browser site admin saves new project defaults and directory columns for Rails' do
+    with_browser_user do |user, password|
+      user.update_column(:admin, true)
+      @browser_modes = {'SITE_ADMIN_MODE' => 'edit', 'PROJECT_MODE' => 'read+create'}
+      names = %w[default_projects_public default_projects_modules default_projects_tracker_ids new_project_user_role_id
+                 sequential_project_identifiers project_list_display_type project_list_defaults default_project_query]
+      original = Setting.where(:name => names).map(&:attributes)
+      begin
+        Setting.where(:name => names).delete_all
+        Setting.clear_cache
+        Setting.project_list_defaults = {:column_names => %w[name identifier]}
+        browser_login(user, password)
+        path = '/settings/edit?tab=projects'
+        trackers = 'settings[default_projects_tracker_ids][]'
+        modules = 'settings[default_projects_modules][]'
+        fields = preference_fields(path, password)
+        assert_equal ['', '*'], fields.fetch(trackers)
+        assert_equal '1', fields.fetch('settings[project_list_defaults][column_names][name]')
+        browse(path, fields, :status => 302, :location => '/settings?tab=projects')
+        assert_equal 1, Setting.where(:name => names).count
+        tracker = Tracker.sorted.first!
+        fields.merge!(trackers => ['', tracker.id.to_s], modules => ['', 'issue_tracking', 'wiki'],
+                      'settings[default_projects_public]' => '0', 'settings[project_list_display_type]' => 'list',
+                      'settings[project_list_defaults][column_names][name]' => '2',
+                      'settings[project_list_defaults][column_names][identifier]' => '1')
+        browse(path, fields, :status => 302, :location => '/settings?tab=projects')
+        Setting.clear_cache
+        assert_equal %w[identifier name], Setting.project_list_defaults.symbolize_keys.fetch(:column_names)
+        assert_equal 'list', Setting.project_list_display_type
+        assert_equal %w[issue_tracking wiki], Setting.default_projects_modules
+        assert_equal [tracker.id.to_s], Setting.default_projects_tracker_ids
+        project = Project.new
+        assert_not project.is_public?
+        assert_equal [tracker.id], project.tracker_ids
+        assert_equal %w[issue_tracking wiki], project.enabled_module_names.sort
+        assert browse('/projects/new').at_css('input[value="wiki"][checked]')
+        assert_nil browse('/projects/new').at_css('input[value="news"][checked]')
+        fields = preference_fields(path, password)
+        browse(path, fields.merge(trackers => ['']), :status => 302)
+        Setting.clear_cache
+        assert_empty Project.new.tracker_ids
+        fields = preference_fields(path, password)
+        browse(path, fields.merge(trackers => ['', '*']), :status => 302)
+        Setting.clear_cache
+        assert_nil Setting.default_projects_tracker_ids
+        assert_equal Tracker.sorted.ids, Project.new.tracker_ids
+      ensure
+        Setting.where(:name => names).delete_all
+        Setting.insert_all!(original) if original.any?
+        Setting.clear_cache
+      end
+    end
+  end
+
   test 'direct browser site admin edits general settings with REST disabled and live authorization' do
     with_browser_user do |user, password|
       with_settings(:rest_api_enabled => '0', :app_title => 'First title', :welcome_text => 'Original',
@@ -5944,6 +6025,23 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       @browser_cookie = result['cookie'].end_with?('=') ? nil : result['cookie']
     end
     raw ? result['html'] : Nokogiri::HTML(result['html'])
+  end
+
+  def preference_fields(path, password)
+    form = browse(path).at_css("form[action='#{path}']")
+    fields = {'sudo_password' => password}
+    form.css('input[name]').each do |input|
+      next if input['type'] == 'password' || (input['type'] == 'checkbox' && !input['checked'])
+
+      key = input['name']
+      if key.end_with?('[]')
+        (fields[key] ||= []) << input['value']
+      else
+        fields[key] = input['value']
+      end
+    end
+    form.css('select').each {|select| fields[select['name']] = select.at_css('option[selected]')['value']}
+    fields
   end
 
   def browser_fields(path, action=path, method=nil)
