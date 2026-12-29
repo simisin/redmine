@@ -74,8 +74,17 @@ FACTOR_EVENTS = {
 SECURITY_SETTINGS = frozenset({
     "login_required", "self_registration", "lost_password", "twofa", "password_required_char_classes",
     "password_min_length", "password_max_age", "session_lifetime", "session_timeout",
-    "rest_api_enabled", "jsonp_enabled", "webhooks_enabled",
+    "rest_api_enabled", "jsonp_enabled", "webhooks_enabled", "enabled_scm", "sys_api_enabled", "sys_api_key",
+    "mail_handler_api_enabled", "mail_handler_api_key",
 })
+
+
+def enqueue_test(db, uid, login):
+    rows = db.execute("SELECT id,address FROM email_addresses WHERE user_id=? AND is_default=TRUE LIMIT 2",
+                      (uid,)).fetchall()
+    if len(rows) != 1 or rows[0][1] == "admin@dummy.invalid" or not valid_recipient(rows[0][1]):
+        raise ValueError("Missing primary test address")
+    _store(db, login, login, [("test", uid, *rows[0])])
 
 
 def enqueue_settings(db, actor, changes):
@@ -219,6 +228,10 @@ def _message(db, row):
         url = origin + "/my/account"
         subject = f"[{title}] {translate('mail_subject_security_notification')}"
         lines = [notice, url]
+    elif kind == "test":
+        url = origin + "/"
+        subject = f"[{title}] Redmine test"
+        lines = ["This is a test email sent by Redmine.", url]
     elif kind in LINKS:
         link = delivery_link(db, row, origin, datetime.now(UTC))
         if not link:
@@ -302,6 +315,7 @@ def _recipient(db, row):
                 SELECT 1 FROM email_addresses WHERE lower(address)=lower(:address)))
             OR (e.address=:address AND (
                 (:kind='account' AND u.login=:subject_login AND e.is_default=TRUE AND u.status IN (1,2))
+                OR (:kind='test' AND u.status=1 AND u.admin=TRUE AND e.is_default=TRUE)
                 OR (:kind='activated' AND e.is_default=TRUE AND u.status=1)
                 OR (:kind='register' AND e.is_default=TRUE AND u.status=2)
                 OR (:kind='recovery' AND u.status=1)

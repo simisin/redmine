@@ -24,7 +24,7 @@ from python_core_browser import (
 from python_core_browser_sessions import COOKIE, BrowserRedirect, LoginAttempts
 from python_core_registration import ACCOUNT_PATHS, registration_request
 from python_core_self_delete import SELF_DELETE, self_delete_request
-from python_core_site_admin import SETTINGS_LIMIT, SITE_PATHS, site_admin
+from python_core_site_admin import SETTINGS_LIMIT, SITE_PATHS, TEST_EMAIL, site_admin
 from python_core_pairing import pairing_methods, pairing_request
 from python_core_twofa import CONFIRM, VERIFY, Authenticator
 from python_core_welcome import welcome
@@ -666,7 +666,8 @@ class PythonCore:
         attachment_form = ATTACHMENT_FORM.fullmatch(path) if self.browser_attachment_mode != "off" and not header_auth else None
         if attachment_form and attachment_form["id"] and method != "POST":
             attachment_form = None
-        site_page = self.browser_site_admin_mode != "off" and path in SITE_PATHS
+        site_page = (self.browser_site_admin_mode != "off" and path in SITE_PATHS
+                     and (path != TEST_EMAIL or self.browser_site_admin_mode == "edit"))
         use_groups = self.browser_group_admin_mode != "off" and not header_auth
         group_page = GROUP_ADMIN.fullmatch(path) if use_groups or self.group_mode != "off" else None
         browser_groups = use_groups and group_page
@@ -1117,7 +1118,7 @@ class PythonCore:
             allowed = group_methods(group_page, self.group_write_mode != "off")
         elif site_page:
             edit = path == "/settings/edit" and self.browser_site_admin_mode == "edit"
-            allowed = ("GET", "HEAD", "POST") if edit else ("GET", "HEAD")
+            allowed = ("POST",) if path == TEST_EMAIL else ("GET", "HEAD", "POST") if edit else ("GET", "HEAD")
         elif browser_users:
             allowed = admin_methods(user_page, self.browser_user_admin_mode == "edit", browser=True)
         elif admin_page:

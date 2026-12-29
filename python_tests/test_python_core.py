@@ -20985,6 +20985,104 @@ Last & final' WHERE id=1;
                 | {f"settings[{k}]": v for k, v in values.items()}
                 | {"settings[password_required_char_classes][]": ["", "uppercase", "digits"]})
 
+    async def test_site_admin_notifications_and_test_recipient(self):
+        password, _ = self._site_admin_credentials()
+        path = "/settings/edit?tab=notifications"
+        test = "/admin/test_email"
+        headers = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            self.assertEqual(405, (await client.get(test)).status_code)
+            data = self._admin_fields(page, path) | {"sudo_password": password}
+            data.update({"settings[mail_from]": "Team <team@example.test>", "settings[emails_header]": "First\r\nSecond",
+                         "settings[emails_footer]": "End", "settings[plain_text_mail]": "1",
+                         "settings[show_status_changes_in_mail_subject]": "0",
+                         "settings[notified_events][]": ["", "news_added", "issue_updated"]})
+            for name, value, status in (("mail_from", "a@example.test\nBcc: b@example.test", 422),
+                                        ("mail_from", "a@example.test,b@example.test", 422),
+                                        ("emails_header", "a" * 16385, 422), ("notified_events][]", ["", "unknown"], 400)):
+                invalid = data | {f"settings[{name}]": value}
+                self.assertEqual(status, (await client.post(path, data=invalid, headers=headers)).status_code)
+            self.assertEqual(302, (await client.post(path, data=data, headers=headers)).status_code)
+            request = self._admin_fields(page, test) | {"sudo_password": password}
+            self.assertEqual(409, (await client.post(test, data=request, headers=headers)).status_code)
+            request.update(self._admin_fields(await client.get(path), test))
+            for extra, status in (({"address": "other@example.test"}, 400), ({"sudo_password": "wrong"}, 403)):
+                self.assertEqual(status, (await client.post(test, data=request | extra, headers=headers)).status_code)
+            self.assertEqual(202, (await client.post(test, data=request, headers=headers)).status_code)
+            mail = user_mail.local_queue.claim(self.path)[1]
+            self.assertEqual("Test@example.test", mail["To"])
+            self.assertEqual("Team <team@example.test>", mail["From"])
+            self.assertIn("First\nSecond", mail.get_content())
+            self.assertIn("test email", mail.get_content())
+            self.assertEqual(202, (await client.post(test, data=request, headers=headers)).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
+
+    async def test_site_admin_service_keys_and_rules(self):
+        password, _ = self._site_admin_credentials()
+        path = "/settings/edit?tab=mail_handler"
+        headers = {"Origin": "https://redmine.example"}
+        key = "example-service-value-123"
+        async with self._browser(browser_site_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            data = self._admin_fields(page, path) | {"sudo_password": password}
+            data.update({f"settings[mail_handler_{k}]": v for k, v in dict(
+                body_delimiters="^Reply", excluded_filenames="img", enable_regex_delimiters="1",
+                enable_regex_excluded_filenames="0", preferred_body_part="html", api_enabled="1", api_key=key).items()})
+            for name, value in (("body_delimiters", "("), ("api_key", ""), ("api_key", "short")):
+                invalid = data | {f"settings[mail_handler_{name}]": value}
+                response = await client.post(path, data=invalid, headers=headers)
+                self.assertEqual(422, response.status_code)
+                self.assertNotIn(key, response.text)
+            self.assertEqual(302, (await client.post(path, data=data, headers=headers)).status_code)
+            page = await client.get(path)
+            self.assertNotIn(key, page.text)
+            data.update(self._admin_fields(page, path))
+            data.update({"settings[mail_handler_api_key]": "", "settings[mail_handler_preferred_body_part]": "plain"})
+            self.assertEqual(302, (await client.post(path, data=data, headers=headers)).status_code)
+            notices = self.db.execute("SELECT event_address FROM python_user_notifications").fetchall()
+            self.assertTrue(notices)
+            self.assertEqual(["mail_handler_api_enabled", "mail_handler_api_key"], json.loads(notices[0][0]))
+            self.assertNotIn(key, repr(notices))
+            mail = user_mail.local_queue.claim(self.path)[1]
+            self.assertNotIn(key, mail.get_body(preferencelist=("plain",)).get_content())
+            path = "/settings/edit?tab=repositories"
+            page = await client.get(path)
+            self.assertNotIn("private-setting", page.text)
+            data = self._admin_fields(page, path) | {"sudo_password": password}
+            data.update({f"settings[{k}]": v for k, v in dict(
+                sys_api_key="", sys_api_enabled="0", autofetch_changesets="0", repository_log_display_limit="1",
+                commit_logtime_enabled="0", commit_logtime_activity_id="0", commit_cross_project_ref="1",
+                commit_ref_keywords="references", commit_logs_formatting="1").items()})
+            data["settings[enabled_scm][]"] = ["", "Git"]
+            rule = "settings[commit_update_keywords][0]"
+            data.update({rule + "[keywords]": "fixes", rule + "[status_id]": "1",
+                         rule + "[if_tracker_id]": "2", rule + "[done_ratio]": "100"})
+            for name, value, status in ((rule + "[status_id]", "999", 400), (rule + "[done_ratio]", "13", 400),
+                                        ("settings[repository_log_display_limit]", "0", 422)):
+                response = await client.post(path, data=data | {name: value}, headers=headers)
+                self.assertEqual(status, response.status_code)
+                if status == 422:
+                    self.assertIn('value="fixes"', response.text)
+                    self.assertNotIn("settings[commit_update_keywords][1]", response.text)
+            self.db.executescript("UPDATE trackers SET name='Renamed' WHERE id=2;")
+            self.assertEqual(409, (await client.post(path, data=data, headers=headers)).status_code)
+            data.update(self._admin_fields(await client.get(path), path))
+            self.assertEqual(302, (await client.post(path, data=data, headers=headers)).status_code)
+            settings = dict(self.db.execute("SELECT name,value FROM settings"))
+            self.assertEqual(key, settings["mail_handler_api_key"])
+            self.assertEqual("private-setting", settings["sys_api_key"])
+            self.assertEqual("---\n- Git\n", settings["enabled_scm"])
+            self.assertIn('value="fixes"', (await client.get(path)).text)
+            self.db.executescript("""UPDATE settings SET value='---
+- status_id: ''1''
+  keywords: closes
+' WHERE name='commit_update_keywords';""")
+            self.assertIn('value="closes"', (await client.get(path)).text)
+
     async def test_site_admin_authentication_policy_and_delivery(self):
         password, _ = self._site_admin_credentials()
         self.db.executescript("""
@@ -21073,7 +21171,7 @@ Last & final' WHERE id=1;
             self.assertEqual(409, (await client.post(path, data=data, headers=headers)).status_code)
             event = self.db.execute("SELECT event_address FROM python_user_notifications WHERE kind='settings'").fetchone()
             self.assertEqual(["jsonp_enabled", "rest_api_enabled", "webhooks_enabled"], json.loads(event[0]))
-            self.db.executescript("UPDATE python_user_notifications SET event_address='[\"sys_api_key\"]';")
+            self.db.executescript("UPDATE python_user_notifications SET event_address='[\"mail_from\"]';")
             self.assertIsNone(user_mail.local_queue.claim(self.path)[1])
             data.update(self._admin_fields(await client.get(path), path))
             data["settings[rest_api_enabled]"] = "0"

@@ -20,7 +20,7 @@ from python_core_projects import (
 )
 from python_core_repository_stats import GRAPHS, charts, statistics
 from python_core_wiki_editor import FORM_POLICY
-from python_core_wiki_export import WikiDocument
+from python_core_wiki_export import WikiDocument, _render as render_markup, wiki_format
 from python_trackers_route import _id
 from python_core_wiki_render import MAX_OUTPUT, _start
 
@@ -151,6 +151,35 @@ def _messages(db, rid, ids):
     if len(rows) != len(ids) or len(result) != len(ids):
         raise ProjectNotFound
     return result
+
+
+def _history(db, repo, request, ids, more):
+    from python_core_repository_git import PAGE
+
+    settings = dict(db.execute("""SELECT name,value FROM settings
+        WHERE name IN ('repository_log_display_limit','commit_logs_formatting')"""))
+    if repo.action == "changes":
+        limit = settings.get("repository_log_display_limit", "100")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", limit or ""):
+            raise ValueError("Invalid file history limit")
+        remaining = int(limit) - ((request.page or 1) - 1) * PAGE
+        if remaining < 1:
+            raise ProjectNotFound
+        ids, more = ids[:remaining], more and remaining > len(ids)
+    formatting = wiki_format(db) if settings.get("commit_logs_formatting", "1") == "1" else ""
+    return ids, more, formatting
+
+
+def _fragments(messages, detail, formatting):
+    blocks = {sha: text if detail else text.partition("\n")[0][:300] for sha, (_, text) in messages.items()}
+    if formatting in ("common_mark", "textile") and blocks:
+        try:
+            return json.loads(render_markup(dict(blocks=blocks, formatting=formatting, links={}, images={},
+                                                 attachments={}, includes={}, issues={}, recent={})))
+        except (OSError, ValueError):
+            # Optional formatters may be absent on read-only installations.
+            pass
+    return {sha: f"<p>{escape(text)}</p>" for sha, text in blocks.items()}
 
 
 def _check_annotations(db, rid, lines):
@@ -306,6 +335,9 @@ def read_repository(database, credential, route, query, registry, root, overview
         if session and not (request.graph or request.patch or repo.action == "raw"):
             navigation = session.workspace_nav() + _switcher(db, repo, mapping, route["key"])
         policy = file_preview.policy(db) if repo.action in ("entry", "annotate", "diff") and not request.patch else None
+        formatting = ""
+        if repo.action in ("revision", "revisions", "changes"):
+            ids, more, formatting = _history(db, repo, request, ids, more)
         messages = _messages(db, repo.id, ids)
         if repo.action == "revision":
             content = _detail(db, caller, repo, route["key"], content, issues, writable, session)
@@ -327,7 +359,7 @@ def read_repository(database, credential, route, query, registry, root, overview
     if request.graph:
         document = WikiDocument(json.dumps(content[request.graph]).encode(), "json", None)
     else:
-        document = _render(route, repo, request, content, messages, ids, more, overview, navigation, policy)
+        document = _render(route, repo, request, content, messages, ids, more, overview, navigation, policy, formatting)
     return document.content, document.headers()
 
 
@@ -373,7 +405,7 @@ def _directory(entries, path, revision):
     return "".join(rows) or '<div class="row">Empty directory</div>'
 
 
-def _render(route, repo, request, content, messages, ids, more, overview, navigation, policy):
+def _render(route, repo, request, content, messages, ids, more, overview, navigation, policy, formatting):
     path, page = request.path, request.page or 1
     more = more and page < LAST_PAGE
     project = "/projects/" + route["key"]
@@ -424,13 +456,12 @@ def _render(route, repo, request, content, messages, ids, more, overview, naviga
     else:
         if repo.browse:
             parts.append(views.comparison(base, path, ids, messages))
+        fragments = _fragments(messages, repo.action == "revision", formatting)
         for sha in ids:
-            date, message = messages[sha]
+            date = messages[sha][0]
             url = f"{base}/revisions/{sha}"
             parts.append(f'<article><a href="{url}"><code>{sha[:12]}</code></a><time>{escape(date)}</time>')
-            if repo.action != "revision":
-                message = message.partition("\n")[0][:300]
-            parts.append(f'<p>{escape(message)}</p>')
+            parts.append(fragments[sha])
             if repo.browse:
                 parts.append(f'<a href="{url}/browse">Files</a><a href="{url}/diff">Diff</a>')
             parts.append("</article>")

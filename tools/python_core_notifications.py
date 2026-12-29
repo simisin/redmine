@@ -144,16 +144,19 @@ def translator(db, uid):
     return translate
 
 
+DEFAULT_FOOTER = (
+    "You have received this notification because you have either subscribed to it, or are involved in it.\n"
+    "To change your notification preferences, please click here: http://hostname/my/account"
+)
+
+
 def render(row, settings, project, login, url, subject, text, html):
     stamp = datetime.fromisoformat(row["created_on"]).replace(tzinfo=UTC)
     message = envelope(settings, row, url, stamp, subject, login)
     message["X-Redmine-Project"] = project["identifier"]
     intro = settings.get("emails_header") or ""
     # The Redmine default is used when the setting has never been saved.
-    footer = settings.get("emails_footer", (
-        "You have received this notification because you have either subscribed to it, or are involved in it.\n"
-        "To change your notification preferences, please click here: http://hostname/my/account"
-    )) or ""
+    footer = settings.get("emails_footer", DEFAULT_FOOTER) or ""
     message.set_content("\n\n".join(filter(None, (intro, text, "-- \n" + footer if footer else ""))))
     if settings.get("plain_text_mail") != "1":
         message.add_alternative(f"{escape(intro)}{html}<hr/>{escape(footer)}", subtype="html")
