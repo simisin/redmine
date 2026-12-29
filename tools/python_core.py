@@ -24,6 +24,7 @@ from python_core_browser import (
 from python_core_browser_sessions import COOKIE, BrowserRedirect, LoginAttempts
 from python_core_registration import ACCOUNT_PATHS, registration_request
 from python_core_self_delete import SELF_DELETE, self_delete_request
+from python_core_site_admin import SETTINGS_LIMIT, SITE_PATHS, site_admin
 from python_core_pairing import pairing_methods, pairing_request
 from python_core_twofa import CONFIRM, VERIFY, Authenticator
 from python_core_welcome import welcome
@@ -151,7 +152,7 @@ class PythonCore:
     def __init__(self, database: Path | ServerDatabase, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
-                 browser_self_delete_mode: str = "off",
+                 browser_self_delete_mode: str = "off", browser_site_admin_mode: str = "off",
                  browser_twofa_mode: str = "off", browser_registration_mode: str = "off",
                  account_write_mode: str = "off", account_email_mode: str = "off", browser_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off", agile_write_mode: str = "off",
@@ -265,6 +266,11 @@ class PythonCore:
         self.browser_self_delete_mode = browser_self_delete_mode
         self.manage_factors = browser_twofa_mode == "totp+manage"
         self.authenticator = Authenticator(manage=self.manage_factors) if browser_twofa_mode != "off" else None
+        if browser_site_admin_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid site administration mode")
+        if browser_site_admin_mode != "off" and self.browser_attempts is None:
+            raise ValueError("Site administration requires local browser authentication")
+        self.browser_site_admin_mode = browser_site_admin_mode
         if browser_user_admin_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser user administration mode")
         if browser_user_admin_mode != "off" and self.browser_attempts is None:
@@ -655,6 +661,7 @@ class PythonCore:
         attachment_form = ATTACHMENT_FORM.fullmatch(path) if self.browser_attachment_mode != "off" and not header_auth else None
         if attachment_form and attachment_form["id"] and method != "POST":
             attachment_form = None
+        site_page = self.browser_site_admin_mode != "off" and path in SITE_PATHS
         use_groups = self.browser_group_admin_mode != "off" and not header_auth
         group_page = GROUP_ADMIN.fullmatch(path) if use_groups or self.group_mode != "off" else None
         browser_groups = use_groups and group_page
@@ -827,7 +834,7 @@ class PythonCore:
         browser_fields = field_page and (use_activities if field_page["project"] else use_fields)
         if not browser_fields and self.field_admin_mode == "off":
             field_page = None
-        if server and not (browser or browser_deletion or browser_project or wizard or project or action or binary or time_issue or download or group_users
+        if server and not (browser or site_page or browser_deletion or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or search_page or autocomplete or repository or related or file_page or attachment_form or git_page
                            or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_form or wiki_action
@@ -886,7 +893,7 @@ class PythonCore:
         browser_members = use_members and member_page
         browser_gantt_save = gantt_save if use_gantt_preferences else None
         browser_agile = agile if use_session else None
-        admin_page = (settings or deletion or management or directory or overview or activity or personal or gantt_save or agile
+        admin_page = (site_page or settings or deletion or management or directory or overview or activity or personal or gantt_save or agile
                       or forum or content or file_page or roadmap
                       or field_page or workflow_page or role_page or member_page or group_page
                       or user_page)
@@ -898,7 +905,7 @@ class PythonCore:
         streaming = streaming or time_upload
         time_entry = TIME_PATH.fullmatch(path)
         browser_query = use_query_session and query_form is not None
-        browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
+        browser_editor = (site_page or delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_deletion or browser_settings or browser_members or browser_roadmap
                           or browser_files or browser_content or content_reaction or browser_users or browser_groups
                           or browser_roles or browser_workflows or browser_fields or browser_import or attachment_form or archive or git_page)
@@ -1103,6 +1110,9 @@ class PythonCore:
                             if verb in ("GET", "HEAD", "POST"))
         elif group_page:
             allowed = group_methods(group_page, self.group_write_mode != "off")
+        elif site_page:
+            edit = path == "/settings/edit" and self.browser_site_admin_mode == "edit"
+            allowed = ("GET", "HEAD", "POST") if edit else ("GET", "HEAD")
         elif browser_users:
             allowed = admin_methods(user_page, self.browser_user_admin_mode == "edit", browser=True)
         elif admin_page:
@@ -1187,7 +1197,7 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (browser or browser_deletion or browser_project or related or issue_interaction or browser_upload or delegated or subscription
+            elif not (browser or site_page or browser_deletion or browser_project or related or issue_interaction or browser_upload or delegated or subscription
                       or project or binary or attachment_form or git_page or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or field_page or management or settings or category or version
@@ -1213,7 +1223,9 @@ class PythonCore:
                 return await respond(400)
             length = int(lengths[0])
             limit = WORKFLOW_LIMIT if workflow_page or field_page or attachment_form else EDIT_LIMIT if editing else WRITE_LIMIT
-            if journal or journal_form or quote_form:
+            if site_page:
+                limit = SETTINGS_LIMIT
+            elif journal or journal_form or quote_form:
                 limit = JOURNAL_LIMIT
             elif browser_agile or browser and path != "/my/account" or emails or account and method == "PUT":
                 limit = WRITE_LIMIT
@@ -1591,6 +1603,13 @@ class PythonCore:
                             deletable=self.browser_group_delete_mode != "off",
                         )
                         return await respond(*browser_response(result, workspace=session))
+                    if site_page:
+                        result = await asyncio.to_thread(
+                            site_admin, self.database, path, method, raw_query, headers, bytes(payload), session,
+                            self.browser_attempts, writable=self.browser_site_admin_mode == "edit", projects=use_management,
+                            users=use_users, groups=use_groups, roles=use_roles, workflows=use_workflows, fields=use_fields,
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if browser_users:
                         edit = self.browser_user_admin_mode == "edit"
                         storage = self.files if self.browser_user_delete_mode == "delete+files" else None
@@ -1705,7 +1724,7 @@ class PythonCore:
                             use_users, use_groups, use_roles, use_workflows, use_fields,
                             manage_emails=self.browser_user_emails, authenticator=self.authenticator,
                             registration=self.registration_attempts is not None,
-                            self_delete=self.browser_self_delete_mode != "off",
+                            self_delete=self.browser_self_delete_mode != "off", site_admin=self.browser_site_admin_mode != "off",
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -2193,6 +2212,7 @@ def create_app() -> PythonCore:
         account_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE", "off"),
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_twofa_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TWOFA_MODE", "off"),
+        browser_site_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_SITE_ADMIN_MODE", "off"),
         browser_self_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_SELF_DELETE_MODE", "off"),
         browser_registration_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REGISTRATION_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),

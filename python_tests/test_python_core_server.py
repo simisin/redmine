@@ -341,6 +341,27 @@ class ServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.execute(server.SESSION_UPDATE)
 
+    def test_site_admin_general_settings_grants_are_browser_only(self):
+        config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
+        op = WriteOperation.BROWSER_GENERAL_SETTINGS
+        with patch.object(server, "_open") as connect:
+            with self.assertRaisesRegex(ValueError, "local browser"):
+                with server.server_snapshot(config, False, op):
+                    self.fail("Unexpected REST access")
+            connect.assert_not_called()
+        db = MagicMock()
+        writer = server.Writer(db, "mysql", False, op, browser=True)
+        writer.execute("UPDATE settings SET value=?,updated_on=? WHERE name=?", ("Site", None, "app_title"))
+        writer.execute("INSERT INTO settings(name,value,updated_on) VALUES(?,?,?)", ("app_title", "Site", None))
+        for query in ("UPDATE settings SET name=? WHERE name=?", "DELETE FROM settings WHERE name=?",
+                      "UPDATE users SET admin=? WHERE id=?", "INSERT INTO tokens(value) VALUES(?)"):
+            with self.assertRaises(ValueError):
+                writer.execute(query)
+        session = server.Writer(db, "mysql", False, WriteOperation.BROWSER_SESSION, browser=True)
+        with self.assertRaises(ValueError):
+            session.execute("UPDATE settings SET value=? WHERE name=?", ("Site", "app_title"))
+        self.assertEqual(2, db.cursor.call_count)
+
     def test_browser_self_delete_grants_only_add_factor_replay_protection(self):
         db = MagicMock()
         writer = server.Writer(db, "mysql", True, WriteOperation.BROWSER_SELF_DELETE, browser=True)

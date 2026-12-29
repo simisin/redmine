@@ -1448,6 +1448,87 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser site admin edits general settings with REST disabled and live authorization' do
+    with_browser_user do |user, password|
+      with_settings(:rest_api_enabled => '0', :app_title => 'First title', :welcome_text => 'Original',
+                    :feeds_limit => '15', :reactions_enabled => '1') do
+        @browser_modes = {'SITE_ADMIN_MODE' => 'edit', 'USER_ADMIN_MODE' => 'read'}
+        browser_login(user, password)
+        browse('/admin', :status => 403)
+        user.update_column(:admin, true)
+        assert browse('/my/account').at_css('a[href="/admin"]')
+        index = browse('/admin')
+        assert index.at_css('a[href="/users"]')
+        assert index.at_css('a[href="/settings"]')
+        assert_nil index.at_css('a[href="/groups"]')
+        path = '/settings/edit'
+        form = browse('/settings?tab=general').at_css("form[action='#{path}']")
+        fields = form.css('input[name]').to_h {|input| [input['name'], input['value']]}
+        form.css('select').each {|select| fields[select['name']] = select.at_css('option[selected]')['value']}
+        fields.merge!('sudo_password' => password, 'settings[app_title]' => 'Team <Board>',
+                      'settings[welcome_text]' => 'Shared homepage', 'settings[feeds_limit]' => '12',
+                      'settings[reactions_enabled]' => '0')
+        browse(path, fields.merge('settings[feeds_limit]' => '-1'), :status => 422)
+        assert_equal 'First title', Setting.find_by!(:name => 'app_title').value
+        user.update_column(:admin, false)
+        browse(path, fields, :status => 403)
+        user.update_column(:admin, true)
+        Setting.where(:name => 'feeds_limit').delete_all
+        browse(path, fields, :status => 409)
+        fields.merge!(browser_fields('/settings', path))
+        browse(path, fields, :status => 302, :location => '/settings?tab=general')
+        Setting.clear_cache
+        assert_equal 'Team <Board>', Setting.app_title
+        assert_equal 'Shared homepage', Setting.welcome_text
+        assert_equal '12', Setting.feeds_limit
+        assert_not Setting.reactions_enabled?
+        assert_not Setting.rest_api_enabled?
+        assert_equal 1, Setting.where(:name => 'feeds_limit').where.not(:updated_on => nil).count
+        assert_equal 'Team <Board>', browse('/').at_css('h1').text
+        browse(path, fields, :status => 409)
+        @browser_modes['SITE_ADMIN_MODE'] = 'read'
+        assert_nil browse('/settings').at_css('form')
+        browse(path, fields, :status => 405)
+      end
+    end
+  end
+
+  test 'direct browser self delete requires a fresh Rails authenticator code' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    password = SecureRandom.hex(18) + 'Az!'
+    user = User.generate!(:language => 'en', :password => password, :password_confirmation => password)
+    with_settings(:rest_api_enabled => '0', :twofa => '2', :unsubscribe => '1') do
+      Dir.mktmpdir do |directory|
+        @browser_modes = {'TWOFA_MODE' => 'totp', 'SELF_DELETE_MODE' => 'delete'}
+        @twofa_key = File.join(directory, 'derived')
+        seed = ROTP::Base32.random
+        Redmine::Configuration.with 'database_cipher_key' => SecureRandom.hex(32) do
+          File.open(@twofa_key, 'wb', 0o600) {|file| file.write(Redmine::Ciphering.cipher_key)}
+          user.update!(:twofa_totp_key => seed, :twofa_scheme => 'totp')
+        end
+        backup = Token.create!(:user => user, :action => 'twofa_backup_code')
+        backup.update_column(:value, SecureRandom.hex(6))
+        target = '/account/twofa'
+        confirm = "#{target}/confirm"
+        browser_login(user, password, confirm)
+        fields = browser_fields(confirm, target).merge('twofa_code' => backup.value)
+        browse(target, fields, :status => 302, :location => '/my/account')
+        assert_equal [user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+        path = '/my/account/destroy'
+        fields = browser_fields(path).merge('password' => password, 'confirm' => '1')
+        browse(path, fields.merge('twofa_code' => backup.value), :status => 401)
+        assert User.exists?(user.id)
+        code = ROTP::TOTP.new(seed).at(Process.clock_gettime(Process::CLOCK_REALTIME).to_i)
+        browse(path, fields.merge('twofa_code' => code), :status => 302, :location => '/')
+        assert_not User.exists?(user.id)
+        assert_nil @browser_cookie
+      end
+    end
+  ensure
+    user.destroy! if user && User.exists?(user.id)
+  end
+
   test 'direct browser self delete rechecks policy and preserves shared history without REST' do
     enable_files
     @browser_files = @files
@@ -1485,9 +1566,15 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       assert_equal User.anonymous.id, file.reload.author_id
       assert_equal 'Keep this history', File.binread(stored_path(file))
     end
+    # The test server stores uploads outside Rails' attachment directory.
+    admin = User.generate!(:admin => true)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    assert_save 204, 'DELETE', "/attachments/#{file.id}.json"
+    assert_not File.exist?(stored_path(file))
   ensure
     https!(false)
-    file&.destroy!
+    admin&.destroy!
+    file.destroy! if file && Attachment.exists?(file.id)
     project&.reload&.destroy!
     user.destroy! if user && User.exists?(user.id)
   end

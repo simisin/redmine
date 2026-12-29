@@ -20914,6 +20914,151 @@ Last & final' WHERE id=1;
             self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
         return self._local_password(), key
 
+    def _site_admin_credentials(self):
+        password, key = self._browser_user_admin()
+        self.db.executescript("""
+            ALTER TABLE settings ADD COLUMN updated_on TEXT;
+            DELETE FROM settings WHERE name IN ('app_title','host_name','protocol','welcome_text');
+            INSERT INTO settings(name,value) VALUES('app_title','Original'),('host_name','redmine.example'),
+                ('protocol','https'),('sys_api_key','private-setting');
+        """)
+        return password, key
+
+    def _general_settings(self, review, password):
+        values = dict(app_title="Team <Board>", welcome_text="Hi & welcome!\r\nSecond line",
+                      per_page_options="10, 20,50", search_results_per_page="25", activity_days_default="14",
+                      feeds_limit="12", text_formatting="", cache_formatted_text="1", wiki_compression="gzip",
+                      reactions_enabled="0")
+        return (self._admin_fields(review, "/settings/edit") | {"sudo_password": password}
+                | {f"settings[{k}]": v for k, v in values.items()})
+
+    async def test_site_admin_navigation_and_read_only_general_settings(self):
+        password, key = self._site_admin_credentials()
+        for options in ({"browser_site_admin_mode": "read"}, {"browser_mode": "local", "browser_site_admin_mode": "write"}):
+            with self.assertRaises(ValueError):
+                self._account_client(**options)
+        async with self._browser() as client:
+            await self._sign_in(client, password)
+            self.assertNotIn('href="/admin"', (await client.get("/my/account")).text)
+            for path in ("/admin", "/settings", "/settings/edit"):
+                self.assertEqual(404, (await client.get(path)).status_code)
+        async with self._browser(browser_site_admin_mode="read", browser_group_admin_mode="read",
+                                 browser_user_admin_mode="read", browser_workflow_mode="read") as client:
+            self.assertEqual("/login", (await client.get("/admin")).headers["location"])
+            self.assertEqual(403, (await client.get("/settings", headers=key)).status_code)
+            await self._sign_in(client, password)
+            self.assertIn('href="/admin"', (await client.get("/my/account")).text)
+            index = await client.get("/admin")
+            for path in ("/settings", "/users", "/groups", "/workflows", "/trackers", "/issue_statuses"):
+                self.assertIn(f'href="{path}"', index.text)
+            for path in ("/admin/projects", "/custom_fields", "/roles"):
+                self.assertNotIn(f'href="{path}"', index.text)
+            for path in ("/admin", "/settings?tab=general", "/settings/edit"):
+                response = await client.get(path)
+                self.assertEqual(200, response.status_code)
+                self.assertIn("no-store", response.headers["cache-control"])
+                self.assertNotIn("private-setting", response.text)
+                self.assertNotIn("<form", response.text)
+                self.assertEqual(405, (await client.post(path, data={"x": "1"})).status_code)
+                head = await client.head(path)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+            self.assertIn("https://redmine.example", response.text)
+            self.assertIn('value="Original"', response.text)
+            self.assertEqual(400, (await client.get("/settings?tab=authentication")).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            for path in ("/admin", "/settings", "/settings/edit"):
+                self.assertEqual(403, (await client.get(path)).status_code)
+            self.assertNotIn('href="/admin"', (await client.get("/my/account")).text)
+
+    async def test_site_admin_general_settings_validate_review_and_live_rights(self):
+        password, _ = self._site_admin_credentials()
+        url = "/settings/edit"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            form = self._general_settings(await client.get("/settings"), password)
+            self.assertEqual(403, (await client.post(url, data=form)).status_code)
+            async def submit(**changes):
+                return await client.post(url, headers=origin, data=form | changes)
+
+            for key, value in (("authenticity_token", "bad"), ("sudo_password", "invalid")):
+                failure = await submit(**{key: value})
+                self.assertEqual(403, failure.status_code)
+                self.assertNotIn(password, failure.text)
+            for key, value in (("host_name", "elsewhere"), ("protocol", "http"), ("rest_api_enabled", "1"),
+                               ("sys_api_key", ""), ("wiki_compression", "zip"), ("text_formatting", "unknown"),
+                               ("reactions_enabled", "true"), ("feeds_limit", ["1", "2"])):
+                self.assertEqual(400, (await submit(**{f"settings[{key}]": value})).status_code)
+            partial = dict(form)
+            del partial["settings[app_title]"]
+            self.assertEqual(400, (await client.post(url, headers=origin, data=partial)).status_code)
+            for key, value in (("app_title", "Title\nheader"), ("app_title", " "), ("welcome_text", "a" * 49153),
+                               ("welcome_text", "\0"), ("welcome_text", "\x85"), ("welcome_text", "\uffff"),
+                               ("activity_days_default", "3661"), ("feeds_limit", "257"), ("per_page_options", " " * 513 + "5"),
+                               ("per_page_options", "10,0,40"), ("search_results_per_page", "101")):
+                rejected = await submit(**{f"settings[{key}]": value})
+                self.assertEqual(422, rejected.status_code)
+                self.assertNotIn(password, rejected.text)
+            self.assertEqual(("Original",), self.db.execute("SELECT value FROM settings WHERE name='app_title'").fetchone())
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await submit()).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21; UPDATE settings SET value='New' WHERE name='app_title';")
+            self.assertEqual(409, (await submit()).status_code)
+            self.db.executescript("INSERT INTO settings(name,value) VALUES('app_title','Duplicate');")
+            self.assertEqual(503, (await submit()).status_code)
+            self.assertEqual(503, (await client.get(url)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM settings WHERE name='welcome_text'").fetchone())
+
+    async def test_site_admin_general_settings_round_trip_long_unicode_and_skip_unchanged_defaults(self):
+        password, _ = self._site_admin_credentials()
+        url = "/settings/edit"
+        origin = {"Origin": "https://redmine.example"}
+        message = "\u754c" * (48 * 1024 // 3)
+        async with self._browser(browser_site_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            form = self._general_settings(await client.get(url), password)
+            form["settings[welcome_text]"] = message
+            form["settings[activity_days_default]"] = "10"
+            self.assertEqual(302, (await client.post(url, headers=origin, data=form)).status_code)
+            self.assertIn(message, (await client.get(url)).text)
+            self.assertFalse(self.db.execute("SELECT 1 FROM settings WHERE name='activity_days_default'").fetchone())
+            saved = self.db.execute("SELECT updated_on FROM settings WHERE name='welcome_text'").fetchone()
+            form.update(self._admin_fields(await client.get(url), url))
+            self.assertEqual(302, (await client.post(url, headers=origin, data=form)).status_code)
+            self.assertEqual(saved, self.db.execute("SELECT updated_on FROM settings WHERE name='welcome_text'").fetchone())
+
+    async def test_site_admin_general_settings_are_atomic_and_used_by_home(self):
+        password, _ = self._site_admin_credentials()
+        url = "/settings/edit"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            form = self._general_settings(await client.get(url), password)
+            self.db.executescript("""
+                CREATE TRIGGER block_general BEFORE INSERT ON settings WHEN NEW.name='welcome_text'
+                BEGIN SELECT RAISE(ABORT,'failed update'); END;
+            """)
+            self.assertEqual(503, (await client.post(url, headers=origin, data=form)).status_code)
+            self.assertEqual(("Original",), self.db.execute("SELECT value FROM settings WHERE name='app_title'").fetchone())
+            self.db.executescript("DROP TRIGGER block_general;")
+            saved = await client.post(url, headers=origin, data=form)
+            self.assertEqual(302, saved.status_code)
+            self.assertEqual("/settings?tab=general", saved.headers["location"])
+            self.assertEqual(409, (await client.post(url, headers=origin, data=form)).status_code)
+            rows = dict(self.db.execute("SELECT name,value FROM settings WHERE updated_on IS NOT NULL"))
+            self.assertEqual("Hi & welcome!\nSecond line", rows["welcome_text"])
+            self.assertEqual("Team <Board>", rows["app_title"])
+            self.assertEqual("gzip", rows["wiki_compression"])
+            self.assertEqual("0", rows["reactions_enabled"])
+            self.assertNotIn("protocol", rows)
+            self.assertNotIn("sys_api_key", rows)
+            review = await client.get(saved.headers["location"])
+            self.assertIn("Team &lt;Board&gt;", review.text)
+            home = await client.get("/")
+            self.assertIn("Team &lt;Board&gt;", home.text)
+            self.assertIn("Hi &amp; welcome!", home.text)
+            self.assertNotIn("Team <Board>", home.text)
+
     def _admin_fields(self, page, action):
         self.assertEqual(200, page.status_code)
         form = page.text.split(f'<form action="{action}" method="post"')[1].split("</form>")[0]

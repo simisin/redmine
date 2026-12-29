@@ -861,6 +861,11 @@ class WriteOperation(Enum):
     BROWSER_SESSION = frozenset({
         (sqlite3.SQLITE_UPDATE, "tokens", "updated_on"),
     })
+    BROWSER_GENERAL_SETTINGS = BROWSER_SESSION | {
+        (sqlite3.SQLITE_INSERT, "settings", None),
+        (sqlite3.SQLITE_UPDATE, "settings", "value"),
+        (sqlite3.SQLITE_UPDATE, "settings", "updated_on"),
+    }
     BROWSER_TOKENS = BROWSER_SESSION | {
         (sqlite3.SQLITE_INSERT, "tokens", None),
         (sqlite3.SQLITE_DELETE, "tokens", None),
@@ -1037,6 +1042,8 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
               local: bool = False, git_worker: str | None = None,
               project_worker: bool = False) -> Iterator[sqlite3.Connection]:
     worker = git_worker is not None
+    if operation is WriteOperation.BROWSER_GENERAL_SETTINGS and not local:
+        raise ValueError("Site settings require a local browser")
     if project_worker and (worker or local or anonymous or delivery or record_token_use or operation not in (
             WriteOperation.SCHEDULE_PROJECT, WriteOperation.DELETE_PROJECT, WriteOperation.DELIVER_PROJECT)):
         raise ValueError("Unsupported local project worker operation")
@@ -1184,6 +1191,7 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                          WriteOperation.BROWSER_PASSWORD, WriteOperation.BROWSER_REGISTER,
                          WriteOperation.BROWSER_ACTIVATE, WriteOperation.BROWSER_SEND_LINK,
                          WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_DASHBOARD,
+                         WriteOperation.BROWSER_GENERAL_SETTINGS,
                          WriteOperation.BROWSER_ADD_EMAIL,
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")
