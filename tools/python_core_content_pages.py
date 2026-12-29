@@ -402,7 +402,10 @@ def _detail(db, caller, project, grants, route, row, options, language):
     files = item["attachments"]
     downloads = options.downloads and (caller is None or caller.permits_scope("view_project"))
     if files:
-        parts.append("<h2>Attachments</h2><ul>")
+        parts.append("<h2>Attachments</h2>")
+        if options.session and downloads:
+            parts.append(options.session.attachment_link(module, rid))
+        parts.append("<ul>")
         for file in files:
             label = escape(file["filename"])
             if downloads:

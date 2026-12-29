@@ -838,6 +838,7 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
     parts.append(markup)
     if inline and page.get("attachments"):
         parts.append(_file_list(page["attachments"]))
+        parts.append(page.get("attachment_link", ""))
     if pdf and page.get("attachments"):
         parts.append("<h3>Attachments</h3><table>")
         for item in page["attachments"]:

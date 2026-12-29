@@ -2535,6 +2535,40 @@ before retrying. Normal copy permissions apply to existing attachments.
 Browser issue changes do not enable REST, bulk actions, file transfers or
 time logging. Configure [browser issue actions](#browser-issue-actions), file transfers and time tracking separately.
 
+### Browser attachment management
+
+On an exclusive plugin-free database copy, configure [local sign-in](#direct-browser-accounts)
+and [bound attachment storage](#binary-uploads-and-attachment-writes). Enable file
+access on each relevant parent. Set `REDMINE_PYTHON_CORE_BROWSER_ATTACHMENT_MODE`
+to `read` for attachment details and ZIP files, `edit` to also change filenames and
+descriptions, or `edit+delete` to also allow confirmed removal. The default is `off`.
+Existing upload and removal controls on parent forms retain their own switches.
+
+| Parent | Additional browser settings required for changes |
+| --- | --- |
+| Issues | `ISSUE_FILE_MODE=read+write` and `ISSUE_WRITE_MODE=update` or `create+update` |
+| Projects and versions | `PROJECT_FILE_MODE=edit` |
+| Wiki pages, news, documents and messages | Set the matching `WIKI_MODE`, `NEWS_MODE`, `DOCUMENT_MODE` or `FORUM_MODE` to `edit+files` |
+
+The table uses the `REDMINE_PYTHON_CORE_BROWSER_` prefix. On server databases
+grant the corresponding `UPDATE_ATTACHMENT` and `DELETE_ATTACHMENT` operations.
+Deletion uses the same journal, webhook and verified last-reference cleanup
+as direct attachment writes. Retain the cleanup worker for pending removals.
+Custom field files remain managed by their parent editors.
+
+Open **Attachment details** on a record to review its files. The current
+user needs access to the parent. Editing and deletion each check their own
+permissions. Submit the same-origin forms with their original tokens and
+revisions. Changes to the file list invalidate a pending batch edit. Reload
+after a conflict. Forms support up to 256 files and 768 KiB of encoded data.
+
+**Download all as ZIP** includes files from that record only. It requires
+a signed-in session even for public news. The smaller of the site's
+`bulk_download_max_size` (KiB) and 100 MiB applies before compression.
+Each file must pass the 64 MiB storage limit and integrity checks. Missing
+or invalid files prevent a partial archive. Duplicate names receive numeric
+suffixes. ZIP requests do not increment individual project download counts.
+
 ### Browser issue files
 
 Enable [browser issue reads](#browser-issue-reads) on a dedicated HTTPS

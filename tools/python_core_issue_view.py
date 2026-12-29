@@ -247,7 +247,10 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
             parts.append(f'<li><a href="/issues/{child["id"]}">#{child["id"]} {escape(child["subject"])}</a></li>')
         parts.append("</ul></section>")
     if issue.get("attachments"):
-        parts.append("<section><h2>Files</h2><ul>")
+        parts.append("<section><h2>Files</h2>")
+        if session:
+            parts.append(session.attachment_link("issues", issue["id"]))
+        parts.append("<ul>")
         for file in issue["attachments"]:
             if session:
                 parts.append(f'<li>{IssueFile(file["id"], file["filename"]).html(thumbnails)}</li>')

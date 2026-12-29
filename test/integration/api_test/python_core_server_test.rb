@@ -4542,6 +4542,53 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct browser attachment forms preserve shared data and enforce revisions across containers' do
+    with_file_browser do |_user, project, path|
+      version = Version.generate!(:project => project)
+      @browser_modes['ATTACHMENT_MODE'] = 'edit+delete'
+      data = "Same contents #{project.id}"
+      fields = browser_fields("#{path}/new", path).merge('upload' => ['files[]', 'notes.txt', data])
+      browse(path, fields, :status => 302)
+      browse(path, fields.merge('version_id' => version.id.to_s), :status => 302)
+      first = project.attachments.reload.sole
+      second = version.attachments.reload.sole
+      disk = stored_path(first)
+      assert_equal disk, stored_path(second)
+      group = "/attachments/projects/#{project.id}"
+      edit = "#{group}/edit"
+      release = "/attachments/versions/#{version.id}/edit"
+      list = browse(path)
+      assert list.at_css("a[href='#{edit}']")
+      assert list.at_css("a[href='#{release}']")
+      action = "/attachments/#{first.id}"
+      remove = browser_fields(edit, action).merge('confirm' => '1')
+      attrs = browser_fields(edit, group).merge("attachments[#{first.id}][filename]" => 'manual.txt',
+                                                "attachments[#{first.id}][description]" => 'Review <draft>')
+      browse(group, attrs.except('authenticity_token'), :status => 403)
+      browse(group, attrs, :status => 302, :location => edit)
+      browse(group, attrs, :status => 409)
+      browse(action, remove, :status => 409)
+      assert_equal 'manual.txt', first.reload.filename
+      assert_equal 'Review <draft>', first.description
+      assert_equal 'notes.txt', second.reload.filename
+      assert_equal({'manual.txt' => data}, JSON.parse(browse("#{group}/download", :raw => true)))
+      remove = browser_fields(edit, action).merge('confirm' => '1')
+      @browser_modes['PROJECT_FILE_MODE'] = 'read'
+      @browser_modes['ATTACHMENT_MODE'] = 'read'
+      assert_nil browse(edit).at_css("form[action='#{group}']")
+      browse(action, remove, :status => 403)
+      @browser_modes['PROJECT_FILE_MODE'] = 'edit'
+      @browser_modes['ATTACHMENT_MODE'] = 'edit+delete'
+      browse(action, remove, :status => 302, :location => "/projects/#{project.id}/files")
+      assert_not Attachment.exists?(first.id)
+      assert_equal data, File.binread(disk)
+      action = "/attachments/#{second.id}"
+      browse(action, browser_fields(release, action).merge('confirm' => '1'), :status => 302)
+      assert_not Attachment.exists?(second.id)
+      assert_not File.exist?(disk)
+    end
+  end
+
   test 'direct browser project files share storage with release files and count downloads in read mode' do
     with_file_browser do |user, project, path|
       version = Version.generate!(:project => project)
@@ -6280,7 +6327,13 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       response = await client.request(request, paths[0], headers=headers, data=payload, files=files)
                   cookie = response.headers.get("set-cookie")
                   flags = ("Secure", "HttpOnly", "Path=/", "SameSite=Strict")
-                  print(json.dumps(dict(status=response.status_code, html=response.text,
+                  if response.headers.get("content-type") == "application/zip" and paths[0].startswith("/attachments/"):
+                      import io, zipfile
+                      with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                          content = json.dumps({name: archive.read(name).decode() for name in archive.namelist()})
+                  else:
+                      content = response.text
+                  print(json.dumps(dict(status=response.status_code, html=content,
                                         location=response.headers.get("location"), cache=response.headers.get("cache-control"),
                                         cookie=cookie.split(";", 1)[0] if cookie else None,
                                         protected=bool(cookie and all(x in cookie for x in flags)))))

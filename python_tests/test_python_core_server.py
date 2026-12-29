@@ -319,6 +319,7 @@ class ServerTest(unittest.TestCase):
                           WriteOperation.UPDATE_GROUP, WriteOperation.DELETE_GROUP, WriteOperation.ADD_GROUP_USERS,
                           WriteOperation.REMOVE_GROUP_USERS, WriteOperation.CREATE_ROLE, WriteOperation.UPDATE_ROLE,
                           WriteOperation.UPDATE_PERMISSIONS, WriteOperation.DELETE_ROLE, WriteOperation.EDIT_WORKFLOWS,
+                          WriteOperation.UPDATE_ATTACHMENT, WriteOperation.DELETE_ATTACHMENT,
                           WriteOperation.STAGE_IMPORT, WriteOperation.RUN_ISSUE_IMPORT,
                           WriteOperation.RUN_TIME_IMPORT, WriteOperation.RUN_USER_IMPORT,
                           WriteOperation.CREATE_FIELD, WriteOperation.UPDATE_FIELD,

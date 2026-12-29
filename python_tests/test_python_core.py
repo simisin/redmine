@@ -42,7 +42,7 @@ import python_core_wiki_mail as wiki_mail
 from python_catalog import WriteOperation, account_snapshot
 from python_core_wiki_export import _render as release_render
 from python_core_wiki_sections import section_hash
-from python_core_locale import LOCALES, format_date
+from python_core_locale import LOCALES, caller_language, format_date
 from python_core_user_policy import password_hash
 from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
@@ -2567,6 +2567,183 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expected, response.status_code)
         if expected == 201:
             return response.json()["upload"]
+
+    async def _browser_attachment_pair(self, client, password):
+        await self._sign_in(client, password)
+        form = await client.get("/issues/1/edit")
+        a = await self._browser_upload(client, form, b"file A", "notes.txt")
+        b = await self._browser_upload(client, form, b"file B", "notes.txt")
+        self.db.executescript("DELETE FROM attachments WHERE container_type='Issue' AND container_id=1;")
+        with self.db:
+            self.db.execute("UPDATE attachments SET container_type='Issue',container_id=1 WHERE id IN (?,?)",
+                            (a["id"], b["id"]))
+        return a["id"], b["id"]
+
+    async def test_browser_attachment_edit_atomicity_and_revision(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled';")
+        base = "/attachments/issues/1"
+        edit = base + "/edit"
+        origin = {"Origin": "https://redmine.example"}
+        with self.assertRaises(ValueError):
+            self._browser_files(editor="create", browser_attachment_mode="edit")
+        async with self._browser_files() as client:
+            self.assertEqual(404, (await client.get(edit)).status_code)
+        async with self._browser_files(browser_attachment_mode="edit+delete", thumbnails="images") as client:
+            self.assertEqual("/login", (await client.get(edit)).headers["location"])
+            first, second = await self._browser_attachment_pair(client, password)
+            self.assertIn(edit, (await client.get("/issues/1")).text)
+            page = await client.get(edit)
+            data = self._issue_action_form(page, base)
+            for aid in (first, second):
+                data[f"attachments[{aid}][filename]"] = f"file-{aid}.txt"
+                data[f"attachments[{aid}][description]"] = "Draft <notes>"
+            self.assertEqual(403, (await client.post(base, data=data)).status_code)
+            for extra, status in (({"authenticity_token": "wrong"}, 403), ({"_method": "delete"}, 400),
+                                  ({"attachments[99][filename]": "other"}, 400),
+                                  ({f"attachments[{second}][filename]": ""}, 422)):
+                result = await client.post(base, headers=origin, data=data | extra)
+                self.assertEqual(status, result.status_code)
+                self.assertEqual(("notes.txt",), self.db.execute("SELECT filename FROM attachments WHERE id=?",
+                                                                 (first,)).fetchone())
+            invalid = {f"attachments[{aid}][filename]": "" for aid in (first, second)}
+            with patch("python_core_writes.caller_language", wraps=caller_language) as locale:
+                result = await client.post(base, headers=origin, data=data | invalid)
+                self.assertEqual(422, result.status_code)
+                self.assertEqual(2, result.text.count('role="alert"'))
+                locale.assert_called_once()
+            delete = f"/attachments/{first}"
+            old = self._issue_action_form(page, delete) | {"confirm": "1"}
+            self.assertEqual(302, (await client.post(base, data=data, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(base, data=data, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(delete, data=old, headers=origin)).status_code)
+            page = await client.get(edit)
+            self.assertIn("Draft &lt;notes&gt;", page.text)
+            self.assertEqual(b"file A", (await client.get(f"/attachments/download/{first}/file-{first}.txt")).content)
+            remove = self._issue_action_form(page, delete)
+            self.assertEqual(400, (await client.post(delete, data=remove, headers=origin)).status_code)
+            remove["confirm"] = "1"
+            other = f"/attachments/{second}"
+            self.assertEqual(403, (await client.post(other, data=remove, headers=origin)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(delete, data=remove, headers=origin)).status_code)
+            self.assertNotIn("Save changes", (await client.get(edit)).text)
+
+    async def test_browser_attachment_delete_journal_and_rollback(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :use_webhooks\n' WHERE id=8;
+            UPDATE webhooks SET user_id=23 WHERE id=3;
+        """)
+        async with self._browser_files(browser_attachment_mode="edit+delete", thumbnails="images") as client:
+            first, second = await self._browser_attachment_pair(client, password)
+            disk = self._disk_file(self.path.parent / "files", first)
+            url = f"/attachments/{first}"
+            page = await client.get("/attachments/issues/1/edit")
+            data = self._issue_action_form(page, url) | {"confirm": "1"}
+            origin = {"Origin": "https://redmine.example"}
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            self.assertEqual(503, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertEqual(b"file A", disk.read_bytes())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_attachment_removals").fetchone())
+            webhooks.initialize(self.path)
+            result = await client.post(url, headers=origin, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/issues/1", result.headers["location"])
+            self.assertFalse(disk.exists())
+            self.assertEqual(404, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertEqual(b"file B", (await client.get(f"/attachments/download/{second}")).content)
+            self.assertEqual([("notes.txt", None)], self.db.execute("""
+                SELECT old_value,value FROM journal_details WHERE property='attachment' AND prop_key=?
+            """, (str(first),)).fetchall())
+
+    async def test_browser_attachment_archive_permissions_limits_and_integrity(self):
+        password, (_, key) = self._browser_editor_login()
+        base = "/attachments/issues/1"
+        download = base + "/download"
+        async with self._browser_files(browser_attachment_mode="read") as client:
+            first, second = await self._browser_attachment_pair(client, password)
+            page = await client.get(base + "/edit")
+            self.assertIn(download, page.text)
+            self.assertNotIn("Save changes", page.text)
+            self.assertNotIn("Delete attachment", page.text)
+            self.assertEqual(403, (await client.post(base, data={"_method": "patch"})).status_code)
+            self.assertEqual(403, (await client.get(download, headers=key)).status_code)
+            self.assertEqual(400, (await client.get(download + "?extra=1")).status_code)
+            self.assertEqual(405, (await client.post(download)).status_code)
+            result = await client.get(download)
+            self.assertEqual(200, result.status_code)
+            self.assertEqual("application/zip", result.headers["content-type"])
+            self.assertIn("no-store", result.headers["cache-control"])
+            self.assertIn("issue-1-attachments.zip", result.headers["content-disposition"])
+            with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
+                self.assertEqual(["notes.txt", "notes(1).txt"], archive.namelist())
+                self.assertEqual([b"file A", b"file B"], [archive.read(i) for i in archive.namelist()])
+            head = await client.head(download)
+            self.assertEqual(b"", head.content)
+            self.assertEqual(str(len(result.content)), head.headers["content-length"])
+            self.db.executescript("INSERT INTO settings VALUES('bulk_download_max_size','0');")
+            self.assertEqual(413, (await client.get(download)).status_code)
+            self.db.executescript("DELETE FROM settings WHERE name='bulk_download_max_size';")
+            with patch.object(storage.FileChanges, "read_verified") as read:
+                for size, expected in ((-1, 503), (storage.MAX_UPLOAD + 1, 413)):
+                    with self.db:
+                        self.db.execute("UPDATE attachments SET filesize=? WHERE id=?", (size, second))
+                    self.assertEqual(expected, (await client.get(download)).status_code)
+                read.assert_not_called()
+            with self.db:
+                self.db.execute("UPDATE attachments SET filesize=6 WHERE id=?", (second,))
+                self.db.execute("UPDATE attachments SET filename='bad/path' WHERE id=?", (first,))
+            self.assertEqual(503, (await client.get(download)).status_code)
+            with self.db:
+                self.db.execute("UPDATE attachments SET filename='notes.txt' WHERE id=?", (first,))
+            self._disk_file(self.path.parent / "files", second).write_bytes(b"file C")
+            self.assertEqual(503, (await client.get(download)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session';")
+            self.assertEqual("/login", (await client.get(download)).headers["location"])
+
+    async def test_browser_attachment_wiki_protection_and_stale_owner(self):
+        password, (_, _, root) = self._browser_wiki_login()
+        self.db.executescript("UPDATE attachments SET container_type='WikiPage',container_id=2 WHERE id=1;")
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="edit+files", files=root,
+                                 browser_attachment_mode="edit+delete") as client:
+            await self._sign_in(client, password)
+            path = "/attachments/wiki_pages/2/edit"
+            self.assertIn(path, (await client.get("/projects/cookbook/wiki/abc")).text)
+            target = "/attachments/1"
+            fields = self._issue_action_form(await client.get(path), target) | {"confirm": "1"}
+            origin = {"Origin": "https://redmine.example"}
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=2;")
+            self.assertNotIn("Delete attachment", (await client.get(path)).text)
+            self.assertEqual(403, (await client.post(target, headers=origin, data=fields)).status_code)
+            self.db.executescript("UPDATE attachments SET container_id=1 WHERE id=1;")
+            self.assertEqual(409, (await client.post(target, headers=origin, data=fields)).status_code)
+
+    async def test_browser_attachment_content_grants_and_public_news(self):
+        password, (_, _, root) = self._browser_content_login()
+        self.db.executescript("""
+            UPDATE attachments SET container_type='News',container_id=2 WHERE id=20;
+            UPDATE attachments SET container_type='Message',container_id=2 WHERE id=21;
+            UPDATE roles SET permissions=replace(permissions, 'delete_documents', 'other') WHERE id=9;
+        """)
+        async with self._browser(browser_project_mode="read", browser_news_mode="read+files",
+                                 browser_document_mode="edit+files", browser_forum_mode="edit+files",
+                                 browser_attachment_mode="edit+delete", files=root) as client:
+            await self._sign_in(client, password)
+            for path, owner, editable, delete in (("/news/2", "news/2", False, False),
+                                                   ("/documents/1", "documents/1", True, False),
+                                                   ("/boards/1/topics/1", "messages/2", True, True)):
+                edit = f"/attachments/{owner}/edit"
+                self.assertIn(edit, (await client.get(path)).text)
+                form = await client.get(edit)
+                self.assertEqual(200, form.status_code)
+                self.assertEqual(editable, "Save changes" in form.text)
+                self.assertEqual(delete, "Delete attachment" in form.text)
+            self.assertEqual(403, (await client.get("/attachments/projects/1/edit")).status_code)
+            client.cookies.clear()
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='login_required';")
+            self.assertNotIn("Attachment details", (await client.get("/news/2")).text)
+            self.assertEqual("/login", (await client.get("/attachments/news/2/download")).headers["location"])
 
     async def test_browser_issue_files_modes_and_credential_separation(self):
         password, (oauth, key) = self._browser_editor_login()

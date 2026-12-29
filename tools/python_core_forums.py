@@ -325,6 +325,8 @@ def _topic(db, forum, query, options, language, quote):
         if mid != tid:
             parts.append(f'<h2>{escape(post["subject"])}</h2>')
         parts.extend([f'<small>{escape(author)} · {escape(post["created_on"])}</small>', (key,)])
+        if options.session and options.downloads and files[mid]["attachments"]:
+            parts.append(options.session.attachment_link("messages", mid))
         for file in files[mid]["attachments"]:
             label = escape(file["filename"])
             if options.downloads and forum.caller.permits_scope("view_project"):
