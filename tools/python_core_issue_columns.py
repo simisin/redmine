@@ -10,18 +10,20 @@ from python_core_issue_file_display import IssueFile, file_values
 from python_core_issue_includes import _rows
 from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS
-from python_core_issues import _hours, _marks, done_ratio
+from python_core_issues import BASE, LINKS, LIST_COLUMNS, _hours, _issue_settings, _marks, done_ratio
 from python_core_projects import InvalidProjectQuery, timestamp
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 from python_versions_route import _date
 
 DEFAULT = ("tracker", "status", "priority", "subject", "assigned_to", "updated_on")
+RELATED_DEFAULT = ("status", "assigned_to", "start_date", "due_date", "done_ratio")
 LABELS = {
     "project": "Project", "tracker": "Tracker", "status": "Status", "priority": "Priority",
     "subject": "Subject", "author": "Author", "assigned_to": "Assignee", "updated_on": "Updated",
     "category": "Category", "fixed_version": "Target version", "start_date": "Start date",
     "due_date": "Due date", "estimated_hours": "Estimated hours", "done_ratio": "Progress",
+    "estimated_remaining_hours": "Estimated remaining hours",
     "created_on": "Created", "closed_on": "Closed", "attachments": "Files",
 }
 
@@ -122,6 +124,8 @@ def _custom_columns(db, access, pairs):
 def choices(db, access, pid, params):
     trackers, pairs, hidden = _tracker_choices(db, access, pid)
     available = {key: label for key, label in LABELS.items() if key not in hidden}
+    if "estimated_hours" in hidden:
+        available.pop("estimated_remaining_hours", None)
     time_projects = access.show_hours & access.trackers.keys()
     if time_projects and (pid is None or pid in time_projects):
         available["spent_hours"] = "Spent hours"
@@ -185,6 +189,9 @@ def value_for(name, row, settings, people, extra):
         return timestamp(row[name])
     if name in ("start_date", "due_date"):
         return _date(row[name])
+    if name == "estimated_remaining_hours":
+        hours = _hours(row["estimated_hours"]) or 0
+        return f'{hours * (100 - (done_ratio(row, settings) or 0)) / 100:.2f}'
     if name == "estimated_hours":
         hours = _hours(row[name])
         return f"{hours:.2f}" if hours is not None else None
@@ -216,6 +223,51 @@ def _cell(name, row, settings, people, extra, thumbnails, *, links=True):
     if name == "done_ratio":
         return f'<span><progress aria-label="Progress" value="{value}" max="100"></progress> {value}%</span>'
     return text
+
+
+def related_table(db, access, links, language, thumbnails):
+    """Render only previously authorized child or relation links, in their original order."""
+    if not links:
+        return ""
+    preferences = _rows(db, """SELECT name,value FROM settings WHERE name IN
+        ('related_issues_default_columns','display_related_issues_table_headers')""", (), 2)
+    prefs = dict(preferences)
+    if len(prefs) != len(preferences):
+        raise ValueError("Ambiguous related columns")
+    names = (_preferences(prefs["related_issues_default_columns"])
+             if "related_issues_default_columns" in prefs else RELATED_DEFAULT)
+    identifiers = set(iid for iid, _ in links)
+    visible, args = access.visible()
+    rows = _rows(db, LIST_COLUMNS + BASE + LINKS + f" WHERE {visible} AND i.id IN ({_marks(identifiers)})",
+                 (*args, *identifiers), MAX_VALUES)
+    by_id = {row["id"]: row for row in rows}
+    if by_id.keys() != identifiers:
+        raise ValueError("Related issue selection changed")
+    pairs = {(row["project_id"], row["tracker_id"]) for row in rows}
+    available = dict(LABELS)
+    if access.show_hours & {pid for pid, _ in pairs}:
+        available["spent_hours"] = "Spent hours"
+    custom = _custom_columns(db, access, pairs) if any(k.startswith("cf_") for k in names) else {}
+    available.update({key: _text(field["name"], required=True) for key, (field, _) in custom.items()})
+    selected = {k: available[k] for k in names if k in available and k not in ("subject", "tracker")}
+    settings = _issue_settings(db)
+    resolve = access.resolve_names(db, settings, language)
+    people, extras = _extras(db, access, rows, selected, resolve, custom)
+    parts = ['<div class="related" tabindex="0"><table>']
+    if prefs.get("display_related_issues_table_headers") == "1":
+        parts.append('<thead><tr><th scope="col">Issue</th>')
+        parts.extend(f'<th scope="col">{escape(label)}</th>' for label in selected.values())
+        parts.append('</tr></thead>')
+    parts.append("<tbody>")
+    for iid, link in links:
+        row = by_id[iid]
+        tracker = escape(_text(row["tracker_name"], required=True))
+        parts.append(f'<tr><th scope="row">{tracker} {link}</th>')
+        for key, label in selected.items():
+            cell = _cell(key, row, settings, people, extras[iid], thumbnails)
+            parts.append(f'<td data-column="{key}" aria-label="{escape(label)}">{cell}</td>')
+        parts.append('</tr>')
+    return "".join(parts + ['</tbody></table></div>'])
 
 
 def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_enabled=False, copy_enabled=False,

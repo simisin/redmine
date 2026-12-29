@@ -8,6 +8,7 @@ from html import escape
 
 import python_core_site_attachments as attachments
 import python_core_site_display as display
+import python_core_site_issues as issue_prefs
 import python_core_site_projects as project_prefs
 import python_core_site_timelog as time_prefs
 import python_core_site_users as user_prefs
@@ -27,9 +28,10 @@ from python_news_detail_xml_route import _text as bounded_text
 SETTINGS_LIMIT = MAX_TEXT * 6 + 32 * 1024
 EDIT = "/settings/edit"
 TABS = {"general": "General settings", "display": "Display settings", "projects": "Project settings",
-        "users": "User settings", "timelog": "Time tracking settings", "attachments": "Attachment settings"}
+        "users": "User settings", "issues": "Issue tracking settings",
+        "timelog": "Time tracking settings", "attachments": "Attachment settings"}
 SCALAR = {"display": display, "attachments": attachments}
-STRUCTURED = {"projects": project_prefs, "users": user_prefs, "timelog": time_prefs}
+STRUCTURED = {"projects": project_prefs, "users": user_prefs, "timelog": time_prefs, "issues": issue_prefs}
 META = {"revision", "authenticity_token", "sudo_password"}
 SITE_PATHS = {"/admin", "/settings", EDIT}
 DEFAULTS = {

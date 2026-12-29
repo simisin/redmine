@@ -69,25 +69,56 @@ def destination_choices(db, caller, *, target=None, current=None):
     return projects, trackers, available
 
 
-def _assignees(db, access, issue, groups, *, lookup=False):
+class AssigneeChoices(dict):
+    """Keep a unique set for submission checks and ordered sections for display."""
+
+    def __init__(self, sections):
+        self.sections = [(label, items) for label, items in sections if items]
+        super().__init__((uid, name) for _, items in self.sections for uid, name in items.items())
+
+
+def _assignees(db, access, issue, settings, *, lookup=False):
+    groups = settings.get("issue_group_assignment") == "1"
     pid = issue["project_id"]
     # Redmine marks view_members public. Keep form listings restricted to explicit grants.
     members = access.caller.permits_scope("view_members") if lookup else access.permits(pid, "view_members")
     rows = _rows(db, """
-        SELECT DISTINCT u.id, r.settings FROM members m JOIN users u ON u.id=m.user_id
+        SELECT DISTINCT u.id, r.settings, u.type FROM members m JOIN users u ON u.id=m.user_id
         JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
         WHERE m.project_id=? AND u.status=1 AND (u.type='User' OR (u.type='Group' AND ?))
           AND r.assignable=TRUE AND (? OR u.id=?)
     """, (pid, groups, members, access.uid))
     trackers = {settings: tracker_ids(settings) for settings in {row[1] for row in rows}}
-    ids = {uid for uid, settings in rows
-           if trackers[settings] is None or issue["tracker_id"] in trackers[settings]}
+    ids = {uid for uid, rules, _ in rows
+           if trackers[rules] is None or issue["tracker_id"] in trackers[rules]}
+    group_ids = {uid for uid, _, kind in rows if kind == "Group" and uid in ids}
     if db.execute("SELECT 1 FROM users WHERE id=? AND type='User' AND status=1", (issue["author_id"],)).fetchone():
         ids.add(issue["author_id"])
     if issue["assigned_to_id"]:
         ids.add(issue["assigned_to_id"])
     names = assignees(db, ids)
-    return {key: names[key]["name"] for key in sorted(names, key=lambda k: (names[k]["name"].casefold(), k))}
+    ordered = {key: names[key]["name"] for key in sorted(names, key=lambda k: (names[k]["name"].casefold(), k))}
+    if not group_ids or not members:
+        return ordered
+    users = {key: label for key, label in ordered.items() if key not in group_ids}
+    teams = {key: label for key, label in ordered.items() if key in group_ids}
+    style = settings.get("assignee_dropdown_display_format")
+    if style == "users_by_group":
+        sections = [("Groups", teams)]
+        grouped = set()
+        memberships = {gid: set() for gid in teams}
+        marks = ",".join("?" for _ in teams)
+        for gid, uid in _rows(db, f"SELECT group_id,user_id FROM groups_users WHERE group_id IN ({marks})",
+                              tuple(teams), MAX_VALUES):
+            if uid in users:
+                memberships[gid].add(uid)
+                grouped.add(uid)
+        for gid, title in teams.items():
+            sections.append((title, {uid: label for uid, label in users.items() if uid in memberships[gid]}))
+        sections.append(("Users", {uid: label for uid, label in users.items() if uid not in grouped}))
+        return AssigneeChoices(sections)
+    sections = [("Users", users), ("Groups", teams)]
+    return AssigneeChoices(reversed(sections) if style == "groups_then_users" else sections)
 
 
 def _options(rows):
@@ -116,8 +147,7 @@ def _choices(db, access, issue, fields, settings, lookup):
             AND (owner.id=target.id OR {visible})
         """ + VERSION_SHARING + " ORDER BY v.effective_date,v.name,v.id", (pid, *args)))
     if "assigned_to_id" in fields:
-        fields["assigned_to_id"] = _assignees(db, access, issue, settings.get("issue_group_assignment") == "1",
-                                              lookup=lookup)
+        fields["assigned_to_id"] = _assignees(db, access, issue, settings, lookup=lookup)
 
 
 def controls(db, access, issue, files, allow_time, *, requested=None, rules=None, creating=False, lookup=False):
@@ -129,7 +159,7 @@ def controls(db, access, issue, files, allow_time, *, requested=None, rules=None
             rules = _rules(db, workflow_roles(db, access, pid), issue["tracker_id"], issue["status_id"])
         settings = dict(db.execute("""
             SELECT name,value FROM settings WHERE name IN
-                ('issue_group_assignment','issue_done_ratio','parent_issue_dates','parent_issue_priority',
+                ('issue_group_assignment','assignee_dropdown_display_format','issue_done_ratio','parent_issue_dates','parent_issue_priority',
                  'parent_issue_done_ratio')
         """))
         fields = {name: None for bit, name in enumerate(CORE_FIELDS)

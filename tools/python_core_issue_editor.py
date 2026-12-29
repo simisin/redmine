@@ -13,7 +13,7 @@ from python_core_attachment_writes import receive_and_store
 from python_core_attachments import thumbnail_kind
 from python_core_content_writes import _authorize, _content_settings, _uploads
 from python_core_issue_fields import custom_controls, custom_html
-from python_core_issue_form import can_edit, controls, destination_choices, parent_value, transfer_choices
+from python_core_issue_form import AssigneeChoices, can_edit, controls, destination_choices, parent_value, transfer_choices
 from python_core_issue_includes import _rows, issue_prose
 from python_core_issue_new import CONTEXT, draft
 from python_core_issue_updates import editor_context, issue_source, update_issue, visible_source
@@ -252,9 +252,17 @@ def _select(field, label, choices, current, *, optional=True, model="issue"):
         html.append('<option value="">Unassigned</option>')
     if current and current not in choices:
         html.append(f'<option value="{_id(current)}" selected>Current (#{current})</option>')
-    for key, name in choices.items():
-        selected = " selected" if key == current else ""
-        html.append(f'<option value="{key}"{selected}>{escape(name)}</option>')
+    sections = choices.sections if isinstance(choices, AssigneeChoices) else [(None, choices)]
+    for title, items in sections:
+        if title is not None:
+            html.append(f'<optgroup label="{escape(title)}">')
+        for key, name in items.items():
+            selected = " selected" if key == current else ""
+            if selected:
+                current = None
+            html.append(f'<option value="{key}"{selected}>{escape(name)}</option>')
+        if title is not None:
+            html.append('</optgroup>')
     return "".join(html) + "</select></label>"
 
 

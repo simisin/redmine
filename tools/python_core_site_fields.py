@@ -40,7 +40,7 @@ def column_controls(setting, choices, selected):
     return parts
 
 
-def ordered_columns(setting, choices, form):
+def ordered_columns(setting, choices, form, *, optional=False):
     positions = {}
     for key in choices:
         position = form[position_name(setting, key)]
@@ -49,7 +49,7 @@ def ordered_columns(setting, choices, form):
         if not re.fullmatch(r"[1-9][0-9]{0,2}", position) or int(position) > MAX_ROWS or int(position) in positions:
             return None, [f"Use unique column positions from 1 to {MAX_ROWS}."]
         positions[int(position)] = key
-    if not positions:
+    if not positions and not optional:
         return None, ["Choose at least one column."]
     return tuple(positions[n] for n in sorted(positions)), []
 

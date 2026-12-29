@@ -12,6 +12,7 @@ from python_core_attachments import encoded_filename
 from python_core_browser_relations import relation_panel
 from python_core_browser_watchers import watcher_panel
 from python_core_downloads import CSP
+from python_core_issue_columns import related_table
 from python_core_issue_file_display import IssueFile, display_fields
 from python_core_issue_form import can_edit
 from python_core_issue_history import _changes, _status_names
@@ -45,6 +46,9 @@ dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr
 padding:1rem 1.25rem;background:#f1f6fa;border-radius:.6rem}
 dt{font-size:.875rem;color:#425b70}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
 header .reaction{margin-left:.5rem}
+.related{overflow:auto;margin-top:.75rem}.related table{width:100%;border-collapse:collapse}
+.related :is(th,td){padding:.6rem;text-align:left;border-bottom:1px solid #dce4ed}
+.related thead{background:#f1f6fa}.related th[scope=row]{min-width:14rem;overflow-wrap:anywhere}
 progress{vertical-align:middle;max-width:55%;margin-right:.6rem;accent-color:#12675c}
 .wiki{display:flow-root;overflow-x:auto}.wiki h1{font-size:1.4rem}.wiki h2{font-size:1.2rem}
 section{margin-top:2rem}article{margin:0;padding:1rem}
@@ -116,7 +120,7 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
 
 
 def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, reaction_mode, journal_edits, browser, query,
-             navigation, session, wiki_enabled, wiki_downloads, thumbnails, editor_enabled, creation_enabled, time_enabled,
+             navigation, session, wiki_enabled, wiki_downloads, thumbnails, downloads, editor_enabled, creation_enabled, time_enabled,
              time_writable, repository_enabled):
     pid = issue["project"]["id"]
     if journal_edits and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
@@ -126,8 +130,13 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
         prepare_reactions(db, caller, issue, reaction_mode)
     if watcher_mode != "off":
         issue["watcher_panel"] = watcher_panel(db, access, issue, watcher_mode, query)
+    related_files = thumbnails if downloads else None
+    if issue.get("children"):
+        links = [(child["id"], f'<a href="/issues/{child["id"]}">#{child["id"]} {escape(child["subject"])}</a>')
+                 for child in issue["children"]]
+        issue["subtasks"] = related_table(db, access, links, language, related_files)
     if relation_mode != "off":
-        issue["relation_panel"] = relation_panel(db, access, issue["id"], relation_mode)
+        issue["relation_panel"] = relation_panel(db, access, issue["id"], relation_mode, language, related_files)
     if repository_enabled:
         from python_core_repositories import issue_revisions
         issue["revisions"] = issue_revisions(db, caller, issue["id"])
@@ -249,11 +258,8 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
         quote = f' <a href="/issues/{issue["id"]}/quoted">Quote</a>' if issue.get("quote_description") else ""
         parts.append(f'<section><h2>Description{quote}</h2><div id="issue_description_wiki" class="wiki">'
                      + fragments["issue_description_wiki"] + "</div></section>")
-    if issue.get("children"):
-        parts.append("<section><h2>Subtasks</h2><ul>")
-        for child in issue["children"]:
-            parts.append(f'<li><a href="/issues/{child["id"]}">#{child["id"]} {escape(child["subject"])}</a></li>')
-        parts.append("</ul></section>")
+    if issue.get("subtasks"):
+        parts.append("<section><h2>Subtasks</h2>" + issue["subtasks"] + "</section>")
     if issue.get("attachments"):
         parts.append("<section><h2>Files</h2>")
         if session:
@@ -320,7 +326,7 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
     prepare = partial(_prepare, browser=session is not None, reaction_mode=reaction_mode,
-                      session=session, navigation=navigation,
+                      session=session, navigation=navigation, downloads=downloads,
                       journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
                       query=query, wiki_enabled=wiki_enabled, wiki_downloads=wiki_downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,

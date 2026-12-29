@@ -770,7 +770,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             raise ProjectUnavailable if caller else LoginRequired
         resolve = access.resolve_names(db, settings, language)
         if render_list:
-            return render_list(db, access, project_id, rows, settings, resolve, metadata, group, sizes)
+            scope = {} if exporting or gantt else {"selection": (where, args)}
+            return render_list(db, access, project_id, rows, settings, resolve, metadata, group, sizes, **scope)
         items = _items(db, rows, access, settings, resolve, extended_prose=render_detail is not None)
         if items and requested:
             add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve,
