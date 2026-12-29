@@ -23,6 +23,7 @@ from python_core_browser import (
 )
 from python_core_browser_sessions import COOKIE, BrowserRedirect, LoginAttempts
 from python_core_registration import ACCOUNT_PATHS, registration_request
+from python_core_self_delete import SELF_DELETE, self_delete_request
 from python_core_pairing import pairing_methods, pairing_request
 from python_core_twofa import CONFIRM, VERIFY, Authenticator
 from python_core_welcome import welcome
@@ -150,6 +151,7 @@ class PythonCore:
     def __init__(self, database: Path | ServerDatabase, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
+                 browser_self_delete_mode: str = "off",
                  browser_twofa_mode: str = "off", browser_registration_mode: str = "off",
                  account_write_mode: str = "off", account_email_mode: str = "off", browser_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off", agile_write_mode: str = "off",
@@ -254,6 +256,13 @@ class PythonCore:
         if browser_registration_mode not in ("off", "local") or browser_registration_mode == "local" and not self.browser_attempts:
             raise ValueError("Registration requires local browser authentication")
         self.registration_attempts = LoginAttempts() if browser_registration_mode == "local" else None
+        if browser_self_delete_mode not in ("off", "delete", "delete+files"):
+            raise ValueError("Invalid browser account deletion mode")
+        if browser_self_delete_mode != "off" and self.browser_attempts is None:
+            raise ValueError("Account deletion requires local browser authentication")
+        if browser_self_delete_mode == "delete+files" and files is None:
+            raise ValueError("Account deletion with files requires bound storage")
+        self.browser_self_delete_mode = browser_self_delete_mode
         self.manage_factors = browser_twofa_mode == "totp+manage"
         self.authenticator = Authenticator(manage=self.manage_factors) if browser_twofa_mode != "off" else None
         if browser_user_admin_mode not in ("off", "read", "edit"):
@@ -789,7 +798,8 @@ class PythonCore:
         factor_admin = self.manage_factors and self.browser_user_admin_mode == "edit"
         factor_methods = pairing_methods(path, factor_admin) if self.manage_factors else None
         registration = self.registration_attempts is not None and path in ACCOUNT_PATHS
-        account_route = path in BROWSER_PATHS or address_route or factor_methods or registration
+        self_delete = path == SELF_DELETE and self.browser_self_delete_mode != "off"
+        account_route = path in BROWSER_PATHS or address_route or factor_methods or registration or self_delete
         browser_account = self.browser_attempts is not None and account_route and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
@@ -1668,6 +1678,13 @@ class PythonCore:
                             journal_edits=self.browser_journals, reaction_mode=self.browser_reaction_mode,
                         )
                         return await respond(status, content, extra)
+                    if self_delete:
+                        result = await asyncio.to_thread(
+                            self_delete_request, self.database, self.host, method, credential, headers, bytes(payload),
+                            self.browser_attempts, self.authenticator,
+                            self.files if self.browser_self_delete_mode == "delete+files" else None,
+                        )
+                        return await respond(*result)
                     if registration:
                         result = await asyncio.to_thread(
                             registration_request, self.database, self.host, path, method, credential, headers,
@@ -1688,6 +1705,7 @@ class PythonCore:
                             use_users, use_groups, use_roles, use_workflows, use_fields,
                             manage_emails=self.browser_user_emails, authenticator=self.authenticator,
                             registration=self.registration_attempts is not None,
+                            self_delete=self.browser_self_delete_mode != "off",
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -2175,6 +2193,7 @@ def create_app() -> PythonCore:
         account_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE", "off"),
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_twofa_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TWOFA_MODE", "off"),
+        browser_self_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_SELF_DELETE_MODE", "off"),
         browser_registration_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REGISTRATION_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),

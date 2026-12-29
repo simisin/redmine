@@ -22,7 +22,7 @@ from python_core_storage import FileChanges
 from python_core_time_columns import CSVTooLarge, ENCODINGS
 from python_core_time_policy import local_zone
 from python_core_time_html import TIME_STYLE, _hidden, _select as multi_select
-from python_core_user_deletion import change_status, remove_account
+from python_core_user_deletion import change_status, check_removal_storage, remove_account
 from python_core_user_editor import admin_confirmation, edit_user, verify_admin
 from python_core_user_export import BASE, MAX_COLUMNS, user_export
 from python_core_user_query import INDEX_PARAMETERS, user_query
@@ -460,10 +460,8 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
             yes = label(locale, "general_text_Yes")
             if "revision" not in params or params.get("confirm") != yes:
                 return _review(rows, revision, yes, status, "confirm" in params, session)
-            if session and db.execute(f"SELECT 1 FROM attachments WHERE author_id IN ({marks}) LIMIT 1", ids).fetchone():
-                if files is None:
-                    raise ProjectUnavailable
-                storage.check(db)
+            if session:
+                check_removal_storage(db, ids, storage)
         now = datetime.now(UTC)
         for row in rows:
             if action == "destroy":

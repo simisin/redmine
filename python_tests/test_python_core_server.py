@@ -341,6 +341,16 @@ class ServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.execute(server.SESSION_UPDATE)
 
+    def test_browser_self_delete_grants_only_add_factor_replay_protection(self):
+        db = MagicMock()
+        writer = server.Writer(db, "mysql", True, WriteOperation.BROWSER_SELF_DELETE, browser=True)
+        writer.execute(server.SESSION_UPDATE, ("2026-01-01 01:02:03", 1))
+        writer.execute("UPDATE users SET twofa_totp_last_used_at=? WHERE id=?", (123, 1))
+        for column in ("admin", "status", "hashed_password", "twofa_scheme", "twofa_totp_key", "auth_source_id"):
+            with self.assertRaises(ValueError):
+                writer.execute(f"UPDATE users SET {column}=? WHERE id=?", (0, 1))
+        self.assertEqual(2, db.cursor.call_count)
+
     def test_browser_registration_grants_separate_activation_and_recovery(self):
         db = MagicMock()
         for operation in (WriteOperation.BROWSER_REGISTER, WriteOperation.BROWSER_ACTIVATE, WriteOperation.BROWSER_SEND_LINK):

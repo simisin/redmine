@@ -813,6 +813,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "imports", "updated_at"),
         (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
     })
+    BROWSER_SELF_DELETE = DELETE_USER | {(sqlite3.SQLITE_UPDATE, "users", "twofa_totp_last_used_at")}
     CREATE_USER = frozenset((sqlite3.SQLITE_INSERT, table, None) for table in (
         "users", "user_preferences", "email_addresses", "custom_values", "python_user_notifications"))
     UPDATE_USER = frozenset(_ADD_GROUP_USERS | _REMOVE_GROUP_USERS | {
@@ -1130,7 +1131,8 @@ def delivery_snapshot(path: Path, *, writing=False):
 def browser_snapshot(path: Path, operation: WriteOperation):
     """Browser sessions authenticate independently of the REST API switch."""
     if operation in (WriteOperation.CREATE_USER_FORM, WriteOperation.UPDATE_USER_FORM, WriteOperation.LOCK_USER,
-                     WriteOperation.DELETE_USER, WriteOperation.CREATE_GROUP, WriteOperation.UPDATE_GROUP,
+                     WriteOperation.DELETE_USER, WriteOperation.BROWSER_SELF_DELETE,
+                     WriteOperation.CREATE_GROUP, WriteOperation.UPDATE_GROUP,
                      WriteOperation.DELETE_GROUP, WriteOperation.ADD_GROUP_USERS, WriteOperation.REMOVE_GROUP_USERS,
                      WriteOperation.CREATE_ROLE, WriteOperation.UPDATE_ROLE, WriteOperation.UPDATE_PERMISSIONS,
                      WriteOperation.DELETE_ROLE, WriteOperation.EDIT_WORKFLOWS,

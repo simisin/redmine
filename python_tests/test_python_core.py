@@ -20670,6 +20670,150 @@ Last & final' WHERE id=1;
             self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
             self.assertIsNone(user_mail.queue.claim(self.path))
 
+    def _self_delete_credentials(self):
+        self._user_delete_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'only_assigned';
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE attachments SET author_id=23;
+            DELETE FROM settings WHERE name='unsubscribe';
+        """)
+        return self._local_password()
+
+    async def test_browser_self_delete_requires_opt_in_and_a_reviewed_local_account(self):
+        path = "/my/account/destroy"
+        password = self._self_delete_credentials()
+        for options in ({"browser_self_delete_mode": "delete"},
+                        {"browser_mode": "local", "browser_self_delete_mode": "edit"},
+                        {"browser_mode": "local", "browser_self_delete_mode": "delete+files"}):
+            with self.assertRaises(ValueError):
+                self._account_client(**options)
+        async with self._browser() as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(path)).status_code)
+            self.assertNotIn(path, (await client.get("/my/account")).text)
+        async with self._browser(browser_self_delete_mode="delete") as client:
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+            self.assertEqual(403, (await client.get(path, headers={"X-Redmine-API-Key": "invalid"})).status_code)
+            await self._sign_in(client, password)
+            self.assertIn(path, (await client.get("/my/account")).text)
+            self.assertEqual(405, (await client.delete(path)).status_code)
+            self.assertEqual(400, (await client.get(path + "?confirm=1")).status_code)
+            self.assertEqual(200, (await client.head(path)).status_code)
+            form = await client.get(path)
+            self.assertIn("no-store", form.headers["cache-control"])
+            self.assertIn('name="confirm" value="1" required', form.text)
+            data = dict(password=password, confirm="1")
+            for fields in (dict(password=password), data | {"confirm": "0"}, data | {"id": "23"},
+                           data | {"twofa_code": ""}):
+                self.assertEqual(400, (await self._browser_post(client, path, fields, form=form)).status_code)
+            for options in (dict(origin="https://example.org"), dict(form=await client.get("/logout"))):
+                self.assertEqual(403, (await self._browser_post(client, path, data, **options)).status_code)
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21;")
+            self.assertEqual("/my/password", (await self._browser_post(client, path, data, form=form)).headers["location"])
+            self.db.executescript("UPDATE users SET must_change_passwd=0,admin=1 WHERE id=21;")
+            self.assertEqual(403, (await self._browser_post(client, path, data, form=form)).status_code)
+            for status in (401,) * 5 + (429,):
+                result = await self._browser_post(client, path, data | {"password": "bad"})
+                self.assertEqual(status, result.status_code)
+            self.assertEqual(429, (await self._browser_post(client, path, data)).status_code)
+            self.assertTrue(self.db.execute("SELECT 1 FROM users WHERE id=21").fetchone())
+
+    async def test_browser_self_delete_rechecks_policy_and_last_active_admin(self):
+        path = "/my/account/destroy"
+        data = dict(password=self._self_delete_credentials(), confirm="1")
+        self.db.executescript("""
+            UPDATE users SET admin=1 WHERE id=21;
+            INSERT INTO email_addresses(user_id,id,address,is_default,notify) VALUES(23,99,'owner@example.test',1,1);
+        """)
+        async with self._browser(browser_self_delete_mode="delete") as client:
+            await self._sign_in(client, data["password"])
+            form = await client.get(path)
+            for change, restore in (
+                    ("INSERT INTO settings VALUES('unsubscribe','0')", "DELETE FROM settings WHERE name='unsubscribe'"),
+                    ("UPDATE users SET status=3 WHERE id=23", "UPDATE users SET status=1 WHERE id=23")):
+                self.db.executescript(change)
+                self.assertNotIn(path, (await client.get("/my/account")).text)
+                self.assertEqual("/my/account", (await client.get(path)).headers["location"])
+                self.assertEqual("/my/account", (await self._browser_post(client, path, data, form=form)).headers["location"])
+                self.assertTrue(self.db.execute("SELECT 1 FROM users WHERE id=21").fetchone())
+                self.db.executescript(restore)
+            result = await self._browser_post(client, path, data)
+            self.assertEqual("/", result.headers["location"])
+            self.assertTrue(self.db.execute("SELECT 1 FROM python_user_notifications WHERE kind='removed' AND user_id=23").fetchone())
+
+    async def test_browser_self_delete_preserves_history_and_refuses_unbound_files(self):
+        path = "/my/account/destroy"
+        password = self._self_delete_credentials()
+        root = self._file_storage()
+        self.db.executescript("""
+            UPDATE users SET admin=0;
+            UPDATE attachments SET author_id=21 WHERE id=1;
+            INSERT INTO custom_values VALUES(94,'Principal',21,72,'4');
+        """)
+        name = "241205010101_resume.txt"
+        (root / name).write_bytes(b"example")
+        with self.db:
+            self.db.execute("""
+                INSERT INTO attachments(id,author_id,container_type,container_id,disk_filename,digest,filesize)
+                VALUES(4,21,'CustomValue',94,?,?,7)
+            """, (name, hashlib.sha256(b"example").hexdigest()))
+        for mode, expected in (("delete", 403), ("delete+files", 302)):
+            async with self._browser(browser_self_delete_mode=mode, files=root) as client:
+                await self._sign_in(client, password)
+                result = await self._browser_post(client, path, dict(password=password, confirm="1"))
+                self.assertEqual(expected, result.status_code)
+                self.assertEqual(expected == 403, (root / name).exists())
+                if expected == 302:
+                    self.assertNotIn("__Host-redmine-python", client.cookies)
+                    self.assertEqual("/login", (await client.get(path)).headers["location"])
+        self.assertEqual((6, None), self.db.execute("SELECT author_id,assigned_to_id FROM issues WHERE id=1").fetchone())
+        self.assertEqual((6,), self.db.execute("SELECT author_id FROM attachments WHERE id=1").fetchone())
+        self.assertIsNone(self.db.execute("SELECT 1 FROM users WHERE id=21").fetchone())
+        self.assertTrue(self.db.execute("SELECT 1 FROM users WHERE id=23").fetchone())
+        for table in ("tokens", "email_addresses", "members"):
+            self.assertFalse(self.db.execute(f"SELECT 1 FROM {table} WHERE user_id=21").fetchone())
+        for table in ("oauth_access_grants", "oauth_access_tokens"):
+            self.assertFalse(self.db.execute(f"SELECT 1 FROM {table} WHERE resource_owner_id=21").fetchone())
+
+    async def test_browser_self_delete_factor_rollback_on_pending_project_job(self):
+        path = "/my/account/destroy"
+        password = self._self_delete_credentials()
+        project_jobs.initialize(self.path)
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN twofa_totp_key TEXT;
+            ALTER TABLE users ADD COLUMN twofa_totp_last_used_at INTEGER;
+            DELETE FROM settings WHERE name='twofa';
+            INSERT INTO settings VALUES('twofa','1');
+            UPDATE users SET twofa_scheme='totp' WHERE id=21;
+            INSERT INTO python_project_deletions(project_id,user_id,as_admin,tree_json,created_on)
+                VALUES(1,21,0,'[]',datetime('now'));
+        """)
+        initial, backup = secrets.token_hex(6), secrets.token_hex(6)
+        with self.db:
+            seed = base64.b32encode(secrets.token_bytes(20)).decode()
+            self.db.execute("UPDATE users SET twofa_totp_key=? WHERE id=21", (seed,))
+            self.db.executemany("INSERT INTO tokens(user_id,action,value) VALUES(21,'twofa_backup_code',?)",
+                                [(initial,), (backup,)])
+        async with self._pairing_client(browser_self_delete_mode="delete") as client:
+            login = await self._twofa_login(client, password)
+            result = await self._browser_post(client, "/account/twofa", dict(twofa_code=initial), form=login)
+            self.assertEqual("/my/account", result.headers["location"])
+            form = await client.get(path)
+            self.assertIn('name="twofa_code"', form.text)
+            data = dict(password=password, confirm="1")
+            self.assertEqual(400, (await self._browser_post(client, path, data, form=form)).status_code)
+            for code, status in ((initial, 401), (backup, 503)):
+                result = await self._browser_post(client, path, data | {"twofa_code": code}, form=form)
+                self.assertEqual(status, result.status_code)
+            self.assertTrue(self.db.execute("SELECT 1 FROM tokens WHERE action='twofa_backup_code'").fetchone())
+            self.db.executescript("DELETE FROM python_project_deletions;")
+            result = await self._browser_post(client, path, data | {"twofa_code": backup}, form=form)
+            self.assertEqual("/", result.headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE user_id=21").fetchone())
+
     async def test_user_delete_history_grants_and_retained_references(self):
         oauth, key = self._user_delete_credentials()
         async with self._account_client(user_delete_mode="oauth+api-key") as client:
