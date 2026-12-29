@@ -23377,6 +23377,211 @@ Last & final' WHERE id=1;
         self.assertIn("no-store", page.headers["cache-control"])
         return page
 
+    def _unpaired(self, mode="2"):
+        password, _ = self._twofa_user()
+        with self.db:
+            self.db.execute("UPDATE settings SET value=? WHERE name='twofa'", (mode,))
+            self.db.execute("UPDATE users SET twofa_scheme=NULL,twofa_totp_key=NULL WHERE id=21")
+        return password
+
+    def _pairing_client(self, **kwargs):
+        with patch.dict(os.environ, REDMINE_PYTHON_CORE_TWOFA_STORAGE="plain"):
+            return self._browser(browser_twofa_mode="totp+manage", **kwargs)
+
+    async def test_browser_pairing_keeps_registered_sign_in_verifiers(self):
+        from python_core_twofa import bound_verifier
+
+        self._twofa_user()
+        self.db.row_factory = sqlite3.Row
+        row = self.db.execute("SELECT login,hashed_password,salt,twofa_totp_key FROM users WHERE id=21").fetchone()
+        original = json.dumps(["redmine.example", *row], separators=(",", ":")).encode()
+        for stage in (b"st", b"t1"):
+            secret = stage + b".21." + secrets.token_hex(32).encode()
+            expected = hmac.new(secret, original, hashlib.sha256).hexdigest()[:40]
+            self.assertTrue(bound_verifier(self.db, secret, b"redmine.example") == expected)
+
+    async def test_browser_pairing_group_admin_and_disabled_policy(self):
+        password = self._unpaired()
+        self.db.executescript("""
+            DELETE FROM groups_users WHERE user_id=21;
+            INSERT INTO groups_users VALUES(22,21);
+            UPDATE users SET twofa_required=1 WHERE id=22;
+        """)
+        for mode, admin, group in ((0, 1, 1), (1, 0, 1), (3, 1, 0), (3, 0, 1)):
+            with self.db:
+                self.db.execute("UPDATE settings SET value=? WHERE name='twofa'", (str(mode),))
+                self.db.execute("UPDATE users SET admin=? WHERE id=21", (admin,))
+                self.db.execute("UPDATE users SET twofa_required=? WHERE id=22", (group,))
+            async with self._pairing_client() as client:
+                result = await self._browser_post(client, "/login", dict(username="Test", password=password))
+                if mode:
+                    self.assertEqual("/my/twofa/select_scheme", result.headers["location"])
+                    self.assertEqual("/login", (await client.get("/my/account")).headers["location"])
+                else:
+                    self.assertEqual("/my/account", result.headers["location"])
+                    self.assertEqual(403, (await client.get("/my/twofa/select_scheme")).status_code)
+                    await self._browser_post(client, "/logout", {})
+
+    async def test_browser_pairing_required_password_change_and_replay(self):
+        from python_core_twofa import Authenticator
+
+        password = self._unpaired()
+        self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21; UPDATE settings SET value='0' WHERE name='rest_api_enabled';")
+        select, url = "/my/twofa/select_scheme", "/my/twofa/totp/activate"
+        with self.assertRaises(ValueError):
+            self._browser(browser_twofa_mode="totp+manage")
+        async with self._browser(browser_twofa_mode="totp") as client:
+            self.assertEqual(404, (await client.get(select)).status_code)
+            self.assertEqual(401, (await self._browser_post(client, "/login", dict(username="test", password=password))).status_code)
+        async with self._pairing_client(browser_dashboard_mode="read") as client:
+            start = await self._browser_post(client, "/login", dict(username="test", password=password))
+            self.assertEqual("/my/password", start.headers["location"])
+            self.assertEqual("/my/password", (await client.get(select)).headers["location"])
+            self.assertEqual("/login", (await client.get("/my/account")).headers["location"])
+            new = secrets.token_hex(16) + "Az!"
+            data = dict(password=password, new_password=new, new_password_confirmation=new)
+            result = await self._browser_post(client, "/my/password", data)
+            self.assertEqual(select, result.headers["location"])
+            self.assertEqual(select, (await client.get("/login")).headers["location"])
+            self.assertEqual("/login", (await client.get("/my/page")).headers["location"])
+            page = await client.get(select)
+            for extra, status in (({"authenticity_token": "bad"}, 403), ({"scheme": "external"}, 400)):
+                self.assertEqual(status, (await self._browser_post(client, url + "/init", extra, form=page)).status_code)
+            result = await self._browser_post(client, url + "/init", {"scheme": "totp"}, form=page)
+            self.assertEqual(url + "/confirm", result.headers["location"])
+            self.assertEqual(url + "/confirm", (await client.get("/login")).headers["location"])
+            self.assertEqual("/login", (await client.get("/account/twofa/confirm")).headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='session'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT last_login_on FROM users WHERE id=21").fetchone()[0])
+            form = await client.get(url + "/confirm")
+            self.assertEqual(200, form.status_code)
+            self.assertIn("no-store", form.headers["cache-control"])
+            self.assertIn("img-src data:", form.headers["content-security-policy"])
+            self.assertTrue('src="data:image/png;base64,' in form.text)
+            key = form.text.split("<code>")[1].split("</code>")[0]
+            self.assertTrue(key == self.db.execute("SELECT twofa_totp_key FROM users WHERE id=21").fetchone()[0])
+            self.assertEqual(401, (await self._browser_post(client, url, dict(twofa_code=secrets.token_hex(6)), form=form)).status_code)
+            self.assertEqual(403, (await self._browser_post(client, url, dict(twofa_code="invalid"), form=form)).status_code)
+            form = await client.get(url)
+            otp = Authenticator().otp(base64.b32decode(key))
+            code = otp.generate(int(datetime.now(UTC).timestamp())).decode()
+            self.db.executescript("DROP TABLE python_user_notifications;")
+            data = dict(twofa_code=code)
+            self.assertEqual(503, (await self._browser_post(client, url, data, form=form)).status_code)
+            self.assertFalse(self.db.execute("SELECT twofa_scheme FROM users WHERE id=21").fetchone()[0])
+            user_mail.initialize(self.path)
+            result = await self._browser_post(client, url, data, form=form)
+            self.assertEqual("/my/account", result.headers["location"])
+            self.assertEqual(403, (await client.get(url)).status_code)
+            self.assertTrue(select in (await client.get("/my/account")).text)
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='python_enroll'").fetchone())
+            self.assertFalse(key in str(user_mail.local_queue.claim(self.path)[1]))
+            await self._browser_post(client, "/logout", {})
+            login = await self._twofa_login(client, new)
+            self.assertEqual(401, (await self._browser_post(client, "/account/twofa", data, form=login)).status_code)
+
+    async def test_browser_pairing_optional_cancel_retry_and_timeout(self):
+        password = self._unpaired("1")
+        select, url = "/my/twofa/select_scheme", "/my/twofa/totp/activate"
+        async with self._pairing_client() as client:
+            for scenario in ("cancel", "retry", "timeout"):
+                await self._sign_in(client, password)
+                page = await client.get(select)
+                data = dict(password=password, confirm="1")
+                if scenario == "cancel":
+                    wrong = data | {"password": "invalid"}
+                    self.assertEqual(401, (await self._browser_post(client, url + "/init", wrong, form=page)).status_code)
+                    self.assertEqual(403, (await self._browser_post(client, url + "/init", data, form=page, origin="https://other.example")).status_code)
+                self.assertEqual(302, (await self._browser_post(client, url + "/init", data, form=page)).status_code)
+                self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='session'").fetchone())
+                if scenario == "timeout":
+                    self.db.executescript("UPDATE tokens SET created_on='2000-01-01' WHERE action='python_enroll';")
+                    self.assertEqual("/login", (await client.get(url)).headers["location"])
+                    break
+                if scenario == "retry":
+                    for _ in range(2):
+                        self.assertEqual(401, (await self._browser_post(client, url, dict(twofa_code="invalid"))).status_code)
+                    result = await self._browser_post(client, url, dict(twofa_code="invalid"))
+                else:
+                    result = await self._browser_post(client, url, dict(cancel="1"))
+                self.assertEqual("/login", result.headers["location"])
+                self.assertFalse(self.db.execute("SELECT twofa_totp_key FROM users WHERE id=21").fetchone()[0])
+
+    async def test_browser_pairing_backup_rotation_and_removal(self):
+        password, otp = self._twofa_user()
+        backup, remove = "/my/twofa/backup_codes", "/my/twofa/totp/deactivate"
+        async with self._pairing_client() as client:
+            page = await self._twofa_login(client, password)
+            now = int(datetime.now(UTC).timestamp())
+            code = otp.generate(now).decode()
+            initial = secrets.token_hex(6)
+            with self.db:
+                self.db.execute("INSERT INTO tokens(user_id,action,value) VALUES(21,'twofa_backup_code',?)", (initial,))
+            result = await self._browser_post(client, "/account/twofa", dict(twofa_code=initial), form=page)
+            self.assertEqual("/my/account", result.headers["location"])
+            data = dict(password=password, confirm="1", twofa_code=code)
+            page = await client.get("/my/twofa/select_scheme")
+            result = await self._browser_post(client, backup + "/init", {}, form=page)
+            self.assertEqual(backup + "/confirm", result.headers["location"])
+            url = backup + "/create"
+            self.assertEqual(400, (await self._browser_post(client, url, data | {"confirm": "0"})).status_code)
+            self.assertEqual(401, (await self._browser_post(client, url, data | {"password": "wrong"})).status_code)
+            previous = set()
+            for _ in range(2):
+                form = await client.get(url)
+                result = await self._browser_post(client, url, data, form=form)
+                self.assertEqual(200, result.status_code)
+                self.assertIn("no-store", result.headers["cache-control"])
+                stored = {row[0] for row in self.db.execute("SELECT value FROM tokens WHERE action='twofa_backup_code'")}
+                self.assertEqual(10, len(stored))
+                self.assertTrue(stored.isdisjoint(previous))
+                self.assertTrue(all(f"<code>{value}</code>" in result.text for value in stored))
+                self.assertEqual("/my/account", (await client.get(backup)).headers["location"])
+                self.assertEqual(401, (await self._browser_post(client, url, data)).status_code)
+                previous = stored
+                data.update(twofa_code=next(iter(stored)))
+                self.assertEqual(403, (await self._browser_post(client, url, data, form=form)).status_code)
+            result = await self._browser_post(client, remove, data)
+            self.assertEqual("/login", result.headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action IN ('twofa_backup_code','session')").fetchone())
+            result = await self._browser_post(client, "/login", dict(username="test", password=password))
+            self.assertEqual("/my/twofa/select_scheme", result.headers["location"])
+
+    async def test_browser_pairing_admin_reset_checks_current_target_and_authority(self):
+        password, _ = self._browser_user_admin()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN twofa_totp_key TEXT;
+            ALTER TABLE users ADD COLUMN twofa_totp_last_used_at INTEGER;
+            DELETE FROM settings WHERE name='twofa';
+            INSERT INTO settings VALUES('twofa','1');
+            UPDATE users SET twofa_scheme='totp',twofa_totp_key='first',auth_source_id=NULL WHERE id=23;
+        """)
+        path, target = "/users/23/edit", "/users/23/twofa/deactivate"
+        headers = {"Origin": "https://redmine.example"}
+        async with self._pairing_client(browser_user_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.post(target, headers=headers, data={"confirm": "1"})).status_code)
+        async with self._pairing_client(browser_user_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            self.assertTrue(target in page.text)
+            token = page.text.split(target)[1].split('name="authenticity_token" value="')[1].split('"')[0]
+            data = dict(authenticity_token=token, password=password, confirm="1")
+            self.assertEqual(403, (await client.post(target.replace("23", "21"), headers=headers, data=data)).status_code)
+            self.assertEqual(401, (await client.post(target, headers=headers, data=data | {"password": "wrong"})).status_code)
+            self.db.executescript("UPDATE users SET twofa_totp_key='second' WHERE id=23;")
+            self.assertEqual(403, (await client.post(target, headers=headers, data=data)).status_code)
+            page = await client.get(path)
+            data["authenticity_token"] = page.text.split(target)[1].split('name="authenticity_token" value="')[1].split('"')[0]
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post(target, headers=headers, data=data)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            result = await client.post(target, headers=headers, data=data)
+            self.assertEqual(path, result.headers["location"])
+            self.assertFalse(self.db.execute("SELECT twofa_scheme FROM users WHERE id=23").fetchone()[0])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='session' AND user_id=23").fetchone())
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+
     async def test_browser_twofa_sign_in_and_session_binding(self):
         password, otp = self._twofa_user()
         url = "/account/twofa"

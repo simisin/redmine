@@ -61,13 +61,23 @@ def _store(db, actor, login, recipients):
           for kind, user, aid, address in recipients])
 
 
-def enqueue_backup_use(db, user):
+FACTOR_EVENTS = {
+    "backup_used": "twofa_mail_body_backup_code_used",
+    "backup_generated": "twofa_mail_body_backup_codes_generated",
+    "paired": "twofa_mail_body_security_notification_paired",
+    "unpaired": "twofa_mail_body_security_notification_unpaired",
+}
+
+
+def enqueue_factor(db, user, event, *, actor=None):
+    if event not in FACTOR_EVENTS:
+        raise ValueError("Unknown factor event")
     recipients = db.execute("""
-        SELECT 'backup_used',user_id,id,address FROM email_addresses
+        SELECT ?,user_id,id,address FROM email_addresses
         WHERE user_id=? AND (is_default=TRUE OR notify=TRUE) AND address<>'admin@dummy.invalid'
         LIMIT ?
-    """, (user["id"], MAX_ROWS + 1)).fetchall()
-    _store(db, user["login"], user["login"], recipients)
+    """, (event, user["id"], MAX_ROWS + 1)).fetchall()
+    _store(db, actor or user["login"], user["login"], recipients)
 
 
 def enqueue_changes(db, actor, uid, old, values, address, email, password, notify):
@@ -189,10 +199,13 @@ def _message(db, row):
         url = origin + "/login"
         subject = translate("mail_subject_register").replace("%{value}", title)
         lines = [translate("notice_account_activated"), url]
-    elif kind == "backup_used":
+    elif kind in FACTOR_EVENTS:
         url = origin + "/my/account"
         subject = f"[{title}] {translate('mail_subject_security_notification')}"
-        lines = [translate("twofa_mail_body_backup_code_used"), url]
+        notice = translate(FACTOR_EVENTS[kind])
+        if kind == "paired":
+            notice = notice.replace("%{field}", translate("twofa__totp__name"))
+        lines = [notice, url]
     elif kind in ("email", "password"):
         url = origin + "/my/account"
         subject = f"[{title}] {translate('mail_subject_security_notification')}"
@@ -220,7 +233,7 @@ def _recipient(db, row):
             OR (e.address=:address AND (
                 (:kind='account' AND u.login=:subject_login AND e.is_default=TRUE AND u.status IN (1,2))
                 OR (:kind='activated' AND e.is_default=TRUE AND u.status=1)
-                OR (:kind IN ('password','backup_used') AND (e.is_default=TRUE OR e.notify=TRUE))
+                OR (:kind IN ('password','backup_used','backup_generated','paired','unpaired') AND (e.is_default=TRUE OR e.notify=TRUE))
                 OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)))))
     """, dict(row)).fetchone()
     # A case-insensitive server collation can match a stale delivery target.

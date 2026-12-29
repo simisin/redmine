@@ -1448,6 +1448,63 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser pairing stores a Rails encrypted key and rotates backup codes without REST' do
+    with_browser_user do |user, password|
+      with_settings(:twofa => '2', :rest_api_enabled => '0') do
+        Dir.mktmpdir do |directory|
+          @browser_modes = {'TWOFA_MODE' => 'totp+manage'}
+          @twofa_key = File.join(directory, 'derived')
+          Redmine::Configuration.with 'database_cipher_key' => SecureRandom.hex(32) do
+            File.open(@twofa_key, 'wb', 0o600) {|file| file.write(Redmine::Ciphering.cipher_key)}
+            select = '/my/twofa/select_scheme'
+            activate = '/my/twofa/totp/activate'
+            confirm = "#{activate}/confirm"
+            browser_login(user, password, select)
+            browse('/my/account', :status => 302, :location => '/login')
+            fields = browser_fields(select, "#{activate}/init").merge('scheme' => 'totp')
+            browse("#{activate}/init", fields, :status => 302, :location => confirm)
+            assert_not Token.exists?(:user => user, :action => 'session')
+            assert user.reload[:twofa_totp_key].start_with?('aes-256-cbc:')
+            seed = user.twofa_totp_key
+            assert browse(confirm).at_css('code').text == seed
+            fields = browser_fields(confirm, activate)
+            now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
+            code = ROTP::TOTP.new(seed).at(now)
+            browse(activate, fields.merge('twofa_code' => code), :status => 302, :location => '/my/account')
+            assert_equal 'totp', user.reload.twofa_scheme
+            assert_equal [user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+            browse('/my/account')
+            browse(confirm, :status => 403)
+            backup = '/my/twofa/backup_codes'
+            create = "#{backup}/create"
+            fields = browser_fields("#{backup}/confirm", create).merge('password' => password, 'confirm' => '1')
+            previous = Token.create!(:user => user, :action => 'twofa_backup_code')
+            previous.update_column(:value, SecureRandom.hex(6))
+            codes = browse(create, fields.merge('twofa_code' => previous.value)).css('code').map(&:text)
+            assert_equal 10, codes.uniq.size
+            tokens = Token.where(:user => user, :action => 'twofa_backup_code')
+            assert tokens.pluck(:value).sort == codes.sort
+            assert_equal [user.mail, user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+            fields = browser_fields("#{backup}/confirm", create).merge('password' => password, 'confirm' => '1')
+            replacement = browse(create, fields.merge('twofa_code' => codes.first)).css('code').map(&:text)
+            assert_equal 10, replacement.uniq.size
+            assert_not replacement.intersect?(codes)
+            assert_equal [user.mail, user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+            remove = '/my/twofa/totp/deactivate'
+            fields = browser_fields("#{remove}/confirm", remove).merge('password' => password, 'confirm' => '1')
+            browse(remove, fields.merge('twofa_code' => replacement.first), :status => 302, :location => '/login')
+            assert_not tokens.exists?
+            assert_not Token.exists?(:user => user, :action => 'session')
+            assert_nil user.reload[:twofa_totp_key]
+            assert_nil user.twofa_scheme
+            assert_equal [user.mail, user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+            browser_login(user, password, select)
+          end
+        end
+      end
+    end
+  end
+
   test 'direct browser twofa accepts Rails encrypted TOTP and single use backup codes without REST' do
     with_browser_user do |user, password|
       with_settings(:twofa => '2', :rest_api_enabled => '0') do

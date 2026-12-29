@@ -20,7 +20,7 @@ from python_core_user_policy import password_digest
 from python_trackers_route import _id
 
 COOKIE = b"__Host-redmine-python"
-COOKIE_PATTERN = re.compile(re.escape(COOKIE) + rb"=([ps][a-f0-9]{64}|(?:st|t[1-3])[.][1-9][0-9]{0,18}[.][a-f0-9]{64})")
+COOKIE_PATTERN = re.compile(re.escape(COOKIE) + rb"=([ps][a-f0-9]{64}|(?:st|e|[tq][1-3])[.][1-9][0-9]{0,18}[.][a-f0-9]{64})")
 COOKIE_FLAGS = b"; Path=/; Secure; HttpOnly; SameSite=Strict"
 
 
@@ -90,7 +90,7 @@ def settings(db):
     return policy
 
 
-def local_user(db, policy, *, login=None, uid=None, allow_totp=False):
+def local_user(db, policy, *, login=None, uid=None, allow_totp=False, enrolling=False):
     condition = "lower(login)=lower(?)" if login is not None else "id=?"
     rows = db.execute(f"""
         SELECT id,login,admin,auth_source_id,status,twofa_scheme,salt,hashed_password,
@@ -110,14 +110,20 @@ def local_user(db, policy, *, login=None, uid=None, allow_totp=False):
         if allow_totp and user["twofa_scheme"] == "totp" and policy.get("twofa", "1") != "0":
             return user
         return None
-    if policy.get("twofa") == "2" or policy.get("twofa") == "3" and _boolean(user["admin"]):
-        return None
-    if db.execute("""
-        SELECT 1 FROM groups_users g JOIN users u ON u.id=g.group_id
-        WHERE g.user_id=? AND u.twofa_required=TRUE LIMIT 1
-    """, (uid,)).fetchone():
+    if not enrolling and enrollment_required(db, policy, user):
         return None
     return user
+
+
+def enrollment_required(db, policy, user):
+    if policy.get("twofa") == "0":
+        return False
+    if policy.get("twofa") == "2" or policy.get("twofa") == "3" and _boolean(user["admin"]):
+        return True
+    return bool(db.execute("""
+        SELECT 1 FROM groups_users g JOIN users u ON u.id=g.group_id
+        WHERE g.user_id=? AND u.twofa_required=TRUE LIMIT 1
+    """, (user["id"],)).fetchone())
 
 
 def password_due(user, policy, now):
@@ -228,6 +234,7 @@ class BrowserSession:
     attachment_mode: str = "off"
     attachment_edits: frozenset[str] = frozenset()
     git_hosts: bool = False
+    factor_admin: bool = False
 
     def attachment_link(self, collection, owner):
         if self.attachment_mode == "off" or self.visitor:
