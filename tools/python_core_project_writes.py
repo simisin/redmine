@@ -131,6 +131,24 @@ def _successor(previous):
     return "".join(chars)
 
 
+def tracker_defaults(raw):
+    """Rails nil follows the live tracker list. A serialized empty array selects none."""
+    if raw is None or raw.strip() in ("", "---", "--- null", "--- ~"):
+        return None
+    if raw.strip() == "--- []":
+        return ()
+    header, *lines = raw.splitlines()
+    if header.rstrip() != "---" or len(lines) > MAX_ROWS:
+        raise ValueError("Invalid default trackers")
+    ids = []
+    for line in lines:
+        match = re.fullmatch(r"""- (['"]?)([1-9][0-9]{0,18})\1""", line)
+        if not match:
+            raise ValueError("Invalid tracker ID")
+        ids.append(match[2])
+    return tuple(ids)
+
+
 def _defaults(db, attrs):
     rows = bounded_rows(db, """
         SELECT name,value FROM settings WHERE name IN ('default_projects_public','default_projects_modules',
@@ -148,7 +166,7 @@ def _defaults(db, attrs):
         attrs["enabled_module_names"] = DEFAULT_MODULES if raw is None else _list_values(raw)
     if "tracker_ids" not in attrs:
         raw = settings.get("default_projects_tracker_ids")
-        selected = set(_list_values(raw)) if raw else None
+        selected = tracker_defaults(raw)
         trackers = bounded_rows(db, "SELECT id FROM trackers ORDER BY position,id", (), MAX_ROWS)
         attrs["tracker_ids"] = [n for n, in trackers if selected is None or str(n) in selected]
     return settings.get("default_projects_public", "1")

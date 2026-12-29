@@ -218,7 +218,7 @@ def dashboard(path, credential, route, method, query, language, headers, host, b
             session.check_form_token(project_action(target, action, params.get("revision", "")), csrf)
         policy = dict(db.execute("""SELECT name,value FROM settings WHERE name IN (
             'activity_days_default','display_subprojects_issues','feeds_limit','app_title','timespan_format',
-            'default_users_time_zone',
+            'default_users_time_zone','ui_theme','new_item_menu_tab',
             'default_users_hide_mail','default_users_auto_watch_on','default_users_no_self_notified')"""))
         prefs = db.execute("SELECT others FROM user_preferences WHERE user_id=? LIMIT 2", (caller.uid,)).fetchall()
         if len(prefs) > 1:

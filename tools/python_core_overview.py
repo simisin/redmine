@@ -12,6 +12,7 @@ from python_core_activity import base, hours_text, scope
 from python_core_attachments import author_resolver
 from python_core_content_pages import CSS
 from python_core_issue_bulk_form import page
+from python_core_issue_moves import allowed
 from python_core_issue_view import issue_markup
 from python_core_issues import _marks, schedule_allowed
 from python_core_membership_writes import bounded_rows
@@ -19,8 +20,9 @@ from python_core_project_lifecycle import controls
 from python_core_project_tree import permitted
 from python_core_repositories import has_repository
 from python_core_projects import _visible_trackers, add_custom_fields
+from python_core_time_writes import _loggable
 from python_core_wiki_export import _render
-from python_core_wiki_render import _start
+from python_core_wiki_render import _start, theme_style
 from python_core_workflow_forms import project_form
 from python_core_writes import WriteResponse
 
@@ -134,6 +136,29 @@ def _navigation(db, pid, context, enabled, *, browser):
     return links
 
 
+def _new_items(db, caller, pid, url, access, links, enabled, session, mode):
+    if mode not in ("1", "2"):
+        return ""
+    items = {}
+    if "issues" in links and "create_issue" in enabled:
+        trackers = bounded_rows(db, "SELECT tracker_id FROM projects_trackers WHERE project_id=?", (pid,), MAX_ROWS)
+        if any(allowed(access, {"project_id": pid, "tracker_id": tid}, "add_issues") for tid, in trackers):
+            items["issues"] = "New issue"
+    if mode == "2":
+        if "time_entries" in links and session.time_writable and _loggable(db, access, pid):
+            items["time_entries"] = "Log time"
+        if "wiki" in links and session.wiki_mode.startswith("edit") and access.permits(pid, "edit_wiki_pages"):
+            items["wiki"] = "New Wiki page"
+        if "news" in links and "create_news" in enabled and permitted(db, caller, pid, "manage_news"):
+            items["news"] = "New news"
+        if "documents" in links and "create_documents" in enabled and access.permits(pid, "add_documents"):
+            items["documents"] = "New document"
+    menu = " ".join(f'<a href="{url}/{path}/new">{label}</a>' for path, label in items.items())
+    if menu and mode == "2":
+        return f'<details><summary>New object</summary>{menu}</details>'
+    return menu
+
+
 def overview(db, caller, project, language, enabled, jump, policy, bookmark, session=None):
     pid = project["id"]
     url = base(project)
@@ -164,7 +189,10 @@ def overview(db, caller, project, language, enabled, jump, policy, bookmark, ses
             links.update({"issues/board": "Kanban", "issues/backlog": "Backlog"})
     if jump in links:
         return WriteResponse(302, location=f"{url}/{jump}".encode())
-    parts = [_start(project["name"], STYLE), session.workspace_nav() if session else "", '<header>', f'<h1>{escape(project["name"])}</h1>']
+    parts = [_start(project["name"], STYLE + theme_style(policy.get("ui_theme"))), session.workspace_nav() if session else "",
+             '<header>', f'<h1>{escape(project["name"])}</h1>']
+    if session and project["status"] == 1:
+        parts.append(_new_items(db, caller, pid, url, context.access, links, enabled, session, policy.get("new_item_menu_tab", "2")))
     if project["status"] == 5:
         parts.append("<strong>Closed</strong>")
     if bookmark:

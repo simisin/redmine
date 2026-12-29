@@ -20970,6 +20970,170 @@ Last & final' WHERE id=1;
                 self.assertEqual(403, (await client.get(path)).status_code)
             self.assertNotIn('href="/admin"', (await client.get("/my/account")).text)
 
+    async def test_site_admin_display_settings_and_tab_isolation(self):
+        from python_core_site_display import DEFAULTS
+
+        password, _ = self._site_admin_credentials()
+        url = "/settings/edit?tab=display"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("<form", (await client.get(url)).text)
+        async with self._browser(browser_site_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/settings?tab=display")
+            self.assertIn('href="/settings?tab=display" aria-current="page"', page.text)
+            self.assertIn('href="/settings?tab=projects"', page.text)
+            values = DEFAULTS | dict(default_language="ja", force_default_language_for_loggedin="1", start_of_week="7",
+                                     thumbnails_enabled="0", ui_theme="classic", wiki_tablesort_enabled="1")
+            fields = self._admin_fields(page, url) | {"sudo_password": password}
+            fields.update({f"settings[{key}]": value for key, value in values.items()})
+            other = self._admin_fields(await client.get("/settings"), "/settings/edit")
+            self.assertEqual(403, (await client.post(url, headers=origin, data=fields | other)).status_code)
+            for key, bad, status in (("ui_theme", "file", 400), ("force_default_language_for_loggedin", "yes", 400),
+                                     ("default_language", "unknown", 400), ("date_format", "%c", 400),
+                                     ("thumbnails_size", "0", 422), ("new_item_menu_tab", "5", 400), ("app_title", "x", 400)):
+                result = await client.post(url, headers=origin, data=fields | {f"settings[{key}]": bad})
+                self.assertEqual(status, result.status_code, key)
+                self.assertNotIn(password, result.text)
+            saved = await client.post(url, headers=origin, data=fields)
+            self.assertEqual(302, saved.status_code)
+            self.assertEqual("/settings?tab=display", saved.headers["location"])
+            self.assertEqual(409, (await client.post(url, headers=origin, data=fields)).status_code)
+            home = await client.get("/")
+            self.assertIn('lang="ja"', home.text)
+            self.assertIn("font-family:Verdana", home.text)
+            self.assertIn('<option value="classic" selected>', (await client.get(url)).text)
+
+    async def test_site_admin_project_defaults_and_catalog_revision(self):
+        from python_core_project_query import COLUMNS
+
+        password, _ = self._browser_project_login(admin=True)
+        self.db.executescript("""
+            ALTER TABLE settings ADD COLUMN updated_on TEXT;
+            UPDATE roles SET name='Role <A>' WHERE builtin=0;
+            INSERT INTO settings(name,value) VALUES('project_list_defaults','---\n:column_names:\n- :name\n');
+        """)
+        url = "/settings/edit?tab=projects"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit", browser_project_mode="read+create") as client:
+            await self._sign_in(client, password)
+            page = await client.get(url)
+            fields = self._admin_fields(page, url) | {"sudo_password": password}
+            self.assertIn("Role &lt;A&gt;", page.text)
+            self.assertIn("Favorite projects", page.text)
+            self.assertNotIn("Restricted query", page.text)
+            self.assertNotIn("Team projects", page.text)
+            self.assertIn('value="*" checked', page.text)
+            columns = dict.fromkeys([*COLUMNS, "cf_55"], "")
+            columns.update(identifier="1", name="2", cf_55="3")
+            fields.update({f"settings[project_list_defaults][column_names][{key}]": v for key, v in columns.items()})
+            fields.update({"settings[default_projects_public]": "0", "settings[sequential_project_identifiers]": "0",
+                           "settings[default_projects_modules][]": ["", "issue_tracking", "wiki"],
+                           "settings[default_projects_tracker_ids][]": ["", "2"], "settings[new_project_user_role_id]": "9",
+                           "settings[project_list_display_type]": "list", "settings[default_project_query]": ""})
+            for key, bad, status in (("default_project_query", "31", 400), ("new_project_user_role_id", "999", 400),
+                                     ("default_projects_modules][", ["", "other"], 400),
+                                     ("default_projects_tracker_ids][", ["", "*", "1"], 422),
+                                     ("default_projects_tracker_ids][", ["", "1", "1"], 400),
+                                     ("project_list_defaults][column_names][name", "3", 422)):
+                result = await client.post(url, headers=origin, data=fields | {f"settings[{key}]": bad})
+                self.assertEqual(status, result.status_code, key)
+            before = self._project_form_fields(await client.get("/projects/new"))
+            for sql in ("UPDATE trackers SET name='Renamed' WHERE id=2", "UPDATE roles SET name='Renamed' WHERE id=9"):
+                self.db.executescript(sql)
+                self.assertEqual(409, (await client.post(url, headers=origin, data=fields)).status_code)
+                fields.update(self._admin_fields(await client.get(url), url))
+            self.assertEqual(302, (await client.post(url, headers=origin, data=fields)).status_code)
+            current = await client.get("/projects/new")
+            self.assertIn('value="wiki" checked', current.text)
+            self.assertNotIn('value="news" checked', current.text)
+            self.assertIn("Region", (await client.get("/projects")).text)
+            data = {"project[name]": "Defaults", "project[identifier]": "defaults", "project[parent_id]": "",
+                    "project[inherit_members]": "0", "project[is_public]": "0",
+                    "project[enabled_module_names][]": ["", "issue_tracking", "wiki"]}
+            self.assertEqual(409, (await client.post("/projects", headers=origin, data=before | data)).status_code)
+            saved = await client.post("/projects", headers=origin, data=self._project_form_fields(current) | data)
+            self.assertEqual(302, saved.status_code)
+            self.assertEqual([(2,)], self.db.execute("""SELECT tracker_id FROM projects_trackers JOIN projects
+                ON projects.id=project_id WHERE projects.identifier='defaults'""").fetchall())
+            self.db.executescript("""
+                UPDATE settings SET value='---\n- wiki\n- issue_tracking\n' WHERE name='default_projects_modules';
+                UPDATE settings SET value='---\n- 2\n- 1\n' WHERE name='default_projects_tracker_ids';
+            """)
+            fields["settings[default_projects_tracker_ids][]"] = ["", "1", "2"]
+            fields.update(self._admin_fields(await client.get(url), url))
+            rows = "SELECT name,value,updated_on FROM settings ORDER BY name"
+            previous = self.db.execute(rows).fetchall()
+            self.assertEqual(302, (await client.post(url, headers=origin, data=fields)).status_code)
+            self.assertEqual(previous, self.db.execute(rows).fetchall())
+            self.db.executescript("UPDATE settings SET value='---\n- bad' WHERE name='default_projects_tracker_ids';")
+            self.assertEqual(503, (await client.get(url)).status_code)
+
+    async def test_display_settings_project_menu_follows_browser_modes(self):
+        password, _ = self._browser_project_login(admin=True)
+        self.db.executescript("INSERT INTO settings VALUES('ui_theme','alternate'),('new_item_menu_tab','2');")
+        async with self._browser(browser_project_mode="read", browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("New object", (await client.get("/projects/1")).text)
+        async with self._browser(browser_project_mode="read", browser_issue_mode="read", browser_issue_write_mode="create") as client:
+            await self._sign_in(client, password)
+            for mode in ("2", "1", "0"):
+                self.db.executescript(f"UPDATE settings SET value='{mode}' WHERE name='new_item_menu_tab';")
+                page = await client.get("/projects/1")
+                self.assertIn("color:#125566", page.text)
+                self.assertEqual(mode == "2", "New object" in page.text)
+                self.assertEqual(mode != "0", 'href="/projects/cookbook/issues/new"' in page.text)
+
+    async def test_display_settings_disable_issue_previews_without_removing_downloads(self):
+        password, _, _, root = self._browser_issue_wiki()
+        async with self._browser(browser_issue_mode="read", browser_issue_file_mode="read", files=root,
+                                 thumbnails="images") as client:
+            await self._sign_in(client, password)
+            self.assertIn('aria-label="Preview map.png"', (await client.get("/issues/1")).text)
+            self.db.executescript("INSERT INTO settings VALUES('thumbnails_enabled','0');")
+            page = await client.get("/issues/1")
+            self.assertNotIn('aria-label="Preview map.png"', page.text)
+            self.assertIn('href="/attachments/download/1/map.png"', page.text)
+
+    def test_wiki_table_sort_preserves_nonrectangular_and_nested_tables(self):
+        from python_core_wiki_tables import sortable_tables
+
+        header = "<tr><th>A</th></tr>"
+        row = "<tr><td>One</td></tr>"
+        simple = f"<table>{header}{row}{row}</table>"
+        irregular = f"<table>{header}{row}<tr><td>B</td><td>C</td></tr></table>"
+        nested = simple.replace("One", simple)
+        for table in (irregular, nested, simple.replace("<th>", "<td>").replace("</th>", "</td>")):
+            self.assertEqual(table, sortable_tables(table, "1-1-desc"))
+        self.assertIn('href="?sort_table=2-1-asc"', sortable_tables(nested + simple, ""))
+
+    async def test_browser_wiki_table_sort_is_local_and_stable(self):
+        password, _ = self._browser_wiki_login()
+        self.db.executescript("""
+            DELETE FROM settings WHERE name='text_formatting';
+            INSERT INTO settings VALUES('text_formatting','common_mark'),('wiki_tablesort_enabled','0');
+            UPDATE wiki_contents SET text='|Name|Rank|\n|---|---|\n|Z|10|\n|Y|2|\n|X|2|' WHERE page_id=2;
+        """)
+        path = "/projects/cookbook/wiki/abc"
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("sort_table", (await client.get(path)).text)
+            self.assertEqual(400, (await client.get(path + "?sort_table=1-2-asc")).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='wiki_tablesort_enabled';")
+            for suffix in (".html?sort_table=1-2-asc", "?sort_table=no", "?version=2&sort_table=1-1-asc",
+                           "?sort_table=65-1-asc", "?sort_table=1-65-desc"):
+                self.assertEqual(400, (await client.get(path + suffix)).status_code)
+            self.assertNotIn("sort_table", (await client.get(path + ".html")).text)
+            page = await client.get(path + "?sort_table=1-2-asc")
+            self.assertIn('aria-sort="ascending"', page.text)
+            self.assertIn('href="?sort_table=1-2-desc"', page.text)
+            self.assertNotIn("allow-scripts", page.headers["content-security-policy"])
+            self.assertLess(page.text.index("<td>Y"), page.text.index("<td>X"))
+            self.assertLess(page.text.index("<td>X"), page.text.index("<td>Z"))
+            reverse = await client.get(path + "?sort_table=1-1-desc")
+            self.assertLess(reverse.text.index("<td>Z"), reverse.text.index("<td>Y"))
+
     async def test_site_admin_general_settings_validate_review_and_live_rights(self):
         password, _ = self._site_admin_credentials()
         url = "/settings/edit"
