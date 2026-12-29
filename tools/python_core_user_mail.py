@@ -61,6 +61,15 @@ def _store(db, actor, login, recipients):
           for kind, user, aid, address in recipients])
 
 
+def enqueue_backup_use(db, user):
+    recipients = db.execute("""
+        SELECT 'backup_used',user_id,id,address FROM email_addresses
+        WHERE user_id=? AND (is_default=TRUE OR notify=TRUE) AND address<>'admin@dummy.invalid'
+        LIMIT ?
+    """, (user["id"], MAX_ROWS + 1)).fetchall()
+    _store(db, user["login"], user["login"], recipients)
+
+
 def enqueue_changes(db, actor, uid, old, values, address, email, password, notify):
     login = values["login"]
     active = values["status"] == 1
@@ -180,6 +189,10 @@ def _message(db, row):
         url = origin + "/login"
         subject = translate("mail_subject_register").replace("%{value}", title)
         lines = [translate("notice_account_activated"), url]
+    elif kind == "backup_used":
+        url = origin + "/my/account"
+        subject = f"[{title}] {translate('mail_subject_security_notification')}"
+        lines = [translate("twofa_mail_body_backup_code_used"), url]
     elif kind in ("email", "password"):
         url = origin + "/my/account"
         subject = f"[{title}] {translate('mail_subject_security_notification')}"
@@ -207,7 +220,7 @@ def _recipient(db, row):
             OR (e.address=:address AND (
                 (:kind='account' AND u.login=:subject_login AND e.is_default=TRUE AND u.status IN (1,2))
                 OR (:kind='activated' AND e.is_default=TRUE AND u.status=1)
-                OR (:kind='password' AND (e.is_default=TRUE OR e.notify=TRUE))
+                OR (:kind IN ('password','backup_used') AND (e.is_default=TRUE OR e.notify=TRUE))
                 OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=TRUE AND (e.is_default=TRUE OR e.notify=TRUE)))))
     """, dict(row)).fetchone()
     # A case-insensitive server collation can match a stale delivery target.

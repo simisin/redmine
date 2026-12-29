@@ -15,11 +15,12 @@ from python_catalog import WriteOperation, _boolean, anonymous_id, browser_snaps
 from python_core_auth import Caller, _utc
 from python_core_projects import ProjectUnavailable
 from python_core_server import SESSION_UPDATE
+from python_core_twofa import bound_verifier, factor_cookie
 from python_core_user_policy import password_digest
 from python_trackers_route import _id
 
 COOKIE = b"__Host-redmine-python"
-COOKIE_PATTERN = re.compile(re.escape(COOKIE) + rb"=([ps][a-f0-9]{64})")
+COOKIE_PATTERN = re.compile(re.escape(COOKIE) + rb"=([ps][a-f0-9]{64}|(?:st|t[1-3])[.][1-9][0-9]{0,18}[.][a-f0-9]{64})")
 COOKIE_FLAGS = b"; Path=/; Secure; HttpOnly; SameSite=Strict"
 
 
@@ -36,7 +37,9 @@ def check_token(secret, received, expected):
         raise ProjectUnavailable
 
 
-def _verifier(secret, host):
+def _verifier(db, secret, host):
+    if secret.startswith(b"st."):
+        return bound_verifier(db, secret, host)
     # Fit the Redmine token column without making its value a usable browser cookie.
     return hashlib.sha256(b"session:" + host + b":" + secret).hexdigest()[:40]
 
@@ -47,19 +50,25 @@ class LoginAttempts:
     def __init__(self):
         self.failures = deque()
 
-    def verify(self, login, password, user):
+    def limited(self, login):
         now = time.monotonic()
         while self.failures and self.failures[0][0] <= now - 60:
             self.failures.popleft()
         identity = login.casefold()
-        if len(self.failures) >= 200 or sum(name == identity for _, name in self.failures) >= 5:
+        return len(self.failures) >= 200 or sum(name == identity for _, name in self.failures) >= 5
+
+    def failed(self, login):
+        self.failures.append((time.monotonic(), login.casefold()))
+
+    def verify(self, login, password, user):
+        if self.limited(login):
             return 429
         expected = user["hashed_password"] if user else ""
         salt = user["salt"] if user else ""
         digest = password_digest(password, salt or "")
         matches = hmac.compare_digest(digest.encode(), (expected or "").encode())
         if not password or not user or not matches:
-            self.failures.append((now, identity))
+            self.failed(login)
             return 401
         return 200
 
@@ -81,7 +90,7 @@ def settings(db):
     return policy
 
 
-def local_user(db, policy, *, login=None, uid=None):
+def local_user(db, policy, *, login=None, uid=None, allow_totp=False):
     condition = "lower(login)=lower(?)" if login is not None else "id=?"
     rows = db.execute(f"""
         SELECT id,login,admin,auth_source_id,status,twofa_scheme,salt,hashed_password,
@@ -95,9 +104,13 @@ def local_user(db, policy, *, login=None, uid=None):
     if login is not None and user["login"].casefold() != login.casefold():
         return None
     uid = _id(user["id"])
-    if (user["status"] != 1 or user["auth_source_id"] is not None or user["twofa_scheme"]
-            or not user["hashed_password"] or policy.get("twofa") == "2"
-            or policy.get("twofa") == "3" and _boolean(user["admin"])):
+    if user["status"] != 1 or user["auth_source_id"] is not None or not user["hashed_password"]:
+        return None
+    if user["twofa_scheme"]:
+        if allow_totp and user["twofa_scheme"] == "totp" and policy.get("twofa", "1") != "0":
+            return user
+        return None
+    if policy.get("twofa") == "2" or policy.get("twofa") == "3" and _boolean(user["admin"]):
         return None
     if db.execute("""
         SELECT 1 FROM groups_users g JOIN users u ON u.id=g.group_id
@@ -134,32 +147,32 @@ def new_session(db, host, user, now, *, login=False):
         db.execute("""
             DELETE FROM tokens WHERE user_id=? AND action='session' AND id NOT IN (?,?,?,?,?,?,?,?,?)
         """, (uid, *(row[0] for row in recent[:9])))
-    secret = b"s" + secrets.token_hex(32).encode()
+    secret = factor_cookie(uid) if user["twofa_scheme"] else b"s" + secrets.token_hex(32).encode()
     db.execute("""
         INSERT INTO tokens(user_id,action,value,created_on,updated_on) VALUES(?,'session',?,?,?)
-    """, (uid, _verifier(secret, host), stamp, stamp))
+    """, (uid, _verifier(db, secret, host), stamp, stamp))
     return secret
 
 
 def rotate_session(db, host, secret, uid):
     """Invalidate submitted key forms without extending the session's original lifetime."""
-    replacement = b"s" + secrets.token_hex(32).encode()
+    replacement = factor_cookie(uid) if secret.startswith(b"st.") else b"s" + secrets.token_hex(32).encode()
     result = db.execute("""
         UPDATE tokens SET value=? WHERE action='session' AND value=? AND user_id=?
-    """, (_verifier(replacement, host), _verifier(secret, host), uid))
+    """, (_verifier(db, replacement, host), _verifier(db, secret, host), uid))
     if result.rowcount != 1:
         raise ValueError("Missing browser session")
     return replacement
 
 
 def end_session(db, host, secret):
-    db.execute("DELETE FROM tokens WHERE action='session' AND value=?", (_verifier(secret, host),))
+    db.execute("DELETE FROM tokens WHERE action='session' AND value=?", (_verifier(db, secret, host),))
 
 
 def session_user(db, host, secret, policy, now):
     if not secret.startswith(b"s"):
         return None
-    verifier = _verifier(secret, host)
+    verifier = _verifier(db, secret, host)
     rows = db.execute("""
         SELECT id,user_id,created_on,updated_on,value FROM tokens WHERE action='session' AND value=? LIMIT 2
     """, (verifier,)).fetchall()
@@ -170,7 +183,10 @@ def session_user(db, host, secret, policy, now):
     if (not born <= used <= now or born <= now - timedelta(minutes=policy["session_lifetime"])
             or used <= now - timedelta(minutes=policy["session_timeout"])):
         return None
-    user = local_user(db, policy, uid=_id(token["user_id"]))
+    verified = secret.startswith(b"st.")
+    user = local_user(db, policy, uid=_id(token["user_id"]), allow_totp=verified)
+    if verified and (not user or user["twofa_scheme"] != "totp" or int(secret.split(b".")[1]) != user["id"]):
+        return None
     if user and used <= now - timedelta(minutes=1):
         db.execute(SESSION_UPDATE, (_stamp(now), token["id"]))
     return user

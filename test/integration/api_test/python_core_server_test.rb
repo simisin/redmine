@@ -1448,6 +1448,51 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser twofa accepts Rails encrypted TOTP and single use backup codes without REST' do
+    with_browser_user do |user, password|
+      with_settings(:twofa => '2', :rest_api_enabled => '0') do
+        Dir.mktmpdir do |directory|
+          @browser_modes = {'TWOFA_MODE' => 'totp'}
+          @twofa_key = File.join(directory, 'derived')
+          seed = ROTP::Base32.random
+          Redmine::Configuration.with 'database_cipher_key' => SecureRandom.hex(32) do
+            File.open(@twofa_key, 'wb', 0o600) {|file| file.write(Redmine::Ciphering.cipher_key)}
+            user.twofa_totp_key = seed
+            user.twofa_scheme = 'totp'
+            user.save!
+          end
+          assert user[:twofa_totp_key].start_with?('aes-256-cbc:')
+          target = '/account/twofa'
+          confirm = "#{target}/confirm"
+          browser_login(user, password, confirm)
+          browse('/my/account', :status => 302, :location => '/login')
+          assert_not Token.exists?(:user => user, :action => 'session')
+          fields = browser_fields(confirm, target)
+          browse(target, fields.merge('twofa_code' => 'invalid'), :status => 401)
+          fields = browser_fields(confirm, target)
+          now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
+          code = ROTP::TOTP.new(seed).at(now)
+          browse(target, fields.merge('twofa_code' => code), :status => 302, :location => '/my/account')
+          assert_equal now.div(30) * 30, user.reload.twofa_totp_last_used_at
+          assert_not Token.exists?(:user => user, :action => 'python_twofa')
+          browse('/my/account')
+          browse('/my/page')
+          browse('/logout', browser_fields('/logout'), :status => 302, :location => '/login')
+          browser_login(user, password, confirm)
+          browse(target, browser_fields(confirm, target).merge('twofa_code' => code), :status => 401)
+          backup = Token.create!(:user => user, :action => 'twofa_backup_code')
+          backup.update_column(:value, SecureRandom.hex(6))
+          fields = browser_fields(confirm, target).merge('twofa_code' => backup.value.upcase)
+          browse(target, fields, :status => 302, :location => '/my/account')
+          assert_not Token.exists?(backup.id)
+          assert_equal [user.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+          user.update_column(:twofa_scheme, nil)
+          browse('/my/account', :status => 302, :location => '/login')
+        end
+      end
+    end
+  end
+
   test 'direct browser login and dashboard work without REST and enforce origin and session limits' do
     with_browser_user do |user, password|
       with_settings(:rest_api_enabled => '0') do
@@ -6198,6 +6243,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_BROWSER_TIME_MODE'] = @browser_time if @browser_time
       settings['REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE'] = 'edit' if @browser_queries
       settings['REDMINE_PYTHON_CORE_FILES'] = @browser_files if @browser_files
+      settings['REDMINE_PYTHON_CORE_TWOFA_KEY_FILE'] = @twofa_key if @twofa_key
       if @git_browser
         settings['REDMINE_GIT_HOST_SECRET_KEY_FILE'] = File.join(@git_browser, 'key')
         settings['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] = File.join(@git_browser, 'locks')

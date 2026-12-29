@@ -341,6 +341,19 @@ class ServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.execute(server.SESSION_UPDATE)
 
+    def test_browser_twofa_grants_are_separate_from_password_login(self):
+        db = MagicMock()
+        sql = "UPDATE users SET twofa_totp_last_used_at=? WHERE id=?"
+        for operation in (WriteOperation.BROWSER_LOGIN, WriteOperation.BROWSER_SESSION):
+            with self.assertRaises(ValueError):
+                server.Writer(db, "mysql", True, operation, browser=True).execute(sql, (30, 1))
+        writer = server.Writer(db, "mysql", True, WriteOperation.BROWSER_TWOFA, browser=True)
+        writer.execute(sql, (30, 1))
+        for column in ("hashed_password", "twofa_scheme", "twofa_totp_key", "admin"):
+            with self.assertRaises(ValueError):
+                writer.execute(sql.replace("twofa_totp_last_used_at", column), (30, 1))
+        self.assertEqual(1, db.cursor.call_count)
+
     def test_catalog_updates_check_every_column_and_reject_unknown_subqueries(self):
         from python_core_tracker_writes import APPLY_RATIOS, CLOSE_ISSUES
 

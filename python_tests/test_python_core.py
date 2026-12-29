@@ -23349,6 +23349,191 @@ Last & final' WHERE id=1;
         self.assertTrue(cookie != challenge and cookie.startswith("s"))
         return cookie
 
+    def _twofa_user(self, seed=None):
+        from cryptography.hazmat.primitives.hashes import SHA1
+        from cryptography.hazmat.primitives.twofactor.totp import TOTP
+
+        password = self._browser_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN twofa_totp_key TEXT;
+            ALTER TABLE users ADD COLUMN twofa_totp_last_used_at INTEGER;
+            DELETE FROM tokens WHERE action='session';
+            DELETE FROM settings WHERE name='twofa';
+            INSERT INTO settings VALUES('twofa','2');
+            UPDATE users SET twofa_scheme='totp',last_login_on=NULL WHERE id=21;
+        """)
+        seed = seed or secrets.token_bytes(20)
+        with self.db:
+            self.db.execute("UPDATE users SET twofa_totp_key=? WHERE id=21", (base64.b32encode(seed).decode(),))
+        return password, TOTP(seed, 6, SHA1(), 30)
+
+    async def _twofa_login(self, client, password):
+        start = await self._browser_post(client, "/login", {"username": "Test", "password": password})
+        self.assertEqual(302, start.status_code)
+        self.assertEqual("/account/twofa/confirm", start.headers["location"])
+        page = await client.get(start.headers["location"])
+        self.assertEqual(200, page.status_code)
+        self.assertIn('name="twofa_code"', page.text)
+        self.assertIn("no-store", page.headers["cache-control"])
+        return page
+
+    async def test_browser_twofa_sign_in_and_session_binding(self):
+        password, otp = self._twofa_user()
+        url = "/account/twofa"
+        name = "__Host-redmine-python"
+        for mode in ("on", "totp"):
+            with self.assertRaises(ValueError):
+                self._account_client(browser_twofa_mode=mode)
+        async with self._browser() as disabled:
+            self.assertEqual(404, (await disabled.get(url + "/confirm")).status_code)
+            self.assertEqual(401, (await self._browser_post(disabled, "/login",
+                                                          dict(username="test", password=password))).status_code)
+        async with self._browser(browser_twofa_mode="totp") as client:
+            self.assertEqual(405, (await client.get(url)).status_code)
+            self.assertEqual(405, (await client.post(url + "/confirm")).status_code)
+            self.assertEqual(401, (await self._browser_post(client, "/login",
+                                                          dict(username="test", password="invalid"))).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='python_twofa'").fetchone())
+            page = await self._twofa_login(client, password)
+            challenge = client.cookies[name]
+            self.assertEqual("/login", (await client.get("/my/account")).headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='session'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT last_login_on FROM users WHERE id=21").fetchone()[0])
+            code = otp.generate(int(datetime.now(UTC).timestamp())).decode()
+            data = {"twofa_code": code[:3] + " " + code[3:]}
+            for extra, status in (({"authenticity_token": "bad"}, 403), ({"user_id": "21"}, 400)):
+                self.assertEqual(status, (await self._browser_post(client, url, data | extra, form=page)).status_code)
+            self.assertEqual(403, (await self._browser_post(client, url, data, form=page, origin="https://other.test")).status_code)
+            result = await self._browser_post(client, url, data, form=page)
+            self.assertEqual("/my/account", result.headers["location"])
+            self.assertTrue(client.cookies[name] != challenge)
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+            async with self._browser() as disabled:
+                headers = {"Cookie": name + "=" + client.cookies[name]}
+                self.assertEqual(403, (await disabled.get("/my/account", headers=headers)).status_code)
+                result = await disabled.get("/login", headers=headers)
+                self.assertEqual(200, result.status_code)
+                self.assertTrue(result.cookies[name].startswith("p"))
+            async with self._browser(browser_twofa_mode="totp") as replay:
+                replay.cookies.set(name, challenge, domain="redmine.example")
+                self.assertEqual("/login", (await self._browser_post(replay, url, data, form=page)).headers["location"])
+                page = await self._twofa_login(replay, password)
+                self.assertEqual(401, (await self._browser_post(replay, url, data, form=page)).status_code)
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM tokens WHERE action='session'").fetchone()[0])
+            self.db.executescript("UPDATE users SET twofa_totp_key=NULL WHERE id=21;")
+            self.assertEqual("/login", (await client.get("/my/account")).headers["location"])
+
+    async def test_browser_twofa_cancellation_and_invalid_seed(self):
+        password, _ = self._twofa_user()
+        url = "/account/twofa"
+        async with self._browser(browser_twofa_mode="totp") as client:
+            page = await self._twofa_login(client, password)
+            self.assertEqual(url + "/confirm", (await client.get("/login")).headers["location"])
+            self.assertIn('name="cancel"', page.text)
+            result = await self._browser_post(client, url, {"twofa_code": "", "cancel": "1"}, form=page)
+            self.assertEqual("/login", result.headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='python_twofa'").fetchone())
+            self.db.executescript("UPDATE users SET twofa_totp_key='aes-256-cbc:unreadable' WHERE id=21;")
+            for _ in range(2):
+                page = await self._twofa_login(client, password)
+                for _ in range(2):
+                    result = await self._browser_post(client, url, {"twofa_code": "000000"}, form=page)
+                    self.assertEqual(401, result.status_code)
+                    page = await client.get(url + "/confirm")
+                await self._browser_post(client, url, {"cancel": "1"}, form=page)
+            page = await self._twofa_login(client, password)
+            self.assertEqual(401, (await self._browser_post(client, url, {"twofa_code": "invalid"}, form=page)).status_code)
+            page = await client.get(url + "/confirm")
+            self.assertEqual(429, (await self._browser_post(client, url, {"twofa_code": "invalid"}, form=page)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='session'").fetchone())
+
+    async def test_browser_twofa_time_window(self):
+        from python_core_twofa import Authenticator
+
+        _, otp = self._twofa_user(bytes(range(20)))
+        verifier = Authenticator()
+        now = datetime(2026, 12, 29, 12, 0, 15, tzinfo=UTC)
+        current = int(now.timestamp()) // 30 * 30
+        user = {"id": 21}
+        self.db.row_factory = sqlite3.Row
+        for offset in (-60, 30, -30, 0, -30, 0):
+            code = otp.generate(current + offset).decode()
+            stored = self.db.execute("SELECT twofa_totp_last_used_at FROM users WHERE id=21").fetchone()[0]
+            expected = offset in (-30, 0) and (stored is None or current + offset > stored)
+            self.assertEqual(expected, verifier.verify(self.db, user, code, now))
+        self.assertEqual(current, self.db.execute("SELECT twofa_totp_last_used_at FROM users WHERE id=21").fetchone()[0])
+
+    async def test_browser_twofa_expiry_rotation_and_policy_changes(self):
+        password, _ = self._twofa_user()
+        url = "/account/twofa"
+        data = {"twofa_code": "invalid"}
+        async with self._browser(browser_twofa_mode="totp") as client:
+            page = await self._twofa_login(client, password)
+            old = client.cookies["__Host-redmine-python"]
+            for _ in range(2):
+                result = await self._browser_post(client, url, data, form=page)
+                self.assertEqual(401, result.status_code)
+                self.assertTrue(client.cookies["__Host-redmine-python"] != old)
+                self.assertEqual(403, (await self._browser_post(client, url, data, form=page)).status_code)
+                page = await client.get(url + "/confirm")
+            self.assertEqual("/login", (await self._browser_post(client, url, data, form=page)).headers["location"])
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='python_twofa'").fetchone())
+            for sql in ("UPDATE tokens SET created_on=datetime('now','-121 seconds') WHERE action='python_twofa'",
+                        "UPDATE users SET status=3 WHERE id=21", "UPDATE settings SET value='0' WHERE name='twofa'",
+                        "UPDATE users SET hashed_password='changed' WHERE id=21"):
+                page = await self._twofa_login(client, password)
+                self.db.executescript(sql)
+                self.assertEqual("/login", (await self._browser_post(client, url, data, form=page)).headers["location"])
+                self.db.executescript("UPDATE users SET status=1 WHERE id=21; UPDATE settings SET value='1' WHERE name='twofa';")
+            self.assertFalse(self.db.execute("SELECT 1 FROM tokens WHERE action='session'").fetchone())
+
+    async def test_browser_twofa_backup_code_rollback_single_use_and_password_reset(self):
+        password, _ = self._twofa_user()
+        code = secrets.token_hex(6)
+        with self.db:
+            self.db.execute("INSERT INTO tokens(user_id,action,value) VALUES(21,'twofa_backup_code',?)", (code,))
+        self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21; DROP TABLE python_user_notifications;")
+        url = "/account/twofa"
+        data = dict(twofa_code=" " + code.upper() + " ")
+        async with self._browser(browser_twofa_mode="totp") as client:
+            page = await self._twofa_login(client, password)
+            self.assertEqual(503, (await self._browser_post(client, url, data, form=page)).status_code)
+            self.assertTrue(self.db.execute("SELECT 1 FROM tokens WHERE action='twofa_backup_code'").fetchone())
+            user_mail.initialize(self.path)
+            result = await self._browser_post(client, url, data, form=page)
+            self.assertEqual("/my/password", result.headers["location"])
+            self.assertEqual("/my/password", (await client.get("/my/account")).headers["location"])
+            self.assertIsNone(self.db.execute("SELECT 1 FROM tokens WHERE action='twofa_backup_code'").fetchone())
+            message = user_mail.queue.claim(self.path)[1]
+            self.assertNotIn(code, str(message))
+            self.assertIn("backup code", message.get_body(preferencelist=("plain",)).get_content())
+            new = secrets.token_hex(16) + "Az!"
+            reset = dict(password=password, new_password=new, new_password_confirmation=new)
+            self.assertEqual(302, (await self._browser_post(client, "/my/password", reset)).status_code)
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+            await self._browser_post(client, "/logout", {})
+            page = await self._twofa_login(client, new)
+            self.assertEqual(401, (await self._browser_post(client, url, data, form=page)).status_code)
+
+    async def test_browser_twofa_concurrent_submissions_and_key_rotation(self):
+        password, otp = self._twofa_user()
+        async with self._browser(browser_twofa_mode="totp") as client:
+            page = await self._twofa_login(client, password)
+            cookie = client.cookies["__Host-redmine-python"]
+            token = page.text.split('name="authenticity_token" value="')[1].split('"')[0]
+            headers = {"Cookie": "__Host-redmine-python=" + cookie, "Origin": "https://redmine.example"}
+            code = otp.generate(int(datetime.now(UTC).timestamp())).decode()
+            responses = await asyncio.gather(*(client.post("/account/twofa", headers=headers,
+                data=dict(authenticity_token=token, twofa_code=code)) for _ in range(2)))
+            self.assertEqual(["/login", "/my/account"], sorted(r.headers["location"] for r in responses))
+            cookie = next(r.cookies["__Host-redmine-python"] for r in responses if r.headers["location"] == "/my/account")
+            client.cookies.clear()
+            client.cookies.set("__Host-redmine-python", cookie, domain="redmine.example", path="/")
+            reset = await self._browser_post(client, "/my/atom_key", dict(intent="reset", password=password))
+            self.assertEqual(200, reset.status_code)
+            self.assertTrue(client.cookies["__Host-redmine-python"] != cookie)
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+
     async def test_browser_account_routes_and_origin(self):
         password = self._browser_credentials()
         paths = ("/login", "/logout", "/my/account", "/my/password", "/my/api_key", "/my/atom_key")
