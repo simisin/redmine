@@ -6819,6 +6819,120 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                                 command_id="12345678-1234-4123-8123-123456789abc")
         return key
 
+    def _git_login(self):
+        self._git_data()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE git_host_connections ADD COLUMN created_at TEXT;
+            ALTER TABLE git_host_connections ADD COLUMN updated_at TEXT;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+        """)
+        return self._local_password()
+
+    async def test_browser_git_host_scope_and_evidence(self):
+        password = self._git_login()
+        with self.assertRaises(ValueError):
+            self._browser(browser_git_host_mode="read")
+        with patch.dict(os.environ, REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR="", REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="0"):
+            with self.assertRaises(ValueError):
+                self._browser(browser_project_mode="read", browser_git_host_mode="read+links")
+            async with self._browser(browser_project_mode="read") as client:
+                self.assertEqual(404, (await client.get(self.git_index)).status_code)
+            async with self._browser(browser_project_mode="read", browser_git_host_mode="read") as client:
+                self.assertEqual("/login", (await client.get(self.git_index)).headers["location"])
+                await self._sign_in(client, password)
+                self.assertEqual(403, (await client.get(self.git_index, headers={"Authorization": "Bearer ignored"})).status_code)
+                page = await client.get(self.git_index)
+                self.assertEqual(200, page.status_code)
+                for name in ("github", "gitlab", "azure_devops", "bitbucket"):
+                    self.assertIn(name, page.text)
+                self.assertNotIn("private-field", page.text)
+                self.assertNotIn("sudo_password", page.text)
+                self.assertEqual(403, (await client.post(self.git_index, data={"a": "b"})).status_code)
+                self.assertEqual(404, (await client.get(self.git_evidence)).status_code)
+                self.assertEqual(404, (await client.post(self.git_index + "/" + "a" * 48 + "/deliveries")).status_code)
+                self.assertEqual(400, (await client.get(self.git_events + "?extra=1")).status_code)
+                page = await client.get(self.git_events)
+                self.assertIn("Merge &lt;A&gt;", page.text)
+                self.assertIn("pending", page.text)
+                self.assertIn("observed", (await client.get(self.git_events + "/7/observation")).text)
+                self.db.executescript("DELETE FROM enabled_modules WHERE name='repository';")
+                self.assertEqual(403, (await client.get(self.git_index)).status_code)
+                self.assertEqual(404, (await client.get(self.git_links)).status_code)
+
+    async def test_browser_git_host_links_use_rendered_versions(self):
+        from python_core_git_pages import _read
+
+        password = self._git_login()
+        headers = {"Origin": "https://redmine.example"}
+        url = self.git_links
+        with patch.dict(os.environ, REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR=str(self.locks),
+                        REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="1"):
+            client = self._browser(browser_project_mode="read", browser_git_host_mode="read+links")
+        async with client:
+            await self._sign_in(client, password)
+            self.assertIn("possible_missed_transition", (await client.get(self.git_evidence)).text)
+
+            def changed(*args):
+                data = _read(*args)
+                db = sqlite3.connect(self.path)
+                try:
+                    db.executescript("UPDATE git_host_change_request_provider_snapshots SET provider_state='closed';")
+                finally:
+                    db.close()
+                return data
+
+            with patch("python_core_git_pages._read", changed):
+                self.assertEqual(409, (await client.get(self.git_evidence)).status_code)
+            page = await client.get(url)
+            form = self._issue_action_form(page, url)
+            key = page.text.split('name="command_id" value="')[1].split('"')[0]
+            fields = form | dict(command_id=key, active="1", expected_version="0", connection_id="1", number="7")
+            self.assertEqual(403, (await client.post(url, data=fields)).status_code)
+            self.assertEqual(403, (await client.post(url, data=fields | {"active": "0"}, headers=headers)).status_code)
+            self.assertEqual(403, (await client.post(url, data=fields | {"authenticity_token": ""}, headers=headers)).status_code)
+            for _ in range(2):
+                self.assertEqual(302, (await client.post(url, data=fields, headers=headers)).status_code)
+            page = await client.get(url)
+            self.assertIn("needs_refresh", page.text)
+            remove = fields | self._issue_action_form(page, url) | dict(active="0", expected_version="1")
+            remove["command_id"] = page.text.split('name="command_id" value="')[1].split('"')[0]
+            self.assertEqual(403, (await client.post(url, data=remove | {"number": "8"}, headers=headers)).status_code)
+            self.assertEqual(302, (await client.post(url, data=remove, headers=headers)).status_code)
+            self.assertEqual([(0, 2)], self.db.execute(
+                "SELECT active,version FROM git_host_change_request_issue_links").fetchall())
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :view_changesets\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(url, data=remove, headers=headers)).status_code)
+            self.assertNotIn("command_id", (await client.get(url)).text)
+            self.assertEqual(403, (await client.get(self.git_index)).status_code)
+
+    async def test_browser_git_host_management_protects_credentials(self):
+        password = self._git_login()
+        key = self.path.parent / "git.key"
+        key.write_bytes(secrets.token_bytes(32))
+        key.chmod(0o600)
+        headers = {"Origin": "https://redmine.example"}
+        url = self.git_index
+        with patch.dict(os.environ, REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR=str(self.locks),
+                        REDMINE_GIT_HOST_SECRET_KEY_FILE=str(key)):
+            client = self._browser(browser_project_mode="read", browser_git_host_mode="read+manage")
+        async with client:
+            await self._sign_in(client, password)
+            page = await client.get(url)
+            self.assertNotIn("sync_enabled", page.text)
+            secret = secrets.token_hex(30)
+            form = self._issue_action_form(page, url) | dict(sudo_password=password, provider="github", secret=secret)
+            for extra, expected in (({"sync_enabled": "1"}, 403), ({"sudo_password": "wrong"}, 403),
+                                    ({"provider": "invalid"}, 422), ({"extra": "1"}, 400), ({}, 302), ({}, 409)):
+                response = await client.post(url, data=form | extra, headers=headers)
+                self.assertEqual(expected, response.status_code)
+                self.assertNotIn(secret, response.text)
+                self.assertNotIn(password, response.text)
+            row = self.db.execute("SELECT secret_ciphertext FROM git_host_connections WHERE id=5").fetchone()
+            self.assertTrue(row and secret not in row[0])
+            self.assertNotIn(secret, (await client.get(url)).text)
+
     def _git_client(self, key, *, evidence=True, writes=True):
         from git_host_ingress_gateway import GitHostIngressGateway
 

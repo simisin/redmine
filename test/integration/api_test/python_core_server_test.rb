@@ -2178,6 +2178,57 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser Git host management and issue links work with REST disabled' do
+    modes = {'PROJECT_MODE' => 'read', 'ISSUE_MODE' => 'read', 'GIT_HOST_MODE' => 'read+links+manage'}
+    Dir.mktmpdir do |directory|
+      @git_browser = File.realpath(directory)
+      Dir.mkdir(File.join(directory, 'locks'), 0o700)
+      key = Rails.application.key_generator.generate_key('redmine-git-host-secret-v1', 32)
+      File.open(File.join(directory, 'key'), 'wb', 0o600) {|file| file.write(key)}
+      with_browser_workspace('/projects', %w[issue_tracking repository], modes) do |_actor, project, password|
+        issue = Issue.generate!(:project => project, :tracker_id => 1)
+        repo = Repository::Git.create!(:project => project, :identifier => 'browser', :url => '/tmp/browser.git')
+        base = "/projects/#{project.identifier}"
+        index = "#{base}/git_host_connections"
+        links = "#{base}/issues/#{issue.id}/git_host_change_requests"
+        assert browse(base).at_css("a[href='#{index}']")
+        assert browse("/issues/#{issue.id}").at_css("a[href='#{links}']")
+        @git_provider = 'github'
+        @git_secret = SecureRandom.hex(24)
+        fields = browser_fields(index).merge(
+          'sudo_password' => password, 'provider' => @git_provider, 'secret' => @git_secret,
+          'repository_id' => repo.id.to_s, 'sync_enabled' => '1', 'provider_instance' => 'github.com',
+          'external_repository_id' => '123'
+        )
+        browse(index, fields.except('authenticity_token'), :status => 403)
+        browse(index, fields, :status => 302, :location => index)
+        connection = GitHostConnection.find_by!(:repository_id => repo.id)
+        assert connection.secret == @git_secret
+        assert repo.reload.git_host_reference_only
+        target = "#{index}/#{connection.id}"
+        delivery = "#{index}/#{connection.public_id}/deliveries"
+        assert_not_includes browse(index).text, @git_secret
+        @headers = {}
+        assert_equal 202, gateway(['EVENT', delivery, SecureRandom.uuid]).sole.first
+        assert_includes browse("#{target}/change_requests/7/observation").text, 'observed'
+        command = git_link_fields(links).merge('connection_id' => connection.id.to_s, 'number' => '7')
+        browse(links, command, :status => 409)
+        record_git_snapshot(connection)
+        assert_includes browse("#{target}/change_requests/7/reconciliation_evidence").text, 'observed_match'
+        2.times {browse(links, command, :status => 302, :location => links)}
+        assert_equal [true, 1], connection.issue_links.pluck(:active, :version).sole
+        browse(links, git_link_fields(links), :status => 302, :location => links)
+        assert_equal [false, 2], connection.issue_links.reload.pluck(:active, :version).sole
+        remove = browser_fields(index, target, 'delete').merge('sudo_password' => password)
+        browse(target, remove, :status => 400)
+        browse(target, remove.merge('confirm' => '1'), :status => 302, :location => index)
+        assert_not GitHostConnection.exists?(connection.id)
+        assert_empty connection.issue_link_commands.reload
+        assert Issue.exists?(issue.id)
+      end
+    end
+  end
+
   test 'direct Git gateway requires a current snapshot and persists versioned issue link receipts' do
     with_git_gateway('github') do |_admin, connection|
       issue = Issue.generate!(:project => connection.project, :tracker_id => 1)
@@ -2189,18 +2240,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       results = gateway(['EVENT', @git_delivery, SecureRandom.uuid], link)
       assert_equal [202, 409], results.map(&:first)
       assert_equal 'snapshot_required', results.last.last.fetch('error')
-      event = connection.change_request_events.sole
-      # The Rails test clock is frozen before the live gateway records the delivery.
-      now = event.latest_signal_at
-      run = connection.provider_snapshot_runs.create!(
-        :repository => connection.repository, :run_id => SecureRandom.uuid, :binding_sha256 => 'a' * 64,
-        :page_sha256 => 'b' * 64, :db_identity_sha256 => Redmine::GitHost::DbIdentity.sha256(connection),
-        :after_number => 0, :has_more => false, :item_count => 1, :recorded_at => now
-      )
-      run.snapshots.create!(
-        :git_host_connection_id => connection.id, :number => 7, :provider_state => 'open', :fetched_at => now,
-        :journal_status => 'observed', :journal_state => 'open', :journal_event_at => event.event_at, :comparison => 'same'
-      )
+      record_git_snapshot(connection)
       conflict = ['POST', path, activate.merge(:active => false)]
       remove = ['POST', path, activate.merge(:active => false, :expected_version => 1, :command_id => SecureRandom.uuid)]
       results = gateway(['GET', evidence], link, link, conflict, ['GET', path], remove, remove)
@@ -5772,7 +5812,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         @browser_modes = modes
         browse(path, :status => 302, :location => '/login')
         browser_login(user, password)
-        yield user, project
+        yield user, project, password
       ensure
         project&.reload&.destroy!
       end
@@ -5879,6 +5919,26 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal 200, result['status'], path
     assert_equal 'private, no-store', result['cache']
     Nokogiri::HTML(result.fetch('listing'))
+  end
+
+  def git_link_fields(path)
+    form = browse(path).at_css("form[action='#{path}']")
+    form.css('input[type=hidden]').to_h {|input| [input['name'], input['value']]}
+  end
+
+  def record_git_snapshot(connection)
+    event = connection.change_request_events.sole
+    # The Rails test clock is frozen before the live gateway records the delivery.
+    now = event.latest_signal_at
+    run = connection.provider_snapshot_runs.create!(
+      :repository => connection.repository, :run_id => SecureRandom.uuid, :binding_sha256 => 'a' * 64,
+      :page_sha256 => 'b' * 64, :db_identity_sha256 => Redmine::GitHost::DbIdentity.sha256(connection),
+      :after_number => 0, :has_more => false, :item_count => 1, :recorded_at => now
+    )
+    run.snapshots.create!(
+      :git_host_connection_id => connection.id, :number => 7, :provider_state => 'open', :fetched_at => now,
+      :journal_status => 'observed', :journal_state => 'open', :journal_event_at => event.event_at, :comparison => 'same'
+    )
   end
 
   def with_git_gateway(provider)
@@ -6138,6 +6198,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_BROWSER_TIME_MODE'] = @browser_time if @browser_time
       settings['REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE'] = 'edit' if @browser_queries
       settings['REDMINE_PYTHON_CORE_FILES'] = @browser_files if @browser_files
+      if @git_browser
+        settings['REDMINE_GIT_HOST_SECRET_KEY_FILE'] = File.join(@git_browser, 'key')
+        settings['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] = File.join(@git_browser, 'locks')
+        settings['REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE'] = '1'
+      end
       @browser_modes&.each {|key, value| settings["REDMINE_PYTHON_CORE_BROWSER_#{key}"] = value}
     end
     writing = !@issue_forms && !@selection_modes && !%w[GET HEAD BROWSER].include?(method) &&

@@ -192,14 +192,22 @@ def _target(db, pid, cid):
     return c
 
 
-def command(database, credential, project, iid, body, lock_directory):
-    with authenticated_snapshot(database, credential, record_usage=False) as (db, caller):
+def git_snapshot(database, credential, session, operation=None):
+    if session is not None:
+        if credential is not None:
+            raise Refused(403)
+        return session.snapshot(database, operation)
+    return authenticated_snapshot(database, credential, operation=operation, record_usage=operation is not None)
+
+
+def command(database, credential, project, iid, body, lock_directory, *, session=None):
+    with git_snapshot(database, credential, session) as (db, caller):
         pid = _writer(db, caller, project, iid)
         data = _parse(body)
         candidate = _target(db, pid, data["connection_id"])
         rid, uid = _id(candidate["repository_id"]), caller.uid
     with _lock(lock_directory, rid) as check_lock:
-        with authenticated_snapshot(database, credential, operation=WriteOperation.LINK_GIT_REQUEST) as (db, caller):
+        with git_snapshot(database, credential, session, WriteOperation.LINK_GIT_REQUEST) as (db, caller):
             c = _target(db, _writer(db, caller, project, iid), data["connection_id"])
             if (pid, rid, uid) != (c["project_id"], c["repository_id"], caller.uid):
                 raise Refused(409, "refresh_required")

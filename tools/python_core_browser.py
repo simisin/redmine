@@ -237,11 +237,11 @@ def browser_response(result, *, workspace=None):
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
                       issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled, content_files,
                       search, *, user_directory=False, imports=frozenset(), attachment_mode="off",
-                      attachment_edits=frozenset()):
+                      attachment_edits=frozenset(), git_hosts=False):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
                           file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode,
                           wiki_admin_enabled, content_files, search, user_directory=user_directory, imports=imports,
-                          attachment_mode=attachment_mode, attachment_edits=attachment_edits)
+                          attachment_mode=attachment_mode, attachment_edits=attachment_edits, git_hosts=git_hosts)
 
 
 def browser_wiki_request(database, session, route, method, query, headers, body, language, thumbnails,

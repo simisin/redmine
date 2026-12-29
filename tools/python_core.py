@@ -28,6 +28,7 @@ from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
 from python_core_my_page import MY_PAGE, methods as my_methods, my_page
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
+from python_core_git_pages import GIT_PAGE, GitPages
 from python_core_attachment_pages import ARCHIVE_PATH, ATTACHMENT_FORM, attachment_page, prepare_archive
 from python_core_attachment_writes import UPLOAD_PATH, change_attachment, upload
 from python_core_categories import change_category
@@ -165,7 +166,7 @@ class PythonCore:
                  browser_reaction_mode: str = "off", browser_content_reaction_mode: str = "off",
                  browser_watcher_mode: str = "off", browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
-                 browser_attachment_mode: str = "off",
+                 browser_attachment_mode: str = "off", browser_git_host_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_search_mode: str = "off",
@@ -475,6 +476,9 @@ class PythonCore:
         if browser_repository_mode == "read+links" and not self.browser_issues:
             raise ValueError("Browser revision links require browser issue reads")
         self.browser_repository_mode = browser_repository_mode
+        if browser_git_host_mode != "off" and not self.browser_projects:
+            raise ValueError("Git host pages require local browser projects")
+        self.git_pages = GitPages(browser_git_host_mode) if browser_git_host_mode != "off" else None
         if (repository_mode != "off" or browser_repository_mode != "off") and (not registry or not mirror_root):
             raise ValueError("The repository browser requires a registry and a mirror root")
         self.repository_mode = repository_mode
@@ -624,6 +628,7 @@ class PythonCore:
         emails = address_route if self.email_edits else None
         account_form = self.account_edits and path == "/my/account"
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        git_page = GIT_PAGE.fullmatch(path) if self.git_pages else None
         archive = download and download.re is ARCHIVE_PATH
         if archive and header_auth:
             return await respond(403)
@@ -796,7 +801,7 @@ class PythonCore:
         if not browser_fields and self.field_admin_mode == "off":
             field_page = None
         if server and not (browser or browser_deletion or browser_project or wizard or project or action or binary or time_issue or download or group_users
-                           or search_page or autocomplete or repository or related or file_page or attachment_form
+                           or search_page or autocomplete or repository or related or file_page or attachment_form or git_page
                            or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_form or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
@@ -869,7 +874,7 @@ class PythonCore:
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_deletion or browser_settings or browser_members or browser_roadmap
                           or browser_files or browser_content or content_reaction or browser_users or browser_groups
-                          or browser_roles or browser_workflows or browser_fields or browser_import or attachment_form or archive)
+                          or browser_roles or browser_workflows or browser_fields or browser_import or attachment_form or archive or git_page)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -883,7 +888,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = (browser or attachment_form or delegated or subscription or content_reaction or reaction_form or journal_diff
+        dynamic = (browser or git_page or attachment_form or delegated or subscription or content_reaction or reaction_form or journal_diff
                    or quote_form or journal or journal_form or watcher_form
                    or relation_form or search_page or autocomplete
                    or browser_upload or wiki_stream or related or repository or project or action or resource or queries
@@ -959,7 +964,14 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if attachment_form:
+        if git_page:
+            if git_page["events"]:
+                allowed = ("GET", "HEAD")
+            elif git_page["cid"]:
+                allowed = ("POST",)
+            else:
+                allowed = ("GET", "HEAD", "POST")
+        elif attachment_form:
             if attachment_form["id"]:
                 if self.browser_attachment_mode != "edit+delete":
                     return await respond(403)
@@ -1145,7 +1157,7 @@ class PythonCore:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (browser or browser_deletion or browser_project or related or issue_interaction or browser_upload or delegated or subscription
-                      or project or binary or attachment_form or time_page or time_entry or time_issue or group or group_users or membership or user
+                      or project or binary or attachment_form or git_page or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or field_page or management or settings or category or version
                       or roadmap or file_page or relation or gantt_save
@@ -1162,7 +1174,7 @@ class PythonCore:
         lengths = [v for k, v in headers if k == b"content-length"]
         delete_with_body = delegated or subscription or emails or query_form or delete_form or time_page or admin_page
         optional_body = action or wiki_action or (method == "DELETE" and not delete_with_body)
-        editing = (attachment_form or quote_form or journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
+        editing = (git_page or attachment_form or quote_form or journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if streaming else 6 if editing else 4
@@ -1398,7 +1410,7 @@ class PythonCore:
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
                             self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files, self.browser_search,
-                            user_directory=use_users, imports=self.browser_imports,
+                            user_directory=use_users, imports=self.browser_imports, git_hosts=bool(self.git_pages),
                             attachment_mode=self.browser_attachment_mode, attachment_edits=self.browser_attachment_edits,
                         )
                     if home:
@@ -1481,6 +1493,12 @@ class PythonCore:
                         return await respond(*browser_response(result))
                     if archive:
                         return await asyncio.to_thread(prepare_archive, self.database, self.files, download, method, session)
+                    if git_page:
+                        result = await asyncio.to_thread(
+                            self.git_pages.handle, self.database, git_page, method, session, raw_query,
+                            headers, bytes(payload), self.browser_attempts,
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if attachment_form:
                         result = await asyncio.to_thread(
                             attachment_page, self.database, self.files, attachment_form, method, session,
@@ -2161,6 +2179,7 @@ def create_app() -> PythonCore:
         browser_watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WATCHER_MODE", "off"),
         browser_relation_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_RELATION_MODE", "off"),
         browser_gantt_preference_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GANTT_PREFERENCE_MODE", "off"),
+        browser_git_host_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GIT_HOST_MODE", "off"),
         browser_attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ATTACHMENT_MODE", "off"),
         browser_issue_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_FILE_MODE", "off"),
         browser_issue_write_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_WRITE_MODE", "off"),
