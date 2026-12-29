@@ -574,23 +574,43 @@ database with no concurrent Rails writers.
 
 Set the site administration mode to `edit` to save **General**, **Display**,
 **Authentication**, **Integrations**, **Projects**, **Users**, **Issue tracking**,
-**Time tracking** and **Attachments**.
+**Time tracking**, **Attachments**, **Email notifications**, **Incoming mail**
+and **Repositories**.
 In addition to the local browser grants, give the server writer permission
 to insert `settings` rows and update only their `value` and `updated_on`
 columns. PostgreSQL also needs usage of the settings ID sequence. Do not
 add these grants to readers or queue workers. Review the title, welcome
 message, page sizes, search limit, activity window, feed size, text format,
 Rails cache preference, Wiki compression and reactions at `/settings`.
-The site address and protocol are read-only. Keep other tabs, plugin
-configuration and initial data loading on Rails.
+The site address and protocol are read-only. Keep plugin configuration and initial data loading on Rails.
 
 Initialize the user mail queue and run the local user mail worker before
-editing **Authentication** or **Integrations**. The server writer needs
+editing **Authentication**, **Integrations**, **Incoming mail** or
+**Repositories**, or queuing test email. The server writer needs
 insert access to `python_user_notifications` and usage of its PostgreSQL
 sequence. Saving a change to a security-notified setting queues the changed
 setting names and actor for active administrators in the same transaction.
 The worker rechecks each recipient and skips stale or demoted accounts.
 The notification omits request IP addresses and setting values.
+
+Use **Email notifications** for sender, delivery format, events, header
+and footer. Save first, then confirm your password again to queue a test
+to your own primary address. A queued message does not confirm SMTP
+delivery. The worker checks the address and administrator status again.
+
+**Incoming mail** configures the Rails handler. Python checks enabled
+patterns with its own regular expression syntax. Check compatibility
+with Ruby before enabling processing. For both service APIs, leave the
+key blank to keep the existing value. Replacement keys require 20 to
+255 visible ASCII characters. The editors never display saved keys.
+
+**Repositories** controls file history length and commit formatting in
+the Python Git browser. Formatted messages use the isolated renderer
+without Wiki or attachment context. Unavailable formatters fall back to
+escaped text. The editor supports up to 32 commit rules and 256 keywords.
+Python imports use keywords for references only. Rails still provides
+automatic fetching, repository management services, status changes and
+time logging from commits.
 
 Use **Authentication** for access, registration, password and session
 policies. Missing `login_required` rows require sign-in locally. Select

@@ -2,6 +2,7 @@
 """Read signed-push checkpoints through the standalone HTTP application."""
 
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -370,6 +371,28 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Preview unavailable", (await self.get("/1/entry/src/binary")).text)
         head = await self.client.head(self.base + path, headers=self.key)
         self.assertEqual((200, b"", str(len(entry.content))), (head.status_code, head.content, head.headers["content-length"]))
+
+    async def test_repository_display_settings(self):
+        self.db.executescript("""
+            DELETE FROM settings WHERE name IN ('repository_log_display_limit','commit_logs_formatting','text_formatting');
+            INSERT INTO settings(name,value) VALUES('repository_log_display_limit','1'),
+                ('commit_logs_formatting','1'),('text_formatting','common_mark');
+            UPDATE changesets SET comments='**Review** <script>alert(1)</script>' WHERE comments LIKE 'Second%';
+        """)
+        with patch.object(reader, "PAGE", 1):
+            history = await self.get("/1/changes/original")
+            self.assertNotIn("Older", history.text)
+            self.assertIn("Older", (await self.get("/1/revisions")).text)
+            await self.get("/1/changes/original?page=2", expected=404)
+        self.assertNotIn("Initial", (await self.get("/1/changes/original")).text)
+        detail = "/1/revisions/" + self.head
+        rendered = (await self.get(detail)).text
+        self.assertNotIn("<script>", rendered)
+        if importlib.util.find_spec("markdown_it"):
+            self.assertIn("<strong>Review</strong>", rendered)
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='commit_logs_formatting';")
+        plain = (await self.get(detail)).text
+        self.assertIn("**Review** &lt;script&gt;", plain)
 
     async def test_history_detail_and_diff(self):
         log = await self.get("/main/revisions")

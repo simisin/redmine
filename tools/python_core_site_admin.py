@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Local site administration and Redmine site preferences."""
 
+import hmac
 import re
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -11,6 +12,9 @@ import python_core_site_auth as authentication
 import python_core_site_display as display
 import python_core_site_integrations as integrations
 import python_core_site_issues as issue_prefs
+import python_core_site_mail_handler as mail_handler
+import python_core_site_notifications as notifications
+import python_core_site_repositories as repositories
 import python_core_site_projects as project_prefs
 import python_core_site_timelog as time_prefs
 import python_core_site_users as user_prefs
@@ -21,7 +25,7 @@ from python_core_issue_list import _select
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters
 from python_core_time_html import _hidden
 from python_core_user_editor import STYLE, YES_NO, admin_confirmation, verify_admin
-from python_core_user_mail import enqueue_settings
+from python_core_user_mail import enqueue_settings, enqueue_test
 from python_core_welcome import DEFAULT_TEXT
 from python_core_wiki import MAX_TEXT
 from python_core_wiki_render import _start, theme_style
@@ -34,13 +38,16 @@ EDIT = "/settings/edit"
 TABS = {"general": "General settings", "display": "Display settings",
         "authentication": "Authentication settings", "integrations": "Integration settings", "projects": "Project settings",
         "users": "User settings", "issues": "Issue tracking settings",
-        "timelog": "Time tracking settings", "attachments": "Attachment settings"}
+        "timelog": "Time tracking settings", "attachments": "Attachment settings",
+        "notifications": "Email notifications", "mail_handler": "Incoming mail", "repositories": "Repositories"}
 SCALAR = {"display": display, "attachments": attachments, "integrations": integrations}
 STRUCTURED = {"projects": project_prefs, "users": user_prefs, "timelog": time_prefs, "issues": issue_prefs,
-              "authentication": authentication}
-SECURITY_TABS = {"authentication", "integrations"}
+              "authentication": authentication, "mail_handler": mail_handler, "notifications": notifications,
+              "repositories": repositories}
+SECURITY_TABS = {"authentication", "integrations", "mail_handler", "repositories"}
 META = {"revision", "authenticity_token", "sudo_password"}
-SITE_PATHS = {"/admin", "/settings", EDIT}
+TEST_EMAIL = "/admin/test_email"
+SITE_PATHS = {"/admin", "/settings", EDIT, TEST_EMAIL}
 DEFAULTS = {
     "app_title": "Redmine", "welcome_text": DEFAULT_TEXT, "per_page_options": "25,50,100",
     "search_results_per_page": "10", "activity_days_default": "10", "feeds_limit": "15",
@@ -91,7 +98,7 @@ def _index(projects, users, groups, roles, workflows, fields):
     return page(parts + ['</nav>'])
 
 
-def _current(db, uid, tab):
+def _current(db, uid, tab, secret):
     editor = STRUCTURED.get(tab)
     defaults = editor.DEFAULTS if editor else SCALAR[tab].DEFAULTS if tab in SCALAR else DEFAULTS | ORIGIN
     nullable_names = editor.NULLABLE if editor else attachments.EXTENSIONS if tab == "attachments" else ()
@@ -117,7 +124,7 @@ def _current(db, uid, tab):
         if language:
             values["default_language"] = language.stem
     options = editor.choices(db, values) if editor else None
-    revision = sha256(repr((uid, tab, sorted(stored.items()), options)).encode()).hexdigest()
+    revision = hmac.new(secret, repr((uid, tab, sorted(stored.items()), options)).encode(), sha256).hexdigest()
     return values, stored.keys(), revision, options
 
 
@@ -172,6 +179,11 @@ def _render(session, values, revision, writable, errors=(), *, tab, options):
         parts.extend([admin_confirmation(session, action, revision),
                       '<div class="actions"><button type="submit">Save changes</button> '
                       f'<a href="/settings?tab={tab}">Cancel</a></div></form>'])
+        if tab == "notifications":
+            parts.extend([f'<form action="{TEST_EMAIL}" method="post">', _hidden("revision", revision),
+                          '<p>Send a test to your primary address using saved settings.</p>',
+                          admin_confirmation(session, TEST_EMAIL, revision),
+                          '<button type="submit">Queue test email</button></form>'])
     return page(parts, 422 if errors else 200)
 
 
@@ -205,22 +217,25 @@ def _validate(values):
 def site_admin(database, path, method, query, headers, body, session, attempts, *, writable, projects, users,
                groups, roles, workflows, fields, authenticator):
     post = method == "POST"
-    params = query_parameters(query, {"tab"} if path != "/admin" else set())
-    tab = params.get("tab", "general")
+    test = path == TEST_EMAIL
+    params = query_parameters(query, {"tab"} if path in ("/settings", EDIT) else set())
+    tab = "notifications" if test else params.get("tab", "general")
     editor = STRUCTURED.get(tab)
     operation = None
     proof = {}
     if tab not in TABS:
         raise InvalidProjectQuery
     if post:
-        if not writable or path != EDIT:
+        if not writable or path not in (EDIT, TEST_EMAIL):
             raise ProjectUnavailable
         check_form_request(headers, session.host)
         pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=1024)
         meta = unique_fields([(k, v) for k, v in pairs if k in META])
         inputs = [(k, v) for k, v in pairs if k not in META]
         operation = WriteOperation.BROWSER_GENERAL_SETTINGS
-        if tab in SECURITY_TABS:
+        if test and inputs:
+            raise InvalidProjectQuery
+        if test or tab in SECURITY_TABS:
             operation = WriteOperation.BROWSER_SECURITY_SETTINGS
         if editor is authentication:
             confirmation = {"confirm_unpair", "twofa_code"}
@@ -240,9 +255,9 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             raise ProjectUnavailable
         if path == "/admin":
             return _index(projects, users, groups, roles, workflows, fields)
-        current, stored, revision, options = _current(db, caller.uid, tab)
+        current, stored, revision, options = _current(db, caller.uid, tab, session.secret)
         if post:
-            failure = verify_admin(session, attempts, caller, _action(tab), meta)
+            failure = verify_admin(session, attempts, caller, TEST_EMAIL if test else _action(tab), meta)
             if failure:
                 return failure
             if meta["revision"] != revision:
@@ -257,6 +272,10 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
                 raise ValueError("Unsupported site setting")
         if not post:
             return _render(session, current, revision, writable, tab=tab, options=options)
+        if test:
+            enqueue_test(db, caller.uid, caller.user["login"])
+            return page([_start("Test email", SITE_STYLE), '<h1>Test email queued</h1>',
+                         '<a href="/settings?tab=notifications">Email notifications</a>'], 202)
         if editor:
             values, errors = editor.submitted(inputs, options)
         else:

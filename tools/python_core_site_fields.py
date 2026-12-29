@@ -57,3 +57,29 @@ def ordered_columns(setting, choices, form, *, optional=False):
 def yaml_array(items):
     # Only allowlisted identifiers from the live form catalogs reach storage.
     return "\n" + "".join(f"- {key}\n" for key in items) if items else " []\n"
+
+
+def service_key(name, present):
+    hint = "Leave blank to keep the saved key." if present else "Set a key before enabling the service."
+    return (f'<label>New service key<input type="password" name="settings[{name}]" autocomplete="new-password" '
+            f'minlength="20" maxlength="255"></label><p>{hint} Use 20 to 255 visible ASCII characters.</p>')
+
+
+def validate_key(values, prefix, present):
+    name = prefix + "_key"
+    if not values[name]:
+        del values[name]
+        if not present and values[prefix + "_enabled"] == "1":
+            return ["Supply a service key before enabling the service."]
+    elif not re.fullmatch(r"[!-~]{20,255}", values[name]):
+        return ["Use 20 to 255 visible ASCII characters for the service key."]
+    return []
+
+
+def multiline(values, names):
+    for name in names:
+        text = values[name].replace("\r\n", "\n").replace("\r", "\n")
+        if len(text.encode()) > 16384 or any(not c.isprintable() and c not in "\n\t" for c in text):
+            return ["Use at most 16 KiB per text field without control characters."]
+        values[name] = text
+    return []

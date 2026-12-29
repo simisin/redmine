@@ -1591,6 +1591,56 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser site admin saves mail and repository settings' do
+    with_browser_user do |admin, password|
+      admin.update_column(:admin, true)
+      @browser_modes = {'SITE_ADMIN_MODE' => 'edit'}
+      names = %w[mail_from plain_text_mail show_status_changes_in_mail_subject emails_header emails_footer notified_events
+                 mail_handler_api_enabled mail_handler_api_key mail_handler_body_delimiters mail_handler_enable_regex_delimiters
+                 mail_handler_excluded_filenames mail_handler_enable_regex_excluded_filenames mail_handler_preferred_body_part
+                 enabled_scm autofetch_changesets sys_api_enabled sys_api_key repository_log_display_limit commit_logs_formatting
+                 commit_ref_keywords commit_cross_project_ref commit_logtime_enabled commit_logtime_activity_id commit_update_keywords]
+      with_clean_preferences(names) do
+        browser_login(admin, password)
+        path = '/settings/edit?tab=notifications'
+        form = preference_fields(path, password)
+        browse(path, form, :status => 302)
+        assert_empty Setting.where(:name => names)
+        form['settings[notified_events][]'] = ['', 'news_added', 'issue_updated']
+        form['settings[emails_header]'] = 'Service update'
+        browse(path, form, :status => 302)
+        Setting.clear_cache
+        assert_equal %w[news_added issue_updated], Setting.notified_events
+        assert_equal 'Service update', Setting.emails_header
+        action = '/admin/test_email'
+        browse(action, browser_fields(path, action).merge('sudo_password' => password), :status => 202)
+        assert_equal [admin.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+
+        path = '/settings/edit?tab=mail_handler'
+        key = SecureRandom.hex(20)
+        form = preference_fields(path, password).merge('settings[mail_handler_api_key]' => key,
+                                                       'settings[mail_handler_api_enabled]' => '1')
+        browse(path, form, :status => 302)
+        Setting.clear_cache
+        assert Setting.mail_handler_api_enabled?
+        assert Setting.mail_handler_api_key == key
+        assert_includes native([], {}, :method => 'USER_LOCAL_MAIL'), admin.mail
+
+        path = '/settings/edit?tab=repositories'
+        form = preference_fields(path, password).merge('settings[sys_api_key]' => '')
+        form['settings[enabled_scm][]'] = ['', 'Git']
+        form['settings[commit_update_keywords][0][keywords]'] = 'Fixes,Closes'
+        form['settings[commit_update_keywords][0][done_ratio]'] = '100'
+        browse(path, form, :status => 302)
+        Setting.clear_cache
+        assert_equal ['Git'], Setting.enabled_scm
+        assert_equal [{'keywords' => %w[fixes closes], 'done_ratio' => '100', 'status_id' => '0'}],
+                     Setting.commit_update_keywords_array
+        assert_includes native([], {}, :method => 'USER_LOCAL_MAIL'), admin.mail
+      end
+    end
+  end
+
   test 'direct browser site admin saves authentication and integrations and queues security notices' do
     with_browser_user do |admin, password|
       admin.update_column(:admin, true)
