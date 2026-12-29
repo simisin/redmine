@@ -56,6 +56,16 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct versions match Rails when insertion order differs from ID order' do
+    project = Project.generate!(:is_public => true, :enabled_module_names => ['issue_tracking'])
+    first_id = Version.maximum(:id).to_i + 1
+    Version.generate!(:id => first_id + 1, :project => project)
+    Version.generate!(:id => first_id, :project => project)
+    compare_reads(%w[json xml].map {|format| "/projects/#{project.id}/versions.#{format}"})
+  ensure
+    project&.reload&.destroy!
+  end
+
   test 'an administrator can read journal details without a project role' do
     https!
     user = User.generate!(:language => 'en', :admin => true)
@@ -1448,6 +1458,99 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser site admin sets user defaults and email restrictions for both runtimes' do
+    with_browser_user do |admin, password|
+      admin.update_column(:admin, true)
+      @browser_modes = {'SITE_ADMIN_MODE' => 'edit', 'USER_ADMIN_MODE' => 'edit'}
+      names = %w[max_additional_emails email_domains_allowed email_domains_denied unsubscribe default_users_hide_mail
+                 default_notification_option default_users_no_self_notified default_users_time_zone default_users_auto_watch_on]
+      with_clean_preferences(names) do
+        browser_login(admin, password)
+        path = '/settings/edit?tab=users'
+        page = browse(path)
+        zones = page.css('select[name="settings[default_users_time_zone]"] option').pluck('value').reject(&:empty?)
+        assert_equal ActiveSupport::TimeZone.all.map(&:name).sort, zones.sort
+        form = preference_fields(path, password)
+        assert_equal 9, form.keys.grep(/\Asettings\[/).size
+        form.merge!('settings[max_additional_emails]' => '2', 'settings[unsubscribe]' => '0',
+                    'settings[email_domains_allowed]' => 'example.net, .example.net',
+                    'settings[email_domains_denied]' => 'blocked.example.net',
+                    'settings[default_users_hide_mail]' => '0', 'settings[default_notification_option]' => 'only_owner',
+                    'settings[default_users_no_self_notified]' => '0', 'settings[default_users_time_zone]' => 'Auckland',
+                    'settings[default_users_auto_watch_on][]' => ['', 'issue_assigned_to_me'])
+        browse(path, form.merge('settings[max_additional_emails]' => '-1'), :status => 422)
+        assert_empty Setting.where(:name => names)
+        browse(path, form, :status => 302, :location => '/settings?tab=users')
+        Setting.clear_cache
+        assert_not Setting.unsubscribe?
+        assert_equal '2', Setting.max_additional_emails
+        assert EmailAddress.valid_domain?('person@sub.example.net')
+        assert_not EmailAddress.valid_domain?('person@blocked.example.net')
+        assert_not EmailAddress.valid_domain?('person@example.com')
+        preferences = UserPreference.new
+        assert_equal 'Auckland', preferences.time_zone
+        assert_equal ['issue_assigned_to_me'], preferences.auto_watch_on
+        assert_not preferences.hide_mail?
+        assert_not preferences.no_self_notified
+        created = User.generate!(:mail_notification => '', :mail => 'new-defaults@example.net')
+        assert_equal 'only_owner', created.reload.mail_notification
+        assert browse('/users/new').at_css('select[name="pref[time_zone]"] option[value="Auckland"][selected]')
+        browse(path, form, :status => 409)
+      ensure
+        created&.destroy!
+      end
+    end
+  end
+
+  test 'direct browser site admin saves time rules and numeric totals across filtered pages' do
+    with_time_browser do |_user, project, password|
+      @browser_modes = {'SITE_ADMIN_MODE' => 'edit'}
+      names = %w[timelog_required_fields timelog_max_hours_per_day timelog_accept_0_hours timelog_accept_future_dates
+                 timelog_accept_closed_issues time_entry_list_defaults]
+      with_clean_preferences(names) do
+        field = TimeEntryCustomField.create!(:name => 'Cost amount', :field_format => 'int', :visible => true)
+        issue = Issue.generate!(:project => project, :tracker_id => 1)
+        [3, 7].each do |amount|
+          entry = TimeEntry.generate!(:issue => issue, :hours => 1, :spent_on => '2025-01-05')
+          entry.custom_field_values = {field.id.to_s => amount.to_s}
+          entry.save!
+        end
+        path = '/settings/edit?tab=timelog'
+        fields = preference_fields(path, password)
+        fields.keys.grep(/\[column_names\]/).each {|name| fields[name] = ''}
+        totals = 'settings[time_entry_list_defaults][totalable_names][]'
+        fields.merge!('settings[timelog_required_fields][]' => ['', 'issue_id', 'comments'],
+                      'settings[timelog_max_hours_per_day]' => '8', 'settings[timelog_accept_0_hours]' => '0',
+                      'settings[timelog_accept_future_dates]' => '0', 'settings[timelog_accept_closed_issues]' => '0',
+                      'settings[time_entry_list_defaults][column_names][hours]' => '1',
+                      'settings[time_entry_list_defaults][column_names][issue.tracker]' => '2',
+                      totals => ['', "cf_#{field.id}"])
+        browse(path, fields, :status => 302, :location => '/settings?tab=timelog')
+        Setting.clear_cache
+        assert_equal %w[issue_id comments], Setting.timelog_required_fields
+        assert_equal '8', Setting.timelog_max_hours_per_day
+        assert_not Setting.timelog_accept_0_hours?
+        assert_not Setting.timelog_accept_future_dates?
+        assert_not Setting.timelog_accept_closed_issues?
+        query = TimeEntryQuery.new(:project => project)
+        assert_equal [:hours, :'issue.tracker'], query.default_columns_names
+        assert_equal [:"cf_#{field.id}"], query.default_totalable_names
+        list = "/projects/#{project.identifier}/time_entries?group_by=spent_on&limit=1"
+        page = browse(list)
+        assert_equal 1, page.css('tr.time-entry').size
+        assert_equal 2, page.text.scan('Cost amount: 10').size
+        assert_not_includes page.text, 'Total time'
+        fields = preference_fields(path, password)
+        browse(path, fields.merge(totals => ['']), :status => 302)
+        Setting.clear_cache
+        assert_empty TimeEntryQuery.new.default_totalable_names
+        assert_not_includes browse(list).text, 'Cost amount:'
+      ensure
+        field&.destroy!
+      end
+    end
+  end
+
   test 'direct browser site admin saves display preferences for Rails and local pages' do
     with_browser_user do |user, password|
       with_settings(:ui_theme => '', :default_language => 'en', :user_format => :firstname_lastname,
@@ -1481,10 +1584,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       @browser_modes = {'SITE_ADMIN_MODE' => 'edit', 'PROJECT_MODE' => 'read+create'}
       names = %w[default_projects_public default_projects_modules default_projects_tracker_ids new_project_user_role_id
                  sequential_project_identifiers project_list_display_type project_list_defaults default_project_query]
-      original = Setting.where(:name => names).map(&:attributes)
-      begin
-        Setting.where(:name => names).delete_all
-        Setting.clear_cache
+      with_clean_preferences(names) do
         Setting.project_list_defaults = {:column_names => %w[name identifier]}
         browser_login(user, password)
         path = '/settings/edit?tab=projects'
@@ -1521,10 +1621,6 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         Setting.clear_cache
         assert_nil Setting.default_projects_tracker_ids
         assert_equal Tracker.sorted.ids, Project.new.tracker_ids
-      ensure
-        Setting.where(:name => names).delete_all
-        Setting.insert_all!(original) if original.any?
-        Setting.clear_cache
       end
     end
   end
@@ -6027,6 +6123,17 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     raw ? result['html'] : Nokogiri::HTML(result['html'])
   end
 
+  def with_clean_preferences(names)
+    original = Setting.where(:name => names).map(&:attributes)
+    Setting.where(:name => names).delete_all
+    Setting.clear_cache
+    yield
+  ensure
+    Setting.where(:name => names).delete_all
+    Setting.insert_all!(original) if original.any?
+    Setting.clear_cache
+  end
+
   def preference_fields(path, password)
     form = browse(path).at_css("form[action='#{path}']")
     fields = {'sudo_password' => password}
@@ -6041,6 +6148,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       end
     end
     form.css('select').each {|select| fields[select['name']] = select.at_css('option[selected]')['value']}
+    form.css('textarea').each {|area| fields[area['name']] = area.text}
     fields
   end
 
@@ -6217,7 +6325,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         @browser_time = 'edit'
         browse('/time_entries', :status => 302, :location => '/login')
         browser_login(user, password)
-        yield user, project
+        yield user, project, password
       ensure
         project&.reload&.destroy!
       end

@@ -20970,6 +20970,162 @@ Last & final' WHERE id=1;
                 self.assertEqual(403, (await client.get(path)).status_code)
             self.assertNotIn('href="/admin"', (await client.get("/my/account")).text)
 
+    async def test_site_admin_user_settings_apply_to_new_accounts(self):
+        password, _ = self._site_admin_credentials()
+        self.db.executescript("""
+            DELETE FROM settings WHERE name IN ('email_domains_allowed','email_domains_denied');
+            DELETE FROM settings WHERE name='default_users_time_zone';
+            INSERT INTO settings(name,value) VALUES('email_domains_denied',NULL),('default_users_time_zone','Asia/Tokyo');
+        """)
+        path = "/settings/edit?tab=users"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit", browser_user_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            data = self._admin_fields(page, path) | {
+                "sudo_password": password, "settings[max_additional_emails]": "1",
+                "settings[email_domains_allowed]": "example.test,\r\n.example.test",
+                "settings[email_domains_denied]": "blocked.example.test", "settings[unsubscribe]": "0",
+                "settings[default_users_hide_mail]": "0", "settings[default_users_no_self_notified]": "0",
+                "settings[default_notification_option]": "only_owner", "settings[default_users_time_zone]": "Auckland",
+                "settings[default_users_auto_watch_on][]": ["", "issue_assigned_to_me"]}
+            self.assertNotIn('value="selected"', page.text)
+            self.assertIn('value="Auckland"', page.text)
+            self.assertIn('value="Asia/Tokyo" selected', page.text)
+            keep = data | {"settings[default_users_time_zone]": "Asia/Tokyo", "settings[unsubscribe]": "1"}
+            self.assertEqual(302, (await client.post(path, headers=origin, data=keep)).status_code)
+            self.assertEqual(("Asia/Tokyo", None), self.db.execute(
+                "SELECT value,updated_on FROM settings WHERE name='default_users_time_zone'").fetchone())
+            data.update(self._admin_fields(await client.get(path), path))
+            for name, bad, status in (("default_notification_option", "selected", 400),
+                                      ("default_users_time_zone", "Unknown", 400),
+                                      ("default_users_time_zone", "Europe/Paris", 400),
+                                      ("max_additional_emails", "256", 422), ("email_domains_allowed", "a@b.test", 422),
+                                      ("email_domains_denied", ".bad..test", 422), ("unsubscribe", ["1", "0"], 400)):
+                result = await client.post(path, headers=origin, data=data | {f"settings[{name}]": bad})
+                self.assertEqual(status, result.status_code, name)
+                self.assertNotIn(password, result.text)
+            self.assertFalse(self.db.execute("SELECT 1 FROM settings WHERE name='unsubscribe' AND value='0'").fetchone())
+            before = await client.get("/users/new")
+            saved = await client.post(path, headers=origin, data=data)
+            self.assertEqual(302, saved.status_code)
+            self.assertEqual("/settings?tab=users", saved.headers["location"])
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+            page = await client.get("/users/new")
+            self.assertIn('value="Auckland" selected', page.text)
+            self.assertIn('value="only_owner" selected', page.text)
+            account = {"user[login]": "newpolicy", "user[firstname]": "User", "user[lastname]": "Created",
+                       "user[mail]": "new@sub.example.test", "sudo_password": password,
+                       "user[generate_password]": "1", "send_information": "1"}
+            old = self._admin_fields(before, "/users")
+            self.assertEqual(409, (await client.post("/users", data=old | account, headers=origin)).status_code)
+            account.update(self._admin_fields(page, "/users"))
+            for address in ("new@blocked.example.test", "new@elsewhere.test"):
+                denied = await client.post("/users", data=account | {"user[mail]": address}, headers=origin)
+                self.assertEqual(422, denied.status_code)
+            self.assertEqual(302, (await client.post("/users", data=account, headers=origin)).status_code)
+            notice, zone, hidden, other = self.db.execute("""
+                SELECT mail_notification,time_zone,hide_mail,others FROM users u
+                JOIN user_preferences p ON p.user_id=u.id WHERE login='newpolicy'""").fetchone()
+            self.assertEqual(("only_owner", "Auckland", 0), (notice, zone, hidden))
+            self.assertIn(":no_self_notified: false", other)
+            self.assertIn("- issue_assigned_to_me", other)
+            self.assertNotIn("- issue_created", other)
+            self.assertEqual(("only_assigned",), self.db.execute("SELECT mail_notification FROM users WHERE id=21").fetchone())
+
+    async def test_site_admin_timelog_policies_and_list_defaults(self):
+        import re
+
+        password, _ = self._browser_time_login()
+        self.db.executescript("""
+            ALTER TABLE settings ADD COLUMN updated_on TEXT;
+            UPDATE users SET admin=1 WHERE id=21;
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple)
+                VALUES(151,3,'TimeEntryCustomField','Budget <A>','int',1,0),
+                      (152,4,'TimeEntryCustomField','Restricted amount','int',0,0);
+            INSERT INTO custom_values VALUES(301,'TimeEntry',1,151,'7'),(302,'TimeEntry',2,151,'9');
+        """)
+        path = "/settings/edit?tab=timelog"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_site_admin_mode="edit", browser_time_mode="edit", browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            data = self._admin_fields(page, path) | {"sudo_password": password}
+            self.assertNotIn("Restricted amount", page.text)
+            self.assertIn("Budget &lt;A&gt;", page.text)
+            for key in re.findall(r'name="settings\[time_entry_list_defaults\]\[column_names\]\[([a-z0-9_.]+)\]"', page.text):
+                data[f"settings[time_entry_list_defaults][column_names][{key}]"] = {"hours": "1", "cf_151": "2"}.get(key, "")
+            totals = "settings[time_entry_list_defaults][totalable_names][]"
+            required = "settings[timelog_required_fields][]"
+            data.update({"settings[timelog_accept_0_hours]": "0", "settings[timelog_accept_future_dates]": "0",
+                         "settings[timelog_accept_closed_issues]": "0", "settings[timelog_max_hours_per_day]": "3",
+                         totals: ["", "cf_151"], required: ["", "comments", "issue_id"]})
+            for key, bad, status in ((required, ["", "unknown"], 400), (totals, ["", "cf_152"], 400),
+                                     (totals, ["", "hours", "hours"], 400), ("settings[timelog_max_hours_per_day]", "-1", 422),
+                                     ("settings[time_entry_list_defaults][column_names][hours]", "2", 422)):
+                result = await client.post(path, headers=origin, data=data | {key: bad})
+                self.assertEqual(status, result.status_code, key)
+            self.db.executescript("UPDATE custom_fields SET name='Cost <A>' WHERE id=151;")
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+            data.update(self._admin_fields(await client.get(path), path))
+            saved = await client.post(path, headers=origin, data=data)
+            self.assertEqual(302, saved.status_code)
+            self.assertEqual("/settings?tab=timelog", saved.headers["location"])
+            url = "/projects/1/time_entries?limit=1&group_by=spent_on&from=2025-01-02&to=2025-01-02"
+            listing = await client.get(url)
+            self.assertEqual(200, listing.status_code)
+            self.assertEqual(2, listing.text.count("Cost &lt;A&gt;: 16"))
+            self.assertNotIn("Total time", listing.text)
+            self.assertIn('data-label="Cost &lt;A&gt;"', listing.text)
+            self.assertNotIn('data-label="Comment"', listing.text)
+            target = "/issues/1/time_entries"
+            token = self._time_token(await client.get(target + "/new"), target)
+            record = {"time_entry[hours]": "1", "time_entry[spent_on]": "2025-01-02", "authenticity_token": token}
+            self.assertEqual(422, (await client.post(target, headers=origin, data=record)).status_code)
+            record["time_entry[comments]"] = "Verified"
+            for hours in ("0", "2"):
+                invalid = await client.post(target, headers=origin, data=record | {"time_entry[hours]": hours})
+                self.assertEqual(422, invalid.status_code)
+            self.assertEqual(302, (await client.post(target, headers=origin, data=record)).status_code)
+            data.update(self._admin_fields(await client.get(path), path))
+            data.update({totals: [""], required: [""]})
+            self.assertEqual(302, (await client.post(path, headers=origin, data=data)).status_code)
+            listing = await client.get(url)
+            self.assertNotIn("Cost &lt;A&gt;:", listing.text)
+            self.assertNotIn("Total time", listing.text)
+
+    async def test_timelog_settings_totals_follow_access_filters_and_saved_queries(self):
+        oauth, key = self._time_query_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple) VALUES
+                (151,3,'TimeEntryCustomField','Cost','float',1,0),(152,4,'ProjectCustomField','Fee','int',1,0);
+            INSERT INTO custom_values VALUES(301,'TimeEntry',1,151,'7.25'),(302,'TimeEntry',2,151,'9'),
+                (303,'Project',1,152,'11'),(304,'TimeEntry',6,151,'300');
+            INSERT INTO settings VALUES('time_entry_list_defaults',
+                '---\n:column_names:\n- ''''\n- :hours\n:totalable_names:\n- cf_151\n- project.cf_152\n- ''''\n');
+            UPDATE queries SET options='---\n:totalable_names: []\n',filters='--- {}\n' WHERE id=6;
+        """)
+        path = "/projects/1/time_entries"
+        async with self._time_query_client() as client:
+            for page in (1, 2):
+                result = await client.get(f"{path}?limit=1&page={page}", headers=key)
+                self.assertEqual(200, result.status_code)
+                self.assertIn("Cost: 16.25", result.text)
+                self.assertIn("Fee: 11", result.text)
+            result = await client.get(path + "?issue_id=1", headers=key)
+            self.assertIn("Cost: 7.25", result.text)
+            saved = await client.get(path + "?query_id=6", headers=key)
+            self.assertEqual(200, saved.status_code)
+            self.assertNotIn("Cost:", saved.text)
+            self.assertNotIn("Total time", saved.text)
+            self.db.executescript("UPDATE queries SET options='---\n:totalable_names: []\ntotalable_names:\n- hours\n' WHERE id=6;")
+            self.assertEqual(503, (await client.get(path + "?query_id=6", headers=key)).status_code)
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own' WHERE id=9;")
+            scoped = await client.get(path, headers=oauth)
+            self.assertIn("Cost: 7.25", scoped.text)
+            self.db.executescript("UPDATE custom_fields SET visible=0 WHERE id=151;")
+            self.assertNotIn("Cost:", (await client.get(path, headers=oauth)).text)
+
     async def test_site_admin_display_settings_and_tab_isolation(self):
         from python_core_site_display import DEFAULTS
 

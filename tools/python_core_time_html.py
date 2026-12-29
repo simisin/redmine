@@ -119,7 +119,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
             parts.append(f'<button type="submit" formaction="{action}" name="type" value="TimeEntryQuery">Save query</button>')
         parts.append(f'<a href="{base}">Reset</a></form>')
     count, offset, limit = (metadata[k] for k in ("total_count", "offset", "limit"))
-    parts.append(f'<nav aria-label="Time entry pages"><span>{_count(count)} · Total time {metadata["hours"]}</span>')
+    parts.append(f'<nav aria-label="Time entry pages"><span>{_count(count)}{metadata["summary"]}</span>')
     for delta, rel, label in ((-limit, "prev", "Previous"), (limit, "next", "Next")):
         if (delta < 0 and offset) or (delta > 0 and offset + limit < count):
             query = urlencode(dict(params, offset=max(0, offset + delta)), doseq=True)
@@ -136,9 +136,9 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
     parts.append("</tr></thead><tbody>")
     for tid, values in items.items():
         if tid in headings:
-            name, size, hours = headings[tid]
+            name, size, summary = headings[tid]
             parts.append(f'<tr class="group"><th scope="rowgroup" colspan="{len(labels)+1}">'
-                         f'<span class="name">{escape(name)}</span> · {_count(size)} · {hours}</th></tr>')
+                         f'<span class="name">{escape(name)}</span> · {_count(size)}{summary}</th></tr>')
         entry = f"#{tid}"
         if actions_enabled:
             entry = (f'<input type="checkbox" data-actions="menu" name="ids[]" value="{tid}" aria-label="Select entry #{tid}">'

@@ -10,7 +10,7 @@ require 'redmine/views/builders/xml'
 module Redmine
   module ProjectVersionsIndexXmlOwnerGuard
     SOURCE_SHA256 = {
-      'app/controllers/versions_controller.rb' => 'd2383ffe3f4692560e8c8b8667fdd605364559620481803af378618bc50d7120',
+      'app/controllers/versions_controller.rb' => '3a7ef98360a0f4e537457322687accf1ad604e210a37e7974085096ab2daf29d',
       'app/views/versions/index.api.rsb' => 'a8e3ef237877d5bbef245703cd36be95b44976e9631da01a698ec9178faf0cdc', # gitleaks:allow -- public source SHA-256
       'app/models/version.rb' => '6b636b84a82447434b3b5ec149eefa08a774c6a1973d1f2ffbeb6656131177bf',
       'app/models/project.rb' => '0a75d07b23a91abe8b32ef12c0cd2e02be62b5b1defb150e383161913120441d',

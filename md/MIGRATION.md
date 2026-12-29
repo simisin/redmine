@@ -572,7 +572,8 @@ site settings and the management areas enabled separately for this
 browser. The REST API can remain disabled. Use a plugin-free standalone
 database with no concurrent Rails writers.
 
-Set the site administration mode to `edit` to save **General**, **Display** and **Projects**.
+Set the site administration mode to `edit` to save **General**, **Display**,
+**Projects**, **Users** and **Time tracking**.
 In addition to the local browser grants, give the server writer permission
 to insert `settings` rows and update only their `value` and `updated_on`
 columns. PostgreSQL also needs usage of the settings ID sequence. Do not
@@ -597,6 +598,23 @@ sequential identifiers for future projects. Choose all current and future
 trackers or a fixed set. Uncheck all options to select none. Number the
 directory columns in the desired order and choose a layout and optional
 public global project query. Reload if the available choices change.
+
+Use **Users** for additional email limits (0 to 255), allowed and denied
+domains, self-deletion and new account defaults. Use ASCII domains or
+Punycode. A leading dot matches subdomains. Denials take precedence.
+The local self-deletion mode and last-administrator checks still apply.
+New users inherit the selected notification, privacy, time zone and
+automatic watching defaults. Choose a Rails time zone or keep the existing
+IANA zone. Existing saved preferences stay intact.
+
+Use **Time tracking** to require an issue or comment, limit hours per day
+(0 disables the limit) and control zero hours, future dates and closed
+issues. Order columns and select optional totals for hours or numeric
+time entry and project fields. The settings form offers visible fields
+supported by the local list. The global list includes Project first.
+Totals cover matching visible entries across pages. A numeric project
+value counts once per matching project within each group and once in
+the overall total. Explicit saved totals override site defaults.
 
 Submit the complete form to `/settings/edit` with your current password.
 A stale review returns 409. Reload before resubmitting. A successful save

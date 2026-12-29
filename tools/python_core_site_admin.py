@@ -8,6 +8,8 @@ from html import escape
 
 import python_core_site_display as display
 import python_core_site_projects as project_prefs
+import python_core_site_timelog as time_prefs
+import python_core_site_users as user_prefs
 from python_catalog import MAX_ROWS, WriteOperation
 from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
@@ -23,7 +25,9 @@ from python_news_detail_xml_route import _text as bounded_text
 # Browsers expand newlines to CRLF and percent-encode both bytes on submission.
 SETTINGS_LIMIT = MAX_TEXT * 6 + 32 * 1024
 EDIT = "/settings/edit"
-TABS = {"general": "General settings", "display": "Display settings", "projects": "Project settings"}
+TABS = {"general": "General settings", "display": "Display settings", "projects": "Project settings",
+        "users": "User settings", "timelog": "Time tracking settings"}
+STRUCTURED = {"projects": project_prefs, "users": user_prefs, "timelog": time_prefs}
 META = {"revision", "authenticity_token", "sudo_password"}
 SITE_PATHS = {"/admin", "/settings", EDIT}
 DEFAULTS = {
@@ -76,29 +80,31 @@ def _index(projects, users, groups, roles, workflows, fields):
     return page(parts + ['</nav>'])
 
 
-def _current(db, uid, tab, options):
-    defaults = {"general": DEFAULTS | ORIGIN, "display": display.DEFAULTS, "projects": project_prefs.DEFAULTS}[tab]
+def _current(db, uid, tab):
+    editor = STRUCTURED.get(tab)
+    defaults = editor.DEFAULTS if editor else display.DEFAULTS if tab == "display" else DEFAULTS | ORIGIN
     marks = ",".join("?" for _ in defaults)
     rows = db.execute(f"SELECT name,value,updated_on FROM settings WHERE name IN ({marks}) LIMIT ?",
                       (*defaults, len(defaults) + 1)).fetchall()
     stored = {}
     for name, value, updated in rows:
         # Server collations can match names differing in case or trailing spaces.
-        nullable = name == project_prefs.TRACKERS and value is None
+        nullable = editor and name in editor.NULLABLE and value is None
         if name not in defaults or name in stored or not (nullable or isinstance(value, str) and len(value.encode()) <= MAX_TEXT):
             raise ValueError("Invalid or ambiguous site settings")
         stored[name] = (value, updated)
-    revision = sha256(repr((uid, tab, sorted(stored.items()), options)).encode()).hexdigest()
     values = defaults.copy()
     for name, (raw, _) in stored.items():
-        values[name] = project_prefs.decode(name, raw) if tab == "projects" else raw
+        values[name] = editor.decode(name, raw) if editor else raw
     if tab == "general" and values["text_formatting"] == "none":
         values["text_formatting"] = ""
     if tab == "display":
         language = display.LOCALES.get(values["default_language"].lower())
         if language:
             values["default_language"] = language.stem
-    return values, stored.keys(), revision
+    options = editor.choices(db, values) if editor else None
+    revision = sha256(repr((uid, tab, sorted(stored.items()), options)).encode()).hexdigest()
+    return values, stored.keys(), revision, options
 
 
 def _general_controls(values, disabled):
@@ -142,8 +148,8 @@ def _render(session, values, revision, writable, errors=(), *, tab, options):
     else:
         parts.append('<p>Read only</p>')
     disabled = "" if writable else " disabled"
-    if tab == "projects":
-        parts.extend(project_prefs.controls(values, options, disabled))
+    if tab in STRUCTURED:
+        parts.extend(STRUCTURED[tab].controls(values, options, disabled))
     elif tab == "display":
         parts.extend(display.controls(values, disabled))
     else:
@@ -187,6 +193,7 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
     post = method == "POST"
     params = query_parameters(query, {"tab"} if path != "/admin" else set())
     tab = params.get("tab", "general")
+    editor = STRUCTURED.get(tab)
     if tab not in TABS:
         raise InvalidProjectQuery
     if post:
@@ -198,7 +205,7 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
         inputs = [(k, v) for k, v in pairs if k not in META]
         if meta.keys() != META:
             raise InvalidProjectQuery
-        if tab != "projects":
+        if not editor:
             form = unique_fields(inputs)
             defaults = display.DEFAULTS if tab == "display" else DEFAULTS
             if form.keys() != {f"settings[{k}]" for k in defaults}:
@@ -208,8 +215,7 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             raise ProjectUnavailable
         if path == "/admin":
             return _index(projects, users, groups, roles, workflows, fields)
-        options = project_prefs.choices(db) if tab == "projects" else None
-        current, stored, revision = _current(db, caller.uid, tab, options)
+        current, stored, revision, options = _current(db, caller.uid, tab)
         if post:
             failure = verify_admin(session, attempts, caller, _action(tab), meta)
             if failure:
@@ -217,17 +223,17 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             if meta["revision"] != revision:
                 return page([_start("Settings changed", SITE_STYLE), '<h1>Settings changed</h1>',
                              f'<p role="alert">Nothing was saved. <a href="/settings?tab={tab}">Review current settings</a></p>'], 409)
-        if tab == "projects":
-            if not project_prefs.supported(current, options):
-                raise ValueError("Unsupported project defaults")
+        if editor:
+            if not editor.supported(current, options):
+                raise ValueError("Unsupported site defaults")
         else:
             choices = display.CHOICES if tab == "display" else CHOICES
             if any(current[k] not in allowed for k, (_, allowed) in choices.items()):
                 raise ValueError("Unsupported site setting")
         if not post:
             return _render(session, current, revision, writable, tab=tab, options=options)
-        if tab == "projects":
-            values, errors = project_prefs.submitted(inputs, options)
+        if editor:
+            values, errors = editor.submitted(inputs, options)
         else:
             values = {key: form[f"settings[{key}]"] for key in defaults}
             errors = display.validate(values) if tab == "display" else _validate(values)
@@ -235,10 +241,10 @@ def site_admin(database, path, method, query, headers, body, session, attempts, 
             return _render(session, current | (values or {}), revision, True, errors, tab=tab, options=options)
         stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(" ")
         for name, value in values.items():
-            if tab == "projects":
-                if project_prefs.unchanged(name, current[name], value):
+            if editor:
+                if editor.unchanged(name, current[name], value):
                     continue
-                value = project_prefs.encode(name, value)
+                value = editor.encode(name, value)
             elif value == current[name]:
                 continue
             if name in stored:
