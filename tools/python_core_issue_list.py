@@ -126,8 +126,8 @@ def filter_controls(db, params, trackers, *, editor=False):
         parts.append(_select(name, label, {"": "Any", **values}, value))
     assignees = {"": "Anyone", "me": "Me", "!*": "Unassigned", "*": "Assigned"}
     assigned = params.get("assigned_to_id", "")
-    if assigned.isdigit():
-        assignees[assigned] = f"#{assigned}"
+    if assigned[:1].isdigit():
+        assignees[assigned] = f"#{assigned.split('|')[0]} and groups" if "|" in assigned else f"#{assigned}"
     parts.append(_select("assigned_to_id", "Assignee", assignees, assigned))
     if params.get("author_id", "").isdigit():
         author = params["author_id"]
@@ -217,7 +217,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append(f'<a href="{base}/report">Reports</a>')
     report_filters = bool(REPORT_FILTERS.keys() & params.keys()) or any(
-        params.get(field, "").isdigit() for field in ("author_id", "assigned_to_id")
+        params.get(field, "")[:1].isdigit() for field in ("author_id", "assigned_to_id")
     )
     for changes, caption in ((False, "Issues Atom"), (True, "Changes Atom")):
         url = atom.feed_path(pid, params, changes)
@@ -339,7 +339,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     title = params.pop("query_name", "").strip()
     if len(title) > 255 or any(not char.isprintable() for char in title):
         raise InvalidProjectQuery
-    key, query_bytes, issue_ids = list_query(route, params, dashboard=True)
+    key, query_bytes, issue_ids = list_query(route, params, dashboard=True, profiles=session and session.user_directory)
     defaults = None if explicit or bypass or reset else params
     if defaults is None and not params.keys() & selection:
         params["without_default"] = "1"
@@ -369,7 +369,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     return document
 
 
-def list_query(route, params, *, dashboard=False):
+def list_query(route, params, *, dashboard=False, profiles=False):
     if route["key"] and "project_id" in params:
         raise InvalidProjectQuery
     key = params.pop("project_id", route["key"])
@@ -392,14 +392,19 @@ def list_query(route, params, *, dashboard=False):
                 or params[name] != "!*" and (name == "subproject_id" or not re.fullmatch("[1-9][0-9]{0,17}", params[name]))):
             raise InvalidProjectQuery
 
-    def project_user(name):
-        return key and dashboard and re.fullmatch("[1-9][0-9]{0,17}", params.get(name, ""))
+    def principal(name):
+        if not dashboard or not (key or profiles):
+            return False
+        pattern = r"[1-9][0-9]{0,17}"
+        if not key and name == "assigned_to_id":
+            pattern += r"(?:\|[1-9][0-9]{0,17}){0,99}"
+        return re.fullmatch(pattern, params.get(name, ""))
 
     sort = params.get("sort", "id:desc")
     if (sort not in SORT and not (dashboard and valid_issue_order(sort))
             or params.get("watcher_id", "me") != "me"
-            or params.get("author_id", "me") != "me" and not project_user("author_id")
-            or params.get("assigned_to_id", "me") not in ("me", "*", "!*") and not project_user("assigned_to_id")
+            or params.get("author_id", "me") != "me" and not principal("author_id")
+            or params.get("assigned_to_id", "me") not in ("me", "*", "!*") and not principal("assigned_to_id")
             or len(params.get("q", "")) > (256 if "search_field" in params else 128)):
         raise InvalidProjectQuery
     api = params.copy()

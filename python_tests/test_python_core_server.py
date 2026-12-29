@@ -521,6 +521,56 @@ class ServerTest(unittest.TestCase):
         db.commit.assert_not_called()
         db.close.assert_called_once()
 
+    @patch.object(server, "_check_schema")
+    def test_writer_releases_only_after_transaction_end(self, _):
+        for engine in ("mysql", "postgresql"):
+            config = server.ServerDatabase(engine, Path("/private/socket"), "redmine", "reader", "writer")
+            for failure in ("none", "body", "unlock", "rollback", "busy"):
+                with self.subTest(engine=engine, failure=failure):
+                    db = MagicMock()
+                    cursor = db.cursor.return_value.__enter__.return_value
+                    cursor.fetchone.return_value = (int(failure != "busy"),)
+                    steps = []
+
+                    def execute(sql):
+                        if "RELEASE_LOCK" in sql or "pg_advisory_unlock" in sql:
+                            steps.append("unlock")
+                            if failure == "unlock":
+                                raise OSError("Connection lost")
+
+                    def rollback():
+                        steps.append("rollback")
+                        if failure == "rollback" and len(steps) > 1:
+                            raise OSError("Rollback failed")
+
+                    cursor.execute.side_effect = execute
+                    db.rollback.side_effect = rollback
+                    db.commit.side_effect = lambda: steps.append("commit")
+                    db.close.side_effect = lambda: steps.append("close")
+
+                    def claim():
+                        with server.server_snapshot(config, False, WriteOperation.DELIVER_USERS):
+                            steps.append("claim")
+                            if failure in ("body", "rollback"):
+                                raise LookupError
+
+                    with patch.object(server, "_open", return_value=(db, OSError)):
+                        if failure == "busy":
+                            with self.assertRaisesRegex(ValueError, "busy"):
+                                claim()
+                            self.assertEqual(["rollback", "close"], steps)
+                        elif failure == "rollback":
+                            with self.assertRaisesRegex(ValueError, "transaction unavailable"):
+                                claim()
+                            self.assertEqual(["rollback", "claim", "rollback", "close"], steps)
+                        elif failure == "body":
+                            with self.assertRaises(LookupError):
+                                claim()
+                            self.assertEqual(["rollback", "claim", "rollback", "unlock", "close"], steps)
+                        else:
+                            claim()
+                            self.assertEqual(["rollback", "claim", "commit", "unlock", "close"], steps)
+
     def test_binding_and_rows(self):
         for engine in ("postgresql", "mysql"):
             db = MagicMock()

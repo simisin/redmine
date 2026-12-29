@@ -207,6 +207,7 @@ class BrowserSession:
     wiki_admin: bool = False
     content_files: frozenset[str] = frozenset()
     search: bool = False
+    user_directory: bool = False
 
     @property
     def time_writable(self):

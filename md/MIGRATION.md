@@ -735,8 +735,8 @@ Use Rails for accounts that require a two-factor sign-in.
 
 Enable local browser sign-in on a disposable, plugin-free SQLite, PostgreSQL
 or MySQL copy. Set `REDMINE_PYTHON_CORE_BROWSER_USER_ADMIN_MODE` to `read`
-or `edit` and restart. Both browser administration and deletion default to
-`off`. Sign in as an active administrator and open **My account → Manage users**.
+or `edit` and restart. Browser administration, address management and
+deletion default to `off`. Sign in as an active administrator and open **My account → Manage users**.
 
 - `read` allows directory searches, filters, saved queries, CSV export and
   **Details** with group and project roles. Treat exports as private data.
@@ -759,10 +759,36 @@ or `edit` and restart. Both browser administration and deletion default to
   Check the entire queue first. The option covers all pending user notices,
   including those from earlier sessions.
 
-The administrator detail view omits the activity feed and issue counts.
-See [browser group administration](#browser-group-administration) for group
-assignment and project grants. Imports and secondary email management for
-other users still use separate authenticated tools or Rails.
+### User details
+
+With [browser issues](#direct-browser-issues) enabled, **Details** shows
+open, closed and total counts for reported and assigned issues, including
+group assignments. Follow a count to review the matching visible issues.
+Counts remain visible without links when the assignee filter would exceed
+100 IDs or the query size limit. With [browser projects](#direct-browser-projects)
+enabled, the same page shows the ten most recent visible events by this
+user, grouped by day in your time zone. Active users have a link to the
+filtered activity page. See [browser group administration](#browser-group-administration)
+for group assignment and project grants. Imports still require separate
+authenticated tools or Rails.
+
+### Manage another user's additional addresses
+
+Set `REDMINE_PYTHON_CORE_BROWSER_USER_EMAIL_MODE=edit` alongside browser
+user editing and restart. Enable the `BROWSER_ADD_EMAIL`,
+`BROWSER_TOGGLE_EMAIL` and `BROWSER_DELETE_EMAIL` grants and the user
+notification queue. Open **Additional email addresses** from the user's
+details or editor. Check the target login and primary mailbox. Enter
+your own current password for each change. Reload after a conflict.
+
+Deleting an alias revokes the target's interactive, automatic login and
+recovery tokens. The administrator's session stays unchanged when editing
+someone else. The [self-service flow](#local-browser-authentication)
+renews the current session on removal and remains available independently.
+Queue failures roll back changes. The worker checks recipients again before
+delivery. To disable management of other users' aliases, turn the email
+switch off and restart. This leaves committed changes and queued notices
+in place.
 
 ## Direct user administration
 

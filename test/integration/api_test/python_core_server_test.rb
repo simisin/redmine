@@ -1076,6 +1076,109 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser user email administration checks the actor and revokes only target logins' do
+    skip 'Requires a separate notification worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    with_browser_user do |admin, password|
+      with_settings(:rest_api_enabled => '0', :max_additional_emails => '5') do
+        admin.update_column(:admin, true)
+        target = User.generate!
+        @browser_modes = {'USER_ADMIN_MODE' => 'edit'}
+        browser_login(admin, password)
+        cookie = @browser_cookie
+        path = "/users/#{target.id}"
+        base = "#{path}/email_addresses"
+        browse(base, :status => 403)
+        assert_nil browse("#{path}/edit").at_css("a[href='#{base}']")
+        @browser_modes['USER_EMAIL_MODE'] = 'edit'
+        assert browse(path).at_css("a[href='#{base}']")
+        assert browse("#{path}/edit").at_css("a[href='#{base}']")
+        assert_includes browse(base).at_css('h1').text, target.login
+        backup = 'managed@example.net'
+        auth = {'password' => password}
+        add = browser_fields(base).merge(auth).merge('email_address[address]' => backup)
+        browse(base, add.merge('password' => 'incorrect'), :status => 401)
+        browse(base, add, :origin => 'https://other.example.com', :status => 403)
+        browse("/users/#{admin.id}/email_addresses", add, :status => 403)
+        admin.update_column(:admin, false)
+        browse(base, add, :status => 403)
+        admin.update_column(:admin, true)
+        browse(base, add, :status => 302, :location => base)
+        browse(base, add, :status => 409)
+        assert_equal [target.mail, backup], native([], {}, :method => 'USER_LOCAL_MAIL')
+        extra = target.email_addresses.find_by!(:address => backup)
+        detail = "#{base}/#{extra.id}"
+        toggle = browser_fields(base, detail, 'patch').merge(auth)
+        remove = browser_fields(base, detail, 'delete').merge(auth)
+        browse(detail, toggle, :status => 302, :location => base)
+        assert_not extra.reload.notify?
+        assert_equal [target.mail, backup], native([], {}, :method => 'USER_LOCAL_MAIL')
+        browse(detail, remove, :status => 409)
+        tokens = %w[session recovery autologin].map {|action| Token.create!(:user => target, :action => action)}
+        key = Token.create!(:user => target, :action => 'api')
+        remove = browser_fields(base, detail, 'delete').merge(auth)
+        @browser_modes.delete('USER_EMAIL_MODE')
+        browse(detail, remove, :status => 403)
+        @browser_modes['USER_EMAIL_MODE'] = 'edit'
+        browse(detail, remove, :status => 302, :location => base)
+        assert_not EmailAddress.exists?(extra.id)
+        assert_not Token.exists?(:id => tokens.map(&:id))
+        assert Token.exists?(key.id)
+        assert cookie == @browser_cookie
+        assert_equal 1, Token.where(:action => 'session', :user => admin).count
+        browse('/my/account')
+        replacement = User.generate!(:mail => backup)
+        assert_equal [target.mail], native([], {}, :method => 'USER_LOCAL_MAIL')
+        assert_equal 0, queued('python_user_notifications', 'user_id', target.id, target.id)
+      ensure
+        replacement&.destroy!
+        target&.destroy!
+      end
+    end
+  end
+
+  test 'direct browser user profile matches visible Rails counts and the latest ten authored events' do
+    with_project_browser('ISSUE_MODE' => 'read', 'USER_ADMIN_MODE' => 'read') do |admin, project, _base|
+      member = User.generate!
+      group = Group.generate!
+      group.users << member
+      reported = Issue.generate!(:project => project, :tracker_id => 1, :author => member, :subject => 'Reported issue')
+      reported.update_columns(:assigned_to_id => member.id, :is_private => true)
+      assigned = Issue.generate!(:project => project, :tracker_id => 1, :author => admin, :subject => 'Team task')
+      assigned.update_columns(:assigned_to_id => group.id, :status_id => IssueStatus.where(:is_closed => true).first.id)
+      11.times do |index|
+        Journal.create!(:journalized => reported, :user => member, :notes => "Profile note #{index}.",
+                        :created_on => (index + 1).minutes.ago)
+      end
+      path = "/users/#{member.id}"
+      page = browse(path)
+      visible = Issue.visible(admin)
+      scopes = [visible.assigned_to(member.reload), visible.where(:author_id => member.id)]
+      rows = page.css('table tbody tr')
+      assert_equal 2, rows.length
+      scopes.each_with_index do |scope, index|
+        counts = [scope.open.count, scope.open(false).count, scope.count]
+        assert_equal counts, rows[index].css('td').map {|cell| cell.text.to_i}
+        rows[index].css('td a').each_with_index do |link, column|
+          assert_equal counts[column], browse(link['href']).css('tr[id^="issue-"]').length
+        end
+      end
+      assert_equal 10, page.css('article').length
+      assert_includes page.text, 'Profile note 0.'
+      assert_not_includes page.text, 'Profile note 10.'
+      assert_not_includes page.text, 'Team task'
+      activity = page.at_css("a[href^='/activity?user_id=']")
+      assert_includes browse(activity['href']).text, reported.subject
+      project.disable_module!(:issue_tracking)
+      refreshed = browse(path)
+      assert_equal [0] * 6, refreshed.css('table td').map {|cell| cell.text.to_i}
+      assert_empty refreshed.css('article')
+    ensure
+      group&.destroy!
+      member&.destroy!
+    end
+  end
+
   test 'direct browser user administration persists accounts and reviews bulk actions without REST' do
     skip 'Requires a separate notification worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
 

@@ -23185,6 +23185,120 @@ Last & final' WHERE id=1;
             return data
         self.fail("Missing address form")
 
+    async def test_browser_email_admin_requires_edit_and_live_authority(self):
+        password, key = self._browser_user_admin()
+        origin = {"Origin": "https://redmine.example"}
+        base = "/users/23/email_addresses"
+        for mode, email in (("off", "edit"), ("read", "edit"), ("edit", "read")):
+            with self.assertRaises(ValueError):
+                self._browser(browser_user_admin_mode=mode, browser_user_email_mode=email)
+        async with self._browser(browser_user_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn(base, (await client.get("/users/23/edit")).text)
+            self.assertEqual(403, (await client.get(base)).status_code)
+        async with self._browser(browser_user_admin_mode="edit", browser_user_email_mode="edit") as client:
+            cookie = await self._sign_in(client, password)
+            for path in ("/users/23", "/users/23/edit"):
+                self.assertIn(f'href="{base}"', (await client.get(path)).text)
+            self.assertEqual(403, (await client.get(base, headers=key)).status_code)
+            page = await client.get(base)
+            self.assertIn("Email addresses for other", page.text)
+            self.assertIn('href="/users/23/edit"', page.text)
+            self.assertNotIn("Test@example.test", page.text)
+            data = self._email_form(page, base, password) | {"email_address[address]": "extra@example.test"}
+            self.assertEqual(403, (await client.post(base, data=data)).status_code)
+            self.assertEqual(403, (await client.post("/users/21/email_addresses", data=data, headers=origin)).status_code)
+            for change, status in (({"revision": "0" * 64}, 403), ({"password": "incorrect"}, 401),
+                                   ({"email_address[address]": "OWNER@example.test"}, 422)):
+                result = await client.post(base, headers=origin, data=data | change)
+                self.assertEqual(status, result.status_code)
+                self.assertNotIn(password, result.text)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post(base, data=data, headers=origin)).status_code)
+            self.assertEqual(403, (await client.get(base)).status_code)
+            self.assertEqual(200, (await client.get("/users/21/email_addresses")).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_user_notifications").fetchone())
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(302, (await client.post(base, data=data, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(base, data=data, headers=origin)).status_code)
+            self.assertTrue(client.cookies["__Host-redmine-python"] == cookie)
+            self.assertEqual([("test", "other", 23, "extra@example.test"), ("test", "other", 23, "owner@example.test")],
+                             self.db.execute("SELECT actor_login,subject_login,user_id,address "
+                                             "FROM python_user_notifications ORDER BY address").fetchall())
+
+    async def test_browser_email_admin_deletion_is_atomic_and_preserves_the_actor(self):
+        password, _ = self._browser_user_admin()
+        self.db.executescript("""
+            INSERT INTO tokens(action,user_id) VALUES('session',23),('recovery',23),('autologin',23);
+            INSERT INTO email_addresses(id,user_id,address,is_default,notify) VALUES(9,23,'extra@example.test',0,1);
+        """)
+        base = "/users/23/email_addresses"
+        path = base + "/9"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_user_admin_mode="edit", browser_user_email_mode="edit") as client:
+            cookie = await self._sign_in(client, password)
+            page = await client.get(base)
+            remove = self._email_form(page, path, password, "delete")
+            toggle = self._email_form(page, path, password, "patch")
+            mixed = remove | {"authenticity_token": toggle["authenticity_token"]}
+            self.assertEqual(403, (await client.post(path, data=mixed, headers=origin)).status_code)
+            self.db.executescript("ALTER TABLE python_user_notifications RENAME TO offline_queue;")
+            self.assertEqual(503, (await client.post(path, data=remove, headers=origin)).status_code)
+            self.assertIn("extra@example.test", (await client.get(base)).text)
+            self.assertEqual(4, self.db.execute("SELECT COUNT(*) FROM tokens WHERE user_id=23").fetchone()[0])
+            self.db.executescript("ALTER TABLE offline_queue RENAME TO python_user_notifications;")
+            result = await client.post(path, data=remove, headers=origin)
+            self.assertEqual(302, result.status_code)
+            self.assertNotIn("set-cookie", result.headers)
+            self.assertTrue(client.cookies["__Host-redmine-python"] == cookie)
+            self.assertEqual([("api",)], self.db.execute("SELECT action FROM tokens WHERE user_id=23").fetchall())
+            self.assertEqual(1, self.db.execute("SELECT COUNT(*) FROM tokens WHERE user_id=21 AND action='session'").fetchone()[0])
+            self.assertNotIn("extra@example.test", (await client.get(base)).text)
+
+    async def test_browser_user_profile_counts_and_activity_include_only_visible_projects(self):
+        password, _ = self._browser_issue_login()
+        self.db.executescript(WIKI_CONTENT + """
+            UPDATE users SET admin=1 WHERE id=21;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            INSERT INTO groups_users VALUES(22,23);
+            UPDATE issues SET assigned_to_id=NULL,author_id=21;
+            UPDATE issues SET assigned_to_id=22,status_id=1 WHERE id=1;
+            UPDATE issues SET assigned_to_id=23,status_id=2,author_id=23 WHERE id=2;
+            UPDATE issues SET project_id=5,assigned_to_id=23,author_id=23,subject='Archived issue' WHERE id=3;
+            UPDATE news SET author_id=23,title='Profile <title>' WHERE id=1;
+        """)
+        base = "/users/23"
+        url = "/issues?assigned_to_id=23%7C22&status_id=%2A"
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(400, (await client.get(url)).status_code)
+        async with self._browser(browser_user_admin_mode="read", browser_issue_mode="read+schedule",
+                                 browser_project_mode="read") as client:
+            await self._sign_in(client, password)
+            profile = await client.get(base)
+            self.assertEqual(200, profile.status_code)
+            self.assertIn("Profile &lt;title&gt;", profile.text)
+            self.assertNotIn("Archived issue", profile.text)
+            self.assertIn("/activity?user_id=23&amp;from=", profile.text)
+            self.assertIn("assigned_to_id=23%7C22&amp;status_id=%2A", profile.text)
+            for field, totals in (("Assigned", ["1", "1", "2"]), ("Reported", ["1", "0", "1"])):
+                row = profile.text.split(f'>{field}</th>')[1].split("</tr>")[0]
+                self.assertEqual(totals, [cell.rsplit(">", 1)[1] for cell in row.split("</a>")[:-1]])
+            listing = await client.get(url)
+            self.assertEqual(200, listing.status_code)
+            self.assertIn('id="issue-1"', listing.text)
+            self.assertIn('id="issue-2"', listing.text)
+            self.assertNotIn('id="issue-3"', listing.text)
+            self.assertNotIn("/gantt?", listing.text)
+            self.assertNotIn("/queries/new", listing.text)
+            self.assertIn('href="/issues/1"', (await client.get("/issues/2")).text)
+            for query in ("assigned_to_id=23|me", "assigned_to_id=23||22", "author_id=23|22",
+                          "assigned_to_id=" + "|".join(["23"] * 101)):
+                self.assertEqual(400, (await client.get("/issues?" + query)).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.get(url)).status_code)
+            self.assertEqual(403, (await client.get(base)).status_code)
+
     async def test_browser_email_changes_and_session_renewal(self):
         password = self._browser_credentials()
         path = "/users/21/email_addresses"
