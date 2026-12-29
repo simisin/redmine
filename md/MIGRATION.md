@@ -507,8 +507,8 @@ the [dedicated writer](#direct-project-and-issue-writes). Enable REST.
 Set `REDMINE_PYTHON_CORE_FIELD_ADMIN_MODE` to `oauth` or `oauth+api-key`
 for HTML reads. Enable `REDMINE_PYTHON_CORE_FIELD_ADMIN_WRITE_MODE` for
 the same credentials to edit. Both switches default to `off`. Restart
-the service after changes. Browser cookies and the separate custom field
-REST switches do not enable these forms.
+the service after changes. These switches control header credentials only.
+Local sessions use the independent browser settings below.
 
 Require administrator access, including the OAuth `admin` scope for
 bearer tokens, except for [project activities](#custom-fields-enumerations-and-project-activities).
@@ -535,6 +535,33 @@ with `REDMINE_SERVER_TEST_WRITER` and `-i /direct_field_administration/`
 on both adapters. Test stale forms, revocation, hidden values, linked
 records and blocked resets. To roll back, turn off both modes and restart.
 Disabling the editor leaves committed changes in place.
+
+## Browser custom fields and activities
+
+Enable [local sign-in](#direct-browser-accounts) on a plugin-free test copy.
+The following switches use the `REDMINE_PYTHON_CORE_BROWSER_` prefix.
+All default to `off`. Local sessions work with REST disabled. Requests
+with authorization headers still follow the header access policy.
+
+| Switch | Values | Access |
+| --- | --- | --- |
+| `FIELD_ADMIN_MODE` | `read`, `edit` | Administrators can open custom fields and enumerations from My account. Editing includes copies and choice management. |
+| `FIELD_DELETE_MODE` | `delete`, `delete+files` | Enable confirmed field, choice and shared enumeration deletion with field editing. |
+| `PROJECT_ACTIVITY_MODE` | `read`, `edit` | Requires browser project access, time tracking and the Manage project activities permission on an active project. |
+| `PROJECT_ACTIVITY_RESET_MODE` | `reset`, `reset+files` | Enable confirmed resets with project activity editing. Time entries return to shared activities. |
+
+Open `/projects/<identifier>/settings/activities` directly or use the
+Activities tab when browser project settings are enabled. Project access
+is independent of global administration. Each global write requires the
+administrator's current password. Reload stale forms and review dependent
+records before retrying. Use the writer grants in the preceding table.
+
+Both file variants require [bound storage](#direct-project-and-release-files).
+Without the corresponding file switch, removal of an enumeration or
+override with attached files rolls back. Keep populated attachment field
+definitions and Ruby regular expressions on Rails. Back up data and files
+before enabling removal. Disable the relevant switches and restart to
+withdraw access. Already committed transfers and removals persist.
 
 ## Browser role administration
 

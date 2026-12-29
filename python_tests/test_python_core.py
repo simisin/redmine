@@ -13106,6 +13106,100 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                               "oauth+api-key")
         return self._workflow_admin_client(**(modes | options))
 
+    async def test_browser_field_admin_modes_and_header_isolation(self):
+        password, key = self._browser_admin_login(self._field_admin_credentials())
+        with self.assertRaises(ValueError):
+            self._account_client(browser_field_admin_mode="read")
+        for config in (dict(browser_field_admin_mode="write"), dict(browser_field_delete_mode="delete"),
+                       dict(browser_project_activity_mode="read"), dict(browser_project_activity_reset_mode="reset"),
+                       dict(browser_field_admin_mode="edit", browser_field_delete_mode="delete+files"),
+                       dict(browser_project_mode="read", browser_project_activity_mode="edit",
+                            browser_project_activity_reset_mode="reset+files")):
+            with self.assertRaises(ValueError):
+                self._browser(**config)
+        async with self._browser() as client:
+            self.assertEqual(404, (await client.get("/custom_fields")).status_code)
+        async with self._browser(browser_field_admin_mode="read", field_admin_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get("/enumerations")).headers["location"])
+            await self._sign_in(client, password)
+            home = await client.get("/my/account")
+            for path in ("/custom_fields", "/enumerations"):
+                self.assertIn(f'href="{path}"', home.text)
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+                self.assertEqual(200, (await client.head(path)).status_code)
+                self.assertEqual(403, (await client.get(path + "/new")).status_code)
+                self.assertEqual(403, (await client.post(path, data={"x": "y"})).status_code)
+            choices = await client.get("/custom_fields/90/enumerations")
+            self.assertIn("East", choices.text)
+            self.assertNotIn("sudo_password", choices.text)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.get("/custom_fields")).status_code)
+            self.assertNotIn('href="/custom_fields"', (await client.get("/my/account")).text)
+
+    async def test_browser_field_admin_format_session_and_reassignment(self):
+        password, _ = self._browser_admin_login(self._field_admin_credentials())
+        origin = {"Origin": "https://redmine.example"}
+        path = "/custom_fields/90/enumerations"
+        async with self._browser(browser_field_admin_mode="edit", browser_field_delete_mode="delete") as client:
+            await self._sign_in(client, password)
+            url = "/custom_fields"
+            create = await client.get(url + "/new?type=GroupCustomField&custom_field[field_format]=enumeration")
+            data = self._issue_action_form(create, url)
+            data.update({"type": "GroupCustomField", "custom_field[name]": "Area", "sudo_password": password,
+                         "custom_field[field_format]": "enumeration"})
+            self.assertEqual(403, (await client.post(url, data=data)).status_code)
+            for change, status in (({"sudo_password": "incorrect"}, 403), ({"authenticity_token": ""}, 403),
+                                   ({"custom_field[field_format]": "string"}, 409), ({}, 302)):
+                self.assertEqual(status, (await client.post(url, headers=origin, data=data | change)).status_code)
+            choices = await client.get(path)
+            remove = self._issue_action_form(choices, path + "/1") | {"confirm": "1", "sudo_password": password}
+            self.assertEqual(405, (await client.request("DELETE", path + "/1", headers=origin, data=remove)).status_code)
+            self.assertEqual(403, (await client.post(path + "/2", headers=origin, data=remove)).status_code)
+            self.assertEqual(422, (await client.post(path + "/1", headers=origin, data=remove)).status_code)
+            remove["reassign_to_id"] = "2"
+            self.assertEqual(302, (await client.post(path + "/1", headers=origin, data=remove)).status_code)
+            self.assertEqual(("2",), self.db.execute("SELECT value FROM custom_values WHERE id=88").fetchone())
+            data = self._issue_action_form(choices, path) | {"custom_field_enumeration[name]": "South", "sudo_password": password}
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
+        async with self._browser(browser_field_admin_mode="edit") as client:
+            await self._sign_in(client, password)
+            choices = await client.get(path)
+            self.assertNotIn('name="_method" value="delete"', choices.text)
+            self.assertEqual(403, (await client.post(path + "/2", headers=origin, data=remove)).status_code)
+
+    async def test_browser_field_admin_project_activity_reset_preserves_files_until_enabled(self):
+        password, _ = self._browser_admin_login(self._field_admin_credentials())
+        root = self._field_storage()
+        self.db.executescript("""
+            UPDATE users SET admin=0 WHERE id=21;
+            UPDATE roles SET permissions=permissions || '- :manage_project_activities\n' WHERE id=9;
+        """)
+        config = dict(browser_project_mode="read", browser_project_activity_mode="edit", files=root)
+        page = "/projects/cookbook/settings/activities"
+        url = "/projects/cookbook/enumerations"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(**config, browser_field_admin_mode="edit", browser_field_delete_mode="delete+files") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get("/enumerations")).status_code)
+            edit = await client.get("/projects/cookbook/settings?tab=activities")
+            self.assertNotIn("sudo_password", edit.text)
+            self.assertNotIn("Hidden value", edit.text)
+            data = self._issue_action_form(edit, url) | {"enumerations[1][parent_id]": "1", "enumerations[1][active]": "0"}
+            self.assertEqual(403, (await client.post(url, headers=origin, data=data | {"_method": "delete"})).status_code)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertNotIn("Reset activities", (await client.get(page)).text)
+        target = self._field_file(root, "TimeEntryActivity", 9, 500)
+        for mode, status in (("reset", 503), ("reset+files", 302)):
+            async with self._browser(**config, browser_project_activity_reset_mode=mode) as client:
+                await self._sign_in(client, password)
+                edit = await client.get(page)
+                reset = self._issue_action_form(edit, url, index=2) | {"confirm": "1"}
+                self.assertEqual(403, (await client.post(url, headers=origin, data=reset | {"_method": "put"})).status_code)
+                self.assertEqual(status, (await client.post(url, headers=origin, data=reset)).status_code)
+                self.assertEqual(status == 503, target.exists())
+                self.assertEqual((9 if status == 503 else 1,),
+                                 self.db.execute("SELECT activity_id FROM time_entries WHERE id=1").fetchone())
+
     async def test_field_admin_authorization_and_methods(self):
         oauth, key = self._field_admin_credentials()
         async with self._account_client() as client:
@@ -13589,7 +13683,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.db.executescript("DELETE FROM issue_board_limits")
 
     def _browser_role_login(self, *, workflow=False):
-        _, key = self._workflow_admin_credentials() if workflow else self._role_admin_credentials()
+        return self._browser_admin_login(self._workflow_admin_credentials() if workflow else self._role_admin_credentials())
+
+    def _browser_admin_login(self, credentials):
+        _, key = credentials
         self.db.executescript("""
             ALTER TABLE users ADD COLUMN hashed_password TEXT;
             ALTER TABLE users ADD COLUMN salt TEXT;
@@ -15279,9 +15376,9 @@ Last & final' WHERE id=1;
         """)
         return credentials
 
-    def _issue_action_form(self, response, action):
+    def _issue_action_form(self, response, action, *, index=1):
         self.assertEqual(200, response.status_code)
-        form = response.text.split(f'<form method="post" action="{action}">')[1].split("</form>")[0]
+        form = response.text.split(f'<form method="post" action="{action}">')[index].split("</form>")[0]
         keys = ["revision", "authenticity_token"]
         if 'name="watcher_page"' in form:
             keys.append("watcher_page")

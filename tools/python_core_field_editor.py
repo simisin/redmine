@@ -15,7 +15,7 @@ from python_core_issue_list import _select
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound
 from python_core_time_html import _hidden, _select as multiple
-from python_core_workflow_forms import confirm, form
+from python_core_workflow_forms import admin_form, confirm
 from python_core_writes import WriteResponse, identifier
 
 TITLES = {k: v.replace("_", " ").title() for k, v in TYPES.items()}
@@ -95,7 +95,7 @@ def _format(data, fmt, row):
     return parts + ["</fieldset>"]
 
 
-def _editor(data, key, source, fmt, rev):
+def _editor(data, key, source, fmt, rev, session, deletable):
     row = data.row
     parts = heading("Edit custom field" if key else "New custom field")
     if row["regexp"]:
@@ -105,7 +105,7 @@ def _editor(data, key, source, fmt, rev):
                   _select("custom_field[field_format]", "Format", {k: k for k in sorted(supported(data.kind))}, fmt),
                   "<button>Choose format</button></form>"]
     base = f"/custom_fields/{key}" if key else "/custom_fields"
-    parts.extend([form(base, rev, "patch" if key else "post"), _hidden("custom_field[field_format]", fmt)])
+    parts.extend([admin_form(base, rev, session, "patch" if key else "post"), _hidden("custom_field[field_format]", fmt)])
     if not key:
         parts.append(_hidden("type", data.kind))
     if source:
@@ -142,12 +142,14 @@ def _editor(data, key, source, fmt, rev):
     if not key:
         parts.append('<button name="continue" value="1">Save and add another</button>')
     parts.append("</div></form>")
-    if key:
-        parts.extend(deletion(base, rev, f"Delete this field, its rules and {data.usage[0]} stored values"))
+    if key and deletable:
+        parts.extend(deletion(base, rev, f"Delete this field, its rules and {data.usage[0]} stored values",
+                              session=session, admin=True))
     return page(parts)
 
 
-def fields(db, actor, key, method, query, meta, pairs, writable, token, *, new=False, nested=False, option=None):
+def fields(db, actor, key, method, query, meta, pairs, writable, token, *, new=False, nested=False, option=None,
+           session=None, deletable=True):
     if not key and not new and method != "POST":
         return directory(db, query, writable)
     source = None
@@ -169,13 +171,19 @@ def fields(db, actor, key, method, query, meta, pairs, writable, token, *, new=F
     fmt = query.pop("custom_field[field_format]", data.row["field_format"]) if new else data.row["field_format"]
     if query or fmt not in supported(kind):
         raise InvalidProjectQuery
-    rev = revision(token, actor, "choices" if nested else "field", key, source, vars(data))
+    attrs = field_params(pairs) if token is not None and not nested and method != "DELETE" else None
+    if session and not key:
+        if attrs is not None:
+            fmt = attrs.get("field_format", fmt)
+        rev = revision(token, actor, "field", source, fmt, vars(data))
+    else:
+        rev = revision(token, actor, "choices" if nested else "field", key, source, vars(data))
     if nested:
         if fmt != "enumeration" or option and option not in data.enums:
             raise ProjectNotFound
-        return _choices(db, data, key, option, rev, method, meta, pairs, writable)
+        return _choices(db, data, key, option, rev, method, meta, pairs, writable, session, deletable)
     if token is None:
-        return _editor(data, key, source, fmt, rev)
+        return _editor(data, key, source, fmt, rev, session, deletable)
     again = meta.pop("continue", "") if not key else None
     confirmed = meta.pop("confirm", "") == "1" if key else False
     if meta:
@@ -186,7 +194,7 @@ def fields(db, actor, key, method, query, meta, pairs, writable, token, *, new=F
             raise InvalidField("Confirm deletion first.")
         data.delete(db, key)
     else:
-        data.save(db, key, source, field_params(pairs), confirmed)
+        data.save(db, key, source, attrs, confirmed)
         if key:
             target = f"/custom_fields/{key}/edit"
         elif again:
@@ -194,7 +202,7 @@ def fields(db, actor, key, method, query, meta, pairs, writable, token, *, new=F
     return WriteResponse(302, location=target.encode())
 
 
-def _choices(db, data, key, option, rev, method, meta, pairs, writable):
+def _choices(db, data, key, option, rev, method, meta, pairs, writable, session, deletable):
     base = f"/custom_fields/{key}/enumerations"
     if method == "DELETE":
         if pairs:
@@ -240,19 +248,22 @@ def _choices(db, data, key, option, rev, method, meta, pairs, writable):
         parts = heading(data.row["name"] + " values")
         if not writable:
             return page(parts + [f'<p>{escape(r["name"])}</p>' for r in data.enums.values()])
-        parts += [form(base, rev), text_input("custom_field_enumeration[name]", "New value", "", 60, required=True),
+        parts += [admin_form(base, rev, session), text_input("custom_field_enumeration[name]", "New value", "", 60, required=True),
                   checkbox("custom_field_enumeration[active]", "Active", True), "<button>Add value</button></form>"]
         if data.enums:
-            parts.append(form(base, rev, "put"))
+            parts.append(admin_form(base, rev, session, "put"))
             for item, row in data.enums.items():
                 prefix = f"custom_field_enumerations[{item}]"
                 parts.extend(['<div class="grid">', text_input(prefix + "[name]", "Name", row["name"], 60, required=True),
                               text_input(prefix + "[position]", "Position", row["position"]),
                               checkbox(prefix + "[active]", "Active", row["active"]), "</div>"])
             parts.append("<button>Save values</button></form>")
+        if not deletable:
+            return page(parts)
         for item, row in data.enums.items():
             options = {str(k): r["name"] for k, r in data.enums.items() if item != k}
             parts.append(f'<p>{escape(row["name"])}</p>')
-            parts.extend(deletion(f"{base}/{item}", rev, "Delete " + row["name"], options))
+            parts.extend(deletion(f"{base}/{item}", rev, "Delete " + row["name"], options,
+                                  session=session, admin=True))
         return page(parts)
     return WriteResponse(302, location=base.encode())

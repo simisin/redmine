@@ -18,7 +18,7 @@ from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUn
 from python_core_time_html import _hidden
 from python_core_time_policy import local_day
 from python_core_user_editor import principal_controls
-from python_core_workflow_forms import confirm, form
+from python_core_workflow_forms import admin_form, confirm, project_form
 from python_core_write_fields import _form, _values, delete_fields, prepare_fields, save_fields
 from python_core_writes import WriteResponse, identifier
 
@@ -154,7 +154,8 @@ def _save(db, kind, key, items, controls, attrs, today):
     save_fields(db, kind, key, changes)
 
 
-def enumerations(db, actor, key, method, query, meta, pairs, writable, token, new, storage):
+def enumerations(db, actor, key, method, query, meta, pairs, writable, token, new, storage, *,
+                 session=None, deletable=True):
     rows = _rows(db)
     if not key and not new and token is None:
         if query:
@@ -194,7 +195,7 @@ def enumerations(db, actor, key, method, query, meta, pairs, writable, token, ne
     if token is None:
         row = items.get(key, {})
         url = f"/enumerations/{key}" if key else "/enumerations"
-        parts = heading(TITLES[kind]) + [form(url, rev, "patch" if key else "post")]
+        parts = heading(TITLES[kind]) + [admin_form(url, rev, session, "patch" if key else "post")]
         if not key:
             parts.append(_hidden("enumeration[type]", kind))
         position = list(items).index(key) + 1 if key else len(items) + 1
@@ -204,12 +205,12 @@ def enumerations(db, actor, key, method, query, meta, pairs, writable, token, ne
                       checkbox("enumeration[is_default]", "Default", row.get("is_default"))])
         parts.append(_widgets(controls, "enumeration"))
         parts.append("</div><button>Save</button></form>")
-        if key:
+        if key and deletable:
             targets = {str(i): r["name"] for i, r in items.items() if i != key}
             message = f"Delete this item and {len(children)} project overrides. Linked records: {used[0]}."
             if kind == ACTIVITY:
                 message += f" Role defaults to transfer or clear: {dependencies[-1][0]}."
-            parts.extend(deletion(url, rev, message, targets))
+            parts.extend(deletion(url, rev, message, targets, session=session, admin=True))
         return page(parts)
     if method == "DELETE":
         if attrs:
@@ -290,7 +291,7 @@ def _overrides(db, pid, items, selected, controls, pairs, today, delegated):
             save_fields(db, ACTIVITY, item, changes)
 
 
-def activities(db, caller, project_key, method, meta, pairs, writable, token, storage):
+def activities(db, caller, project_key, method, meta, pairs, writable, token, storage, *, session=None, reset=True):
     project = project_row(db, project_key, caller)
     pid = project["id"]
     if (project["status"] != 1 or not permitted(db, caller, pid, "manage_project_activities")
@@ -322,7 +323,7 @@ def activities(db, caller, project_key, method, meta, pairs, writable, token, st
     if token is None:
         parts = heading(project["name"] + " · Activities", admin=False)
         if writable:
-            parts.append(form(url, rev, "put"))
+            parts.append(project_form(url, rev, session, "put"))
         parts.append('<div class="grid">')
         for i in selected:
             row = items[i]
@@ -337,8 +338,9 @@ def activities(db, caller, project_key, method, meta, pairs, writable, token, st
         parts.append("</div>")
         if writable:
             parts.append("<button>Save activities</button></form>")
-            if children:
-                parts.extend([form(url, rev, "delete"), confirm("Transfer time entries back to shared activities"),
+            if children and reset:
+                parts.extend([project_form(url, rev, session, "delete"),
+                              confirm("Transfer time entries back to shared activities"),
                               "<button>Reset activities</button></form>"])
         return page(parts)
     if method == "DELETE":

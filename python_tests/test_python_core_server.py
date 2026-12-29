@@ -302,7 +302,7 @@ class ServerTest(unittest.TestCase):
     def test_browser_session_refresh_is_separate_from_rest_token_use(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         with patch.object(server, "_open") as connect:
-            for operation in (None, WriteOperation.DELIVER_PROJECT, WriteOperation.CREATE_FIELD, WriteOperation.DELETE_PROJECT,
+            for operation in (None, WriteOperation.DELIVER_PROJECT, WriteOperation.STAGE_IMPORT, WriteOperation.DELETE_PROJECT,
                               WriteOperation.DELIVER_USERS, WriteOperation.CREATE_USER, WriteOperation.UPDATE_USER):
                 with self.assertRaisesRegex(ValueError, "Unsupported local server operation"):
                     with server.server_snapshot(config, True, operation, browser=True):
@@ -318,6 +318,12 @@ class ServerTest(unittest.TestCase):
                           WriteOperation.UPDATE_GROUP, WriteOperation.DELETE_GROUP, WriteOperation.ADD_GROUP_USERS,
                           WriteOperation.REMOVE_GROUP_USERS, WriteOperation.CREATE_ROLE, WriteOperation.UPDATE_ROLE,
                           WriteOperation.UPDATE_PERMISSIONS, WriteOperation.DELETE_ROLE, WriteOperation.EDIT_WORKFLOWS,
+                          WriteOperation.CREATE_FIELD, WriteOperation.UPDATE_FIELD,
+                          WriteOperation.DELETE_FIELD, WriteOperation.CREATE_FIELD_CHOICE,
+                          WriteOperation.UPDATE_FIELD_CHOICES, WriteOperation.DELETE_FIELD_CHOICE,
+                          WriteOperation.CREATE_ENUMERATION, WriteOperation.UPDATE_ENUMERATION,
+                          WriteOperation.DELETE_ENUMERATION, WriteOperation.UPDATE_ACTIVITIES,
+                          WriteOperation.RESET_ACTIVITIES,
                           WriteOperation.CREATE_TRACKER, WriteOperation.UPDATE_TRACKER, WriteOperation.DELETE_TRACKER,
                           WriteOperation.EDIT_TRACKER_FIELDS, WriteOperation.CREATE_ISSUE_STATUS,
                           WriteOperation.UPDATE_ISSUE_STATUS, WriteOperation.DELETE_ISSUE_STATUS, WriteOperation.APPLY_DONE_RATIOS):

@@ -168,6 +168,8 @@ class PythonCore:
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_search_mode: str = "off",
                  browser_user_admin_mode: str = "off", browser_user_delete_mode: str = "off",
+                 browser_field_admin_mode: str = "off", browser_field_delete_mode: str = "off",
+                 browser_project_activity_mode: str = "off", browser_project_activity_reset_mode: str = "off",
                  browser_workflow_mode: str = "off", browser_workflow_catalog_mode: str = "off",
                  browser_workflow_delete_mode: str = "off", browser_workflow_ratio_mode: str = "off",
                  browser_role_admin_mode: str = "off", browser_role_delete_mode: str = "off",
@@ -269,6 +271,24 @@ class PythonCore:
             raise ValueError("Invalid browser role deletion mode")
         if browser_role_delete_mode != "off" and browser_role_admin_mode != "edit":
             raise ValueError("Role deletion requires browser role editing")
+        if browser_field_admin_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid browser field administration mode")
+        if browser_field_admin_mode != "off" and self.browser_attempts is None:
+            raise ValueError("Browser field administration requires local sign-in")
+        if browser_field_delete_mode not in ("off", "delete", "delete+files"):
+            raise ValueError("Invalid browser field deletion mode")
+        if browser_field_delete_mode != "off" and browser_field_admin_mode != "edit":
+            raise ValueError("Browser field deletion requires editing")
+        if browser_project_activity_reset_mode not in ("off", "reset", "reset+files"):
+            raise ValueError("Invalid browser activity reset mode")
+        if browser_project_activity_reset_mode != "off" and browser_project_activity_mode != "edit":
+            raise ValueError("Browser activity reset requires editing")
+        if files is None and (browser_field_delete_mode == "delete+files" or browser_project_activity_reset_mode == "reset+files"):
+            raise ValueError("Browser enumeration file removal requires an attachment directory")
+        self.browser_field_admin_mode = browser_field_admin_mode
+        self.browser_field_delete_mode = browser_field_delete_mode
+        self.browser_project_activity_mode = browser_project_activity_mode
+        self.browser_project_activity_reset_mode = browser_project_activity_reset_mode
         if browser_workflow_mode not in ("off", "read", "edit"):
             raise ValueError("Invalid browser workflow mode")
         if browser_workflow_mode != "off" and self.browser_attempts is None:
@@ -301,7 +321,7 @@ class PythonCore:
             raise ValueError("Browser search requires project access and supports only read mode")
         self.browser_search = browser_search_mode == "read"
         for mode in (browser_project_settings_mode, browser_membership_mode, browser_roadmap_mode,
-                     browser_project_file_mode, browser_project_admin_mode):
+                     browser_project_file_mode, browser_project_admin_mode, browser_project_activity_mode):
             if mode not in ("off", "read", "edit"):
                 raise ValueError("Invalid browser project feature mode")
             if mode != "off" and not self.browser_projects:
@@ -717,11 +737,16 @@ class PythonCore:
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
         if content:
             document_upload = comment = None
-        field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
+        use_fields = self.browser_field_admin_mode != "off" and not header_auth
+        use_activities = use_projects and self.browser_project_activity_mode != "off"
+        field_page = FIELD_ADMIN.fullmatch(path) if use_fields or use_activities or self.field_admin_mode != "off" else None
         if field_page and field_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) > 2048 or unquote_to_bytes(raw_tab) != b"tab=activities":
                 field_page = None
+        browser_fields = field_page and (use_activities if field_page["project"] else use_fields)
+        if not browser_fields and self.field_admin_mode == "off":
+            field_page = None
         if server and not (browser or browser_deletion or browser_project or wizard or project or action or binary or time_issue or download or group_users
                            or search_page or autocomplete or repository or related or file_page
                            or content or forum or document_upload or comment or content_reaction
@@ -796,7 +821,7 @@ class PythonCore:
         browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_deletion or browser_settings or browser_members or browser_roadmap
                           or browser_files or browser_content or content_reaction or browser_users or browser_groups
-                          or browser_roles or browser_workflows)
+                          or browser_roles or browser_workflows or browser_fields)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -958,6 +983,8 @@ class PythonCore:
                 allowed = tuple(verb for verb in allowed if verb in ("GET", "HEAD", "POST"))
         elif field_page:
             allowed = field_methods(field_page)
+            if browser_fields:
+                allowed = tuple(verb for verb in allowed if verb in ("GET", "HEAD", "POST"))
         elif workflow_page:
             allowed = workflow_methods(workflow_page)
             if browser_workflows:
@@ -1391,6 +1418,19 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(*browser_response(result))
+                    if browser_fields:
+                        if field_page["project"]:
+                            mode = self.browser_project_activity_mode
+                            removal = self.browser_project_activity_reset_mode
+                        else:
+                            mode = self.browser_field_admin_mode
+                            removal = self.browser_field_delete_mode
+                        result = await asyncio.to_thread(
+                            field_admin, self.database, field_page, method, None, raw_query, headers, bytes(payload),
+                            host=self.host, language=language, writable=mode == "edit", deletable=removal != "off",
+                            session=session, attempts=self.browser_attempts, files=self.files if removal.endswith("+files") else None,
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if browser_workflows:
                         result = await asyncio.to_thread(
                             workflow_admin, self.database, workflow_page, method, None, raw_query, headers, bytes(payload),
@@ -1446,7 +1486,7 @@ class PythonCore:
                             handler = partial(roadmap_admin, content=options, writable=self.browser_roadmap_mode == "edit",
                                               files=self.files if uploads else None)
                         elif browser_settings:
-                            handler = partial(project_settings, members=use_members, roadmap=use_roadmap,
+                            handler = partial(project_settings, members=use_members, roadmap=use_roadmap, activities=use_activities,
                                               writable=self.browser_project_settings_mode == "edit")
                         else:
                             handler = partial(member_admin, writable=self.browser_membership_mode == "edit")
@@ -1508,7 +1548,7 @@ class PythonCore:
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
                             language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
                             self.browser_issues, self.browser_time_mode != "off", bool(self.browser_projects),
-                            use_users, use_groups, use_roles, use_workflows,
+                            use_users, use_groups, use_roles, use_workflows, use_fields,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -1997,6 +2037,10 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_field_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_FIELD_ADMIN_MODE", "off"),
+        browser_field_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_FIELD_DELETE_MODE", "off"),
+        browser_project_activity_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_ACTIVITY_MODE", "off"),
+        browser_project_activity_reset_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_ACTIVITY_RESET_MODE", "off"),
         browser_workflow_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WORKFLOW_MODE", "off"),
         browser_workflow_catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WORKFLOW_CATALOG_MODE", "off"),
         browser_workflow_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WORKFLOW_DELETE_MODE", "off"),
