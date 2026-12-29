@@ -1448,6 +1448,50 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'direct browser self delete rechecks policy and preserves shared history without REST' do
+    enable_files
+    @browser_files = @files
+    @browser_modes = {'SELF_DELETE_MODE' => 'delete+files'}
+    password = SecureRandom.hex(18) + 'Az!'
+    user = User.generate!(:language => 'en', :password => password, :password_confirmation => password)
+    project = Project.generate!
+    issue = Issue.generate!(:project => project, :author => user)
+    issue.update_column(:assigned_to_id, user.id)
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => user, :action => 'api').value}
+    file = stage_file(user, 'shared.txt', 'Keep this history')
+    file.update_columns(:container_type => 'Issue', :container_id => issue.id)
+    path = '/my/account/destroy'
+    with_settings(:rest_api_enabled => '0', :twofa => '0', :unsubscribe => '1') do
+      browser_login(user, password)
+      assert browse('/my/account').at_css("a[href='#{path}']")
+      fields = browser_fields(path).merge('password' => password, 'confirm' => '1')
+      browse(path, fields.merge('password' => 'wrong'), :status => 401)
+      with_settings(:unsubscribe => '0') do
+        browse(path, fields, :status => 302, :location => '/my/account')
+        assert_nil browse('/my/account').at_css("a[href='#{path}']")
+      end
+      @browser_modes['SELF_DELETE_MODE'] = 'delete'
+      browse(path, fields, :status => 403)
+      assert User.exists?(user.id)
+      @browser_modes['SELF_DELETE_MODE'] = 'delete+files'
+      browse(path, fields, :status => 302, :location => '/')
+      assert_nil @browser_cookie
+      browse(path, :status => 302, :location => '/login')
+      assert_not User.exists?(user.id)
+      assert_not Token.exists?(:user_id => user.id)
+      assert_not EmailAddress.exists?(:user_id => user.id)
+      assert_equal User.anonymous.id, issue.reload.author_id
+      assert_nil issue.assigned_to_id
+      assert_equal User.anonymous.id, file.reload.author_id
+      assert_equal 'Keep this history', File.binread(stored_path(file))
+    end
+  ensure
+    https!(false)
+    file&.destroy!
+    project&.reload&.destroy!
+    user.destroy! if user && User.exists?(user.id)
+  end
+
   test 'direct browser registration activation and recovery interoperate with Rails tokens without REST' do
     with_browser_user do
       with_settings(:self_registration => '1', :lost_password => '1', :rest_api_enabled => '0',

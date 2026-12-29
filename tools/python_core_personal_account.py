@@ -44,6 +44,7 @@ class BrowserForm:
     workflow_admin: bool = False
     field_admin: bool = False
     factor_management: bool = False
+    self_delete: bool = False
 
 
 def _render(editor, dashboard, messages=(), *, browser=None):
@@ -53,6 +54,8 @@ def _render(editor, dashboard, messages=(), *, browser=None):
         parts.append('<nav><a href="/my/page">My page</a></nav>')
     if browser:
         parts.append('<nav><a href="/">Home</a> <a href="/my/password">Change password</a> ')
+        if browser.self_delete:
+            parts.append('<a href="/my/account/destroy">Delete my account</a> ')
         if browser.factor_management:
             parts.append('<a href="/my/twofa/select_scheme">Two-factor authentication</a> ')
         if browser.field_admin:

@@ -1678,8 +1678,23 @@ invalidate existing interactive logins and recovery tokens, then issue a
 fresh session for this browser. The session limit is ten per user. Shorter
 site limits apply within a maximum 24-hour lifetime and 60-minute idle timeout.
 
+To allow local users to delete their own accounts, set
+`REDMINE_PYTHON_CORE_BROWSER_SELF_DELETE_MODE=delete` and enable the Redmine
+account deletion setting. This does not enable user administration. Choose
+`delete+files` with the bound attachment directory for accounts that authored
+attachments or have file custom fields. Keep the user notification worker
+available for administrator removals. Finish pending project deletions first.
+
+Open **Delete my account** on **My account** to review `/my/account/destroy`.
+The last active administrator cannot leave. Confirm with the current password
+and, if enrolled, a fresh authenticator or backup code. The operation removes
+credentials and memberships, clears assignments and preserves shared history
+under the anonymous account. It is irreversible. Set the mode back to `off`
+(the default) to disable future requests. Restoring deleted data requires a
+consistent database and file backup.
+
 Enable [registration and password recovery](#registration-and-password-recovery) separately.
-Use Rails for external authentication, account deletion, plugin traffic
+Use Rails for external authentication, plugin traffic
 and other session-based pages. Use Rails or the authorized API key flow below
 to edit another user's addresses. The [personal dashboard](#personal-dashboard)
 and [issue pages](#browser-issue-reads) have separate browser settings.
@@ -1830,7 +1845,7 @@ aliases. An empty value restores the defaults. In the CommonMark Wiki editor,
 select text, choose a language and press **Insert code block** to wrap the
 selection in a fence. This also works at an empty cursor position.
 
-See [local browser authentication](#local-browser-authentication) for local login and credential management. Use Rails for account deletion and unsupported preference documents.
+See [local browser authentication](#local-browser-authentication) for local login and credential management. Use Rails for unsupported preference documents.
 
 #### Personal custom fields
 

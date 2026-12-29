@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Administrator user removal and lock-only requests on standalone Redmine snapshots."""
+"""Account removal and lock-only requests on standalone Redmine snapshots."""
 
 from datetime import UTC, datetime
 
@@ -36,13 +36,21 @@ def _lock_request(query, headers, body):
     return True
 
 
-def _can_remove_self(db, uid):
+def can_remove_self(db, user):
     settings = db.execute("SELECT value FROM settings WHERE name='unsubscribe' LIMIT 2").fetchall()
     if settings and (len(settings) != 1 or settings[0][0] != "1"):
         return False
-    return db.execute("""
+    return not user["admin"] or db.execute("""
         SELECT 1 FROM users WHERE type='User' AND admin=TRUE AND status=1 AND id<>? LIMIT 1
-    """, (uid,)).fetchone() is not None
+    """, (user["id"],)).fetchone() is not None
+
+
+def check_removal_storage(db, ids, storage):
+    marks = ",".join("?" for _ in ids)
+    if db.execute(f"SELECT 1 FROM attachments WHERE author_id IN ({marks}) LIMIT 1", ids).fetchone():
+        if storage.root is None:
+            raise ProjectUnavailable
+        storage.check(db)
 
 
 def _memberships(db, uid):
@@ -150,7 +158,7 @@ def delete_user(path, route, method, credential, query, headers, body, language,
         user = db.execute("SELECT id,login,status,admin FROM users WHERE id=? AND type='User'", (uid,)).fetchone()
         if not user:
             raise ProjectNotFound
-        if uid == caller.uid and not _can_remove_self(db, uid):
+        if uid == caller.uid and not can_remove_self(db, user):
             return WriteResponse(422)
         now = datetime.now(UTC)
         if lock:
