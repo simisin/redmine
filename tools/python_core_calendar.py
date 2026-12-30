@@ -11,11 +11,12 @@ from html import escape
 from urllib.parse import urlencode
 
 import python_core_search_filters as search_filters
+from python_core_queries import ISSUE_FILTER
 from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
 from python_core_gantt_query import RANGE_INPUTS, extract_ranges, schedule_controls, with_ranges
 from python_core_issue_columns import _tracker_choices
-from python_core_issue_list import _parameters, _select, filter_controls, list_query, saved_links
+from python_core_issue_list import _parameters, _select, filter_controls, list_query, record_controls, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import BASE, LINKS, _marks, gantt_allowed, read_issues, schedule_allowed
@@ -250,6 +251,7 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
             parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
         trackers, _, _ = _tracker_choices(db, access, pid)
         parts.append(filter_controls(db, params, trackers))
+        parts.append(record_controls(db, access, pid, params))
         parts.append(schedule_controls(ranges))
     parts.append("</div></details>")
     parts.append(_select("month", "Month", {str(m): calendar.month_name[m] for m in range(1, 13)}, str(current.month)))
@@ -307,7 +309,7 @@ def _render(db, access, pid, settings, clauses, args, language, scope, owners, *
 def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
                   query_writes=False, roadmap_enabled=False, actions_enabled=True, session=None):
     extra = ("year", "month", "calendar", *RANGE_INPUTS)
-    params = _parameters(query, extra=extra + ("author_id",) if session else extra, search=session and session.search)
+    params = _parameters(query, dynamic=ISSUE_FILTER, extra=extra + ("author_id",) if session else extra, search=session and session.search)
     if params.pop("calendar", "1") != "1" or params.pop("set_filter", "1") != "1":
         raise InvalidProjectQuery
     if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:

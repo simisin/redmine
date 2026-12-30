@@ -17,7 +17,7 @@ from python_core_locale import anonymous_name, caller_language
 import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
 from python_core_query_defaults import default_issue_query
-from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
+from python_core_queries import CONDITIONS, ISSUE_FILTER, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
     global_permission, project_visibility, resource_snapshot,
@@ -616,7 +616,7 @@ def _issue_settings(db):
 
 
 def _direct_conditions(params, literal_subject):
-    direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
+    direct = {k: v for k, v in params.items() if k in CONDITIONS or ISSUE_FILTER.fullmatch(k)}
     if literal_subject and "subject" in direct:
         # The search box accepts one literal operand, including pipes and leading operators.
         direct["subject"] = ("~", [params["subject"]])
@@ -668,12 +668,19 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
     return params, group, group_field, scope, owners
 
 
+def _issue_parameters(query, allowed, limit):
+    params = query_parameters(query, allowed, extra=ISSUE_FILTER, max_fields=limit + 16)
+    if len(allowed & params.keys()) > limit or len(params.keys() - allowed) > 16:
+        raise InvalidProjectQuery
+    return params
+
+
 def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search):
     """Reapply a browser list in the detail snapshot, including the lookahead row."""
     key = str(project_id) if project_id else None
     if project_scope(db, key, access) != project_id:
         raise ProjectUnavailable
-    params = query_parameters(query, PARAMS | CONDITIONS | {"category_id"}, extra=CUSTOM_FIELD, max_fields=10)
+    params = _issue_parameters(query, PARAMS | CONDITIONS | {"category_id"}, 10)
     visible, args = access.visible()
     clauses = [visible]
     params, group, field, _, _ = _collection_scope(
@@ -699,7 +706,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     fields = 10 if render_calendar or listing else 8
     if session and (gantt or render_calendar):
         fields = 11
-    params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD, max_fields=fields)
+    params = query_parameters(query, allowed) if detail else _issue_parameters(query, allowed, fields)
     direct = _direct_conditions(params, listing or render_calendar)
     requested = issue_includes(params.pop("include", ""), bool(detail))
     if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":

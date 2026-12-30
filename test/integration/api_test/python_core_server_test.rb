@@ -547,6 +547,41 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser linked version filters round trip through Rails time queries' do
+    with_time_browser do |user, project|
+      @browser_queries = true
+      @browser_time = 'read'
+      field = TimeEntryCustomField.create!(:name => 'Billing release', :field_format => 'version', :is_filter => true)
+      site = VersionCustomField.generate!(:field_format => 'string', :is_filter => true)
+      release = Version.generate!(:project => project, :effective_date => '2026-01-02',
+                                  :custom_field_values => {site.id.to_s => 'London'})
+      issue = Issue.generate!(:project => project, :tracker_id => 1)
+      entry = TimeEntry.generate!(:issue => issue, :user => user)
+      entry.custom_field_values = {field.id.to_s => release.id.to_s}
+      entry.save!
+      TimeEntry.generate!(:issue => issue, :user => user)
+      key = "cf_#{field.id}"
+      attribute = "#{key}.cf_#{site.id}"
+      attrs = {'query[name]' => 'Billing dates', attribute => '~ond', "#{key}.status" => 'open',
+               "#{key}.due_date" => '2026-01-02'}
+      fields = browser_fields('/queries/new?type=TimeEntryQuery', '/queries')
+      browse('/queries', fields.merge(attrs), :status => 302)
+      saved = TimeEntryQuery.find_by!(:user => user, :name => 'Billing dates')
+      User.current = user
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal [entry.id], saved.results_scope.map(&:id)
+      listing = browse("/time_entries?query_id=#{saved.id}")
+      assert_equal ["time-entry-#{entry.id}"], listing.css('tr.time-entry').pluck('id')
+      edit = browse("/queries/#{saved.id}/edit")
+      assert_equal '~ond', edit.at_css("input[name='#{attribute}']")['value']
+    ensure
+      User.current = nil
+      saved&.destroy!
+      field&.destroy!
+      site&.destroy!
+    end
+  end
+
   test 'direct browser time custom filters share Rails queries and scope all exports' do
     with_time_browser do |user, project|
       @browser_queries = true

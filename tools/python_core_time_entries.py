@@ -206,7 +206,7 @@ def _apply_filters(db, filters, project_id, clauses, args, access, time_only):
         clauses.extend(("t.project_id=i.project_id", visibility[0]))
         args.extend(visibility[1])
     if dynamic:
-        custom.apply(db, access, custom.available(db, access, project_id), dynamic, clauses, args)
+        custom.apply(db, access, custom.available(db, access, project_id, dynamic), dynamic, clauses, args)
     for field, expression in filters.items():
         clauses.append(_condition(field, *expression, args, access.uid, visibility))
 

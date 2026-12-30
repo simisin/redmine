@@ -5,6 +5,7 @@ import hashlib
 import json
 
 import python_core_project_filters as project_filters
+import python_core_time_filters as custom
 from python_core_gantt_query import RANGES, restore_range, saved_display, schedule_filters
 from python_core_issue_columns import _preferences
 from python_core_issue_includes import _rows
@@ -55,7 +56,7 @@ def current(db, access, raw_id, *, issues, times):
     return row, roles, revision, share
 
 
-def read_definition(row, *, schedule=None, browser=False, search=False):
+def read_definition(db, access, row, *, schedule=None, browser=False, search=False):
     """Return None when the form cannot represent the complete saved definition."""
     try:
         params = {"status_id": "*", "group_by": row["group_by"] or ""}
@@ -66,7 +67,15 @@ def read_definition(row, *, schedule=None, browser=False, search=False):
             project_filters.restore(filters, params, row["project_id"])
         if search:
             restore_search(filters, params, row["project_id"])
+        dynamic = custom.names(filters)
+        fields = custom.available(db, access, row["project_id"], dynamic, issue=True) if dynamic else {}
         for name, (operator, values) in filters.items():
+            if name in dynamic:
+                raw = ("" if operator == "=" else operator) + "|".join(values)
+                if not raw or custom.expression(fields, name, raw) != (operator, values):
+                    return None
+                params[name] = raw
+                continue
             if schedule and name in RANGES:
                 restore_range(params, name, operator, values)
                 continue
@@ -97,7 +106,7 @@ def read_definition(row, *, schedule=None, browser=False, search=False):
         return None
 
 
-def definition(params, selected, *, use_defaults, schedule=None, projects):
+def definition(params, selected, *, use_defaults, schedule=None, projects, dynamic):
     """Write only fixed keys and quoted scalar values read by Rails and the Python reader."""
     status = params.get("status_id", "open")
     operator = {"open": "o", "closed": "c", "*": "*"}.get(status, "=")
@@ -109,6 +118,7 @@ def definition(params, selected, *, use_defaults, schedule=None, projects):
     filters.update(search_condition(params))
     conditions = {key: (op, [value]) for key, (op, value) in filters.items()}
     conditions.update(projects)
+    conditions.update(dynamic)
     if schedule:
         conditions.update(schedule_filters(params))
     text = "---\n"

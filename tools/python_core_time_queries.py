@@ -42,7 +42,7 @@ def read_definition(db, access, row, *, browser):
         if browser:
             project_filters.restore(filters, params, row["project_id"])
         dynamic = custom.names(filters)
-        fields = custom.available(db, access, row["project_id"]) if dynamic else {}
+        fields = custom.available(db, access, row["project_id"], dynamic) if dynamic else {}
         for key, (operator, values) in filters.items():
             if key in dynamic:
                 raw = ("" if operator == "=" else operator) + "|".join(values)
@@ -101,16 +101,7 @@ def _filters(db, access, params, pid, fields):
         for key, (op, values) in filters.items():
             if key != "subproject_id":
                 _condition(key, op, values, [], access.uid)
-        dynamic = {}
-        for key in sorted(custom.names(params)):
-            raw = params[key]
-            if raw:
-                if len(raw) > 256 or not raw.isprintable():
-                    raise InvalidProjectQuery
-                dynamic[key] = custom.expression(fields, key, raw)
-        if dynamic:
-            custom.apply(db, access, fields, dynamic, [], [])
-            filters.update(dynamic)
+        filters.update(custom.form_filters(db, access, fields, params))
     except (ValueError, OverflowError) as error:
         raise InvalidProjectQuery from error
     return filters
@@ -144,7 +135,7 @@ def options(db, access, pid, params, *, projects):
         raise InvalidProjectQuery
     order = params.get("sort", DEFAULT_SORT)
     _order(order, group, {})
-    fields = custom.available(db, access, pid)
+    fields = custom.available(db, access, pid, params)
     filters = _filters(db, access, params, pid, fields)
     if projects is not None:
         filters.update(projects)

@@ -20,6 +20,7 @@ from python_trackers_route import _id
 
 QUERY_PATH = re.compile(r"/queries\.(json|xml)")
 CUSTOM_FIELD = re.compile(r"cf_([1-9][0-9]{0,17})")
+ISSUE_FILTER = re.compile(r"cf_[1-9][0-9]{0,17}(?:\.(?:status|due_date|cf_[1-9][0-9]{0,17}))?")
 ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "watcher_id", "is_private"}
 CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()
 
@@ -83,7 +84,7 @@ def _scalar(raw: str) -> str:
     raise ValueError("Unsupported saved filter scalar")
 
 
-TIME_CUSTOM_FIELD = re.compile(r"(?:(?:issue|project|user)\.)?cf_[1-9][0-9]{0,17}")
+TIME_CUSTOM_FIELD = re.compile(ISSUE_FILTER.pattern + r"|(?:issue|project|user)\.cf_[1-9][0-9]{0,17}")
 ISSUE_TIME_FILTERS = frozenset({
     "issue.fixed_version_id", "issue.status_id", "issue.tracker_id",
     "issue.category_id", "issue.parent_id", "issue.subject",
@@ -101,7 +102,8 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
         field = line.removesuffix(":")
         related = time_entries and (field in ("user.group", "user.role", "project.status")
                                     or field in ISSUE_TIME_FILTERS or TIME_CUSTOM_FIELD.fullmatch(field))
-        if line != field + ":" or field in filters or not (related or re.fullmatch(r"[a-z_][a-z0-9_]*", field)):
+        valid = related or ISSUE_FILTER.fullmatch(field) or re.fullmatch(r"[a-z_][a-z0-9_]*", field)
+        if line != field + ":" or field in filters or not valid:
             raise ValueError("Malformed or duplicate saved filter")
         line = next(lines, None)
         operator, values = None, None
@@ -145,7 +147,7 @@ def _filters(filters: dict) -> tuple[dict[str, str], dict[str, tuple[str, list[s
     result = {}
     conditions = {}
     for field, (operator, values) in filters.items():
-        is_custom = CUSTOM_FIELD.fullmatch(field) is not None
+        is_custom = ISSUE_FILTER.fullmatch(field) is not None
         if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
             raise ValueError("Too many custom filters")
         if is_custom or field in CONDITIONS or field == "any_searchable":
@@ -270,7 +272,7 @@ def custom_expression(kind, raw):
     return text_expression(raw, kind) if kind in ("string", "text") else short_filter(kind, raw)
 
 
-def custom_condition(field, expression, args, today):
+def custom_condition(field, expression, args, today, *, column="v.value"):
     kind = field["field_format"]
     if field["is_filter"] != 1 or kind not in ("list", "string", "text", "bool", "int", "float", "date"):
         raise ValueError("Unsupported custom field filter")
@@ -281,13 +283,13 @@ def custom_condition(field, expression, args, today):
         raise ValueError("Invalid custom field value count")
     args.append(field["id"])
     if kind in ("string", "text") and operator in MATCH:
-        condition = text_match("v.value", operator, values, args)
+        condition = text_match(column, operator, values, args)
         if operator == "!~":
-            condition += " OR v.value IS NULL"
+            condition += f" OR {column} IS NULL"
     elif kind in ("int", "float", "date") or operator in ("*", "!*"):
-        condition = range_condition(kind, "v.value", operator, values, args, today, custom=True)
+        condition = range_condition(kind, column, operator, values, args, today, custom=True)
     elif operator in ("=", "!") and all(values):
-        condition = "v.value IN (" + ",".join("?" for _ in values) + ")"
+        condition = column + " IN (" + ",".join("?" for _ in values) + ")"
         args.extend(values)
     else:
         raise ValueError("Unsupported custom field comparison")
@@ -298,8 +300,13 @@ def custom_condition(field, expression, args, today):
 
 def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, access,
                      clauses: list, args: list, *, projects=None) -> None:
+    from python_core_time_filters import issue_references
+
     today = date.today()
+    linked = issue_references(db, access, project_id, conditions, clauses, args)
     for name, expression in conditions.items():
+        if name in linked:
+            continue
         if name == "any_searchable":
             scope = None
             if not project_id and projects and "project_id" in projects:
