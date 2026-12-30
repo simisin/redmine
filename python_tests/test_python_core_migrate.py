@@ -45,7 +45,7 @@ class DataCopyTest(unittest.TestCase):
                 CREATE TABLE schema_migrations(version TEXT PRIMARY KEY);
                 CREATE TABLE settings(name TEXT, value TEXT);
                 CREATE TABLE users(id INTEGER PRIMARY KEY, login TEXT UNIQUE);
-                CREATE TABLE tokens(id INTEGER PRIMARY KEY AUTOINCREMENT, secret TEXT NOT NULL);
+                CREATE TABLE tokens(id INTEGER PRIMARY KEY AUTOINCREMENT, secret TEXT NOT NULL, action TEXT);
                 CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
                 CREATE TABLE issues(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id));
                 CREATE TABLE versions(id INTEGER PRIMARY KEY);
@@ -258,3 +258,133 @@ class DataCopyTest(unittest.TestCase):
                     self.run_copy(verify=True)
                 path.write_bytes(before)
         self.assertTrue(self.run_copy(verify=True))
+
+    def export(self, *, verify=False):
+        return migration.migrate(self.dest, self.output / "files", self.root / "rails",
+                                 rails_template=self.src, verify=verify)
+
+    def test_return_with_all_queues_preserves_updates_and_round_trips(self):
+        original = self.src.read_bytes()
+        self.run_copy()
+        with closing(sqlite3.connect(self.dest)) as db, db:
+            for initialize in migration.QUEUE_GROUPS:
+                initialize(db)
+            db.executescript("""
+                UPDATE users SET login='changed';
+                INSERT INTO python_attachment_removals VALUES(1,'','file','x',0,0,0,0);
+                DELETE FROM python_attachment_removals;
+                INSERT INTO tokens(secret,action) VALUES('rotated','api');
+                INSERT INTO journals VALUES(2,'New note');
+                INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,
+                    payload,state,finished_at) VALUES(1,1,1,x'00','update',x'01','sent',CURRENT_TIMESTAMP);
+                INSERT INTO python_file_notifications(project_id,author_id,attachments,user_id,address_id,
+                    address,message_id,state) VALUES(1,1,'[]',1,1,'nobody@example.invalid','one','skipped');
+            """)
+        source = self.dest.read_bytes()
+        data = self.export()
+        self.assertEqual("rails", data["format"])
+        self.assertEqual(data, self.export(verify=True))
+        self.assertEqual((2, 1, 0), (data["attachments"], data["files"], data["upgraded"]))
+        returned = self.root / "rails"
+        self.assertFalse((returned / "files" / storage.MARKER).exists())
+        db_path = returned / migration.DATABASE
+        with migration._offline(db_path) as db:
+            self.assertEqual([("changed",)], db.execute("SELECT login FROM users").fetchall())
+            self.assertEqual(("New note",), db.execute("SELECT notes FROM journals WHERE id=2").fetchone())
+            self.assertEqual([("tokens", 3)], db.execute("SELECT name,seq FROM sqlite_sequence").fetchall())
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'python_*'").fetchone())
+        self.assertEqual(self.src.read_bytes(), original)
+        self.assertEqual(self.dest.read_bytes(), source)
+        again = self.root / "again"
+        copied = migration.migrate(db_path, returned / "files", again)
+        self.assertEqual(copied, migration.migrate(db_path, returned / "files", again, verify=True))
+        self.assertEqual(data["rows"], copied["rows"])
+        self.assertEqual(self.payload, (again / "files/2026/12" / self.name).read_bytes())
+
+    def test_export_blocks_unresolved_work_and_unrecognized_schema(self):
+        self.run_copy()
+        with closing(sqlite3.connect(self.dest)) as db, db:
+            for initialize in migration.QUEUE_GROUPS:
+                initialize(db)
+        before = self.dest.read_bytes()
+        for sql in (
+            "INSERT INTO tokens(secret,action) VALUES('temporary','python_twofa')",
+            "INSERT INTO python_attachment_removals VALUES(1,'','file','x',0,0,0,0)",
+            "INSERT INTO python_project_deletions VALUES(1,1,1,0,'[]','now',NULL,NULL,NULL,NULL,NULL)",
+            "INSERT INTO python_issue_notifications VALUES(1,1,'t',1,1,1,'a','m','sending','now',NULL)",
+            "INSERT INTO python_webhook_deliveries VALUES(1,1,1,1,x'00','u',x'00','uncertain','now',NULL,NULL,NULL)",
+            "INSERT INTO python_forum_notifications VALUES(1,1,1,1,1,1,'t',1,1,'a','m','failed','now',NULL)",
+            "UPDATE python_attachment_storage SET inode=0",
+            "DROP TABLE python_issue_updates", "DROP TRIGGER protect", "CREATE TABLE python_other(id)",
+            "ALTER TABLE python_user_notifications ADD COLUMN other TEXT",
+            "CREATE INDEX unexpected ON python_attachment_storage(root)",
+            "CREATE TRIGGER unexpected AFTER DELETE ON python_file_notifications BEGIN SELECT 1; END",
+            "INSERT INTO settings VALUES('plugin_example','on')",
+            f"UPDATE attachments SET digest='{self.md5}'",
+        ):
+            with self.subTest(sql=sql):
+                self.sql(sql, target=True)
+                with self.assertRaises(ValueError):
+                    self.export()
+                self.assertFalse((self.root / "rails").exists())
+                self.dest.write_bytes(before)
+        self.assertTrue(self.export())
+
+    def test_export_refuses_unreferenced_trial_payloads_without_losing_them(self):
+        self.run_copy()
+        extra = self.output / "files" / "unexpected"
+        extra.write_bytes(self.payload)
+        with self.assertRaises(migration.CopyError):
+            self.export()
+        self.assertEqual(self.payload, extra.read_bytes())
+        self.assertFalse((self.root / "rails").exists())
+        extra.unlink()
+        self.export()
+        extra.write_bytes(self.payload)
+        with self.assertRaises(migration.CopyError):
+            self.export(verify=True)
+
+    def test_return_reverification_detects_schema_file_and_record_changes(self):
+        self.run_copy()
+        self.export()
+        returned = self.root / "rails"
+        marker = returned / "files" / storage.MARKER
+        marker.write_bytes(b"not for Rails")
+        with self.assertRaises(ValueError):
+            self.export(verify=True)
+        marker.unlink()
+        for path in (returned / "files/2026/12" / self.name, self.output / "files" / storage.MARKER,
+                     returned / migration.READY):
+            data = path.read_bytes()
+            path.write_bytes(b"x" * len(data))
+            with self.assertRaises(ValueError):
+                self.export(verify=True)
+            path.write_bytes(data)
+        with closing(sqlite3.connect(returned / migration.DATABASE)) as db, db:
+            db.execute("UPDATE projects_trackers SET rowid=7 WHERE rowid=8")
+        with self.assertRaises(ValueError):
+            self.export(verify=True)
+        with self.assertRaises(FileExistsError):
+            self.export()
+
+    def test_return_cli_requires_template_and_refuses_incompatible_paths(self):
+        self.run_copy()
+        returned = self.root / "rails"
+
+        def run(action, *args):
+            return subprocess.run([sys.executable, "-B", migration.__file__, action, self.dest,
+                                   self.output / "files", returned, *args], capture_output=True, timeout=30)
+
+        for args in (("export-rails",), ("copy", "--template", self.src),
+                     ("export-rails", "--template", self.dest)):
+            self.assertNotEqual(0, run(*args).returncode)
+            self.assertFalse(returned.exists())
+        self.sql("DROP INDEX project_ref")
+        self.assertNotEqual(0, run("export-rails", "--template", self.src).returncode)
+        self.sql("CREATE INDEX project_ref ON issues(project_id) WHERE project_id IS NOT NULL")
+        created = run("export-rails", "--template", self.src)
+        checked = run("verify-rails", "--template", self.src)
+        for result in (created, checked):
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertNotIn(b"never-emit-this", result.stdout + result.stderr)
+        self.assertEqual(created.stdout, checked.stdout)

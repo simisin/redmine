@@ -17,6 +17,7 @@ from python_core_project_tree import ProjectTree, permitted
 from python_core_projects import ProjectUnavailable
 from python_core_server import MAX_VALUE, Writer
 from python_core_storage import FileChanges
+from python_core_queue_schema import create_project_jobs
 from python_project_route import _sqlite_file
 
 
@@ -32,23 +33,7 @@ def initialize(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_project_deletions(
-                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-                as_admin INTEGER NOT NULL, tree_json TEXT NOT NULL, created_on TEXT NOT NULL,
-                completed_on TEXT, outcome TEXT)
-        """)
-
-        columns = {row[1] for row in db.execute("PRAGMA table_info(python_project_deletions)")}
-        for column in ("content_digest", "remote_ip", "batch_id"):
-            if column not in columns:
-                db.execute(f"ALTER TABLE python_project_deletions ADD COLUMN {column} TEXT")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_project_notifications(
-                id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, address_id INTEGER NOT NULL,
-                address TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE,
-                state TEXT NOT NULL DEFAULT 'pending', sent_on TEXT, UNIQUE(job_id,address_id))
-        """)
+        create_project_jobs(db)
         db.commit()
 
 

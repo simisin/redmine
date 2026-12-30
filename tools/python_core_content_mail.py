@@ -21,6 +21,7 @@ from python_core_notifications import (
 )
 from python_core_project_mail import mail_settings, set_sender
 from python_core_projects import assignees
+from python_core_queue_schema import create_content_mail
 from python_project_route import _sqlite_file
 
 
@@ -29,25 +30,7 @@ def initialize(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_content_notifications(
-                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, author_id INTEGER NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('news','documents','attachments')),
-                record_id INTEGER NOT NULL, record_stamp TEXT NOT NULL, attachments TEXT,
-                user_id INTEGER NOT NULL, address_id INTEGER NOT NULL, address TEXT NOT NULL,
-                message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
-        """)
-        # Upgrade earlier queues in place without losing existing claims or pending mail.
-        columns = {row[1] for row in db.execute("PRAGMA table_info(python_content_notifications)")}
-        if "comment_id" not in columns:
-            db.execute("ALTER TABLE python_content_notifications ADD COLUMN comment_id INTEGER")
-        if "comment_stamp" not in columns:
-            db.execute("ALTER TABLE python_content_notifications ADD COLUMN comment_stamp TEXT")
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_content_notifications_pending ON python_content_notifications(id)
-            WHERE state='pending'
-        """)
+        create_content_mail(db)
         db.commit()
 
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Copy and verify a stopped, private Rails SQLite backup for the standalone core."""
+"""Copy and verify a stopped SQLite database between Rails and the standalone core."""
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ import re
 import sqlite3
 import stat
 import sys
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import python_core_storage as storage
 from python_catalog import _plugin_guard
+from python_core_queue_schema import QUEUE_GROUPS
 from python_project_route import _sqlite_file
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "db" / "migrate"
@@ -106,8 +107,8 @@ def _catalog(db):
     return set(db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema"))
 
 
-def _baseline(db):
-    tables = {name for kind, name, _, _ in _catalog(db) if kind == "table"}
+def _baseline(db, runtime=frozenset()):
+    tables = {name for kind, name, _, _ in _catalog(db) if kind == "table"} - runtime
     _require(REQUIRED <= tables and not any(name.lower().startswith("python_") for name in tables),
              "Expected a Rails database without standalone runtime tables.")
     _plugin_guard(db)
@@ -145,26 +146,40 @@ def _same(before, after):
     return type(before) is type(after) and (before.hex() == after.hex() if isinstance(before, float) else before == after)
 
 
+def _check_properties(source, target):
+    for pragma in ("user_version", "application_id", "encoding"):
+        _require(source.execute(f"PRAGMA {pragma}").fetchone() == target.execute(f"PRAGMA {pragma}").fetchone(),
+                 "Database properties differ.")
+
+
 def _compare(source, target, tables):
     with closing(sqlite3.connect(":memory:")) as schema:
         storage._create_schema(schema)
         expected = _catalog(source) | _catalog(schema)
     _require(_catalog(target) == expected, "Database schema differs.")
-    for pragma in ("user_version", "application_id", "encoding"):
-        _require(source.execute(f"PRAGMA {pragma}").fetchone() == target.execute(f"PRAGMA {pragma}").fetchone(),
-                 "Database properties differ.")
+    _check_properties(source, target)
     _require(target.execute("SELECT count(*) FROM python_attachment_storage").fetchone() == (1,)
              and not target.execute("SELECT 1 FROM python_attachment_removals LIMIT 1").fetchone()
              and not target.execute("SELECT 1 FROM python_file_notifications LIMIT 1").fetchone(),
              "The new storage binding or queues have changed.")
+    return _compare_rows(source, target, tables)
+
+
+def _compare_rows(source, target, tables, *, exporting=False):
     total = 0
     for name in sorted(tables):
         columns, order = _columns(source, name)
         # File verification below checks every source and target digest against actual bytes.
-        if name == "attachments":
+        if name == "attachments" and not exporting:
             columns.remove("digest")
-        query = f"SELECT {','.join(map(_quote, columns))} FROM {_quote(name)} ORDER BY {order}"
-        for a, b in zip(source.execute(query), target.execute(query), strict=True):
+        query = f"SELECT {','.join(map(_quote, columns))} FROM {_quote(name)}"
+        condition = ""
+        if exporting and name == "sqlite_sequence":
+            # Dropping the AUTOINCREMENT removal queue also removes its counter.
+            condition = " WHERE name IS NOT 'python_attachment_removals'"
+        before = source.execute(f"{query}{condition} ORDER BY {order}")
+        after = target.execute(f"{query} ORDER BY {order}")
+        for a, b in zip(before, after, strict=True):
             _require(all(_same(x, y) for x, y in zip(a, b, strict=True)), "A stored row differs.")
             total += 1
     return total
@@ -206,7 +221,7 @@ def _file(source, destination, directory, name, size, created):
     return digests
 
 
-def _attachments(source, target, files, copied, *, created):
+def _attachments(source, target, files, copied, *, created, allow_legacy=True):
     original = files, _private(files)
     destination = copied, _private(copied)
     previous = None
@@ -227,6 +242,7 @@ def _attachments(source, target, files, copied, *, created):
         _require(file_size == size and digest in (sha, md5), "Attachment size or digest differs.")
         stats["attachments"] += 1
         if digest == md5:
+            _require(allow_legacy, "Expected SHA-256 in standalone storage.")
             stats["upgraded"] += 1
             if created:
                 target.execute("UPDATE attachments SET digest=? WHERE id=?", (sha, uid))
@@ -236,14 +252,14 @@ def _attachments(source, target, files, copied, *, created):
     return stats
 
 
-def _check_files(root, count):
+def _check_files(root, count, *, bound=True):
     found = 0
     # Reject extra payloads as well as missing references. The marker is checked by the storage layer.
     for directory, subdirs, files in os.walk(root, onerror=_walk_error):
         for name in subdirs:
             _private(Path(directory) / name)
         for name in files:
-            if directory == str(root) and name == storage.MARKER:
+            if bound and directory == str(root) and name == storage.MARKER:
                 continue
             storage._identity((Path(directory) / name).lstat())
             found += 1
@@ -252,6 +268,53 @@ def _check_files(root, count):
 
 def _walk_error(error):
     raise error
+
+
+def _export_schema(source, template):
+    """Only remove known runtime tables from a copy of a matching Rails schema."""
+    _baseline(template)
+    _check_properties(source, template)
+    current = _catalog(source)
+    expected = _catalog(template)
+    with closing(sqlite3.connect(":memory:")) as schema:
+        storage._create_schema(schema)
+        expected.update(_catalog(schema))
+        for create in QUEUE_GROUPS:
+            before = _catalog(schema)
+            create(schema)
+            group = _catalog(schema) - before
+            if group & current:
+                expected.update(group)
+    _require(current == expected, "Standalone schema does not match the Rails template and queue definitions.")
+    runtime = {name for kind, name, _, _ in current if kind == "table" and name.startswith("python_")}
+    _require(not source.execute("SELECT 1 FROM python_attachment_removals LIMIT 1").fetchone(),
+             "Finish attachment cleanup first.")
+    for table in runtime - {"python_attachment_removals", "python_attachment_storage"}:
+        if table == "python_project_deletions":
+            invalid = """completed_on IS NULL OR outcome IS NULL OR outcome NOT IN
+                ('mail_destroy_project_successful','mail_destroy_project_with_subprojects_successful')"""
+        elif table == "python_webhook_deliveries":
+            invalid = "state NOT IN ('sent','skipped') OR finished_at IS NULL"
+        else:
+            invalid = "state NOT IN ('sent','skipped') OR (state='sent' AND sent_on IS NULL)"
+        _require(not source.execute(f"SELECT 1 FROM {_quote(table)} WHERE {invalid} LIMIT 1").fetchone(),
+                 "Resolve outstanding or unsuccessful standalone jobs before export.")
+    _require(not source.execute("SELECT 1 FROM tokens WHERE action GLOB 'python_*' LIMIT 1").fetchone(),
+             "Resolve standalone authentication challenges before export.")
+    return runtime
+
+
+def _verify_export(source, files, output, tables, migrations, template):
+    copied = output / "files"
+    with _offline(output / DATABASE) as target:
+        _require(_catalog(target) == _catalog(template), "Exported Rails schema differs.")
+        _check_properties(source, target)
+        _require(_baseline(target) == (tables, migrations), "Exported Rails tables differ.")
+        rows = _compare_rows(source, target, tables, exporting=True)
+        stats = _attachments(source, target, files, copied, created=None, allow_legacy=False)
+        _check_files(files, stats["files"])
+        _check_files(copied, stats["files"], bound=False)
+    return dict(format="rails", tables=len(tables), rows=rows, migrations=migrations, **stats)
 
 
 def _verify(source, files, output, tables, migrations):
@@ -265,7 +328,7 @@ def _verify(source, files, output, tables, migrations):
     return dict(tables=len(tables), rows=rows, migrations=migrations, **stats)
 
 
-def _copy(source, files, output, created):
+def _copy(source, files, output, created, runtime=frozenset()):
     path, copied = output / DATABASE, output / "files"
     created.mkdir(copied)
     path.touch(mode=0o600, exist_ok=False)
@@ -275,13 +338,20 @@ def _copy(source, files, output, created):
         source.backup(target)
         _require(target.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",), "Cannot close the copied WAL.")
         with target:
-            _attachments(source, target, files, copied, created=created)
+            if runtime:
+                target.execute("PRAGMA secure_delete=ON")
+                target.execute("BEGIN IMMEDIATE")
+                for table in sorted(runtime):
+                    target.execute(f"DROP TABLE {_quote(table)}")
+            _attachments(source, target, files, copied, created=created, allow_legacy=not runtime)
+    if runtime:
+        return
     storage.initialize(path, copied)
     binding = copied / storage.MARKER
     created.track(binding, binding.lstat())
 
 
-def migrate(database, files, output, *, verify=False):
+def migrate(database, files, output, *, verify=False, rails_template=None):
     _private(files)
     _private(output.parent)
     _require(not database.is_relative_to(files) and not output.is_relative_to(files)
@@ -289,17 +359,29 @@ def migrate(database, files, output, *, verify=False):
              "Keep source database, files and output separate.")
     created = _Created()
     try:
-        with _offline(database) as source:
-            tables, migrations = _baseline(source)
+        with ExitStack() as stack:
+            source = stack.enter_context(_offline(database))
+            runtime = frozenset()
+            if rails_template is not None:
+                _require(rails_template != database and not rails_template.is_relative_to(output)
+                         and not rails_template.is_relative_to(files), "Keep the Rails template separate.")
+                template = stack.enter_context(_offline(rails_template))
+                runtime = _export_schema(source, template)
+                storage._check_binding(source, database, files)
+            tables, migrations = _baseline(source, runtime)
             if verify:
                 _private(output)
                 _require(_private(files) != _private(output / "files"), "Use a separate storage copy.")
             else:
                 created.mkdir(output)
-                _copy(source, files, output, created)
+                _copy(source, files, output, created, runtime)
             expected = {DATABASE, "files", READY} if verify else {DATABASE, "files"}
             _require({p.name for p in output.iterdir()} == expected, "Unexpected output directory contents.")
-            stats = _verify(source, files, output, tables, migrations)
+            if runtime:
+                stats = _verify_export(source, files, output, tables, migrations, template)
+                storage._check_binding(source, database, files)
+            else:
+                stats = _verify(source, files, output, tables, migrations)
         marker = output / READY
         record = (json.dumps(stats, sort_keys=True) + "\n").encode()
         if verify:
@@ -321,13 +403,17 @@ def migrate(database, files, output, *, verify=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("copy", "verify"))
+    parser.add_argument("operation", choices=("copy", "verify", "export-rails", "verify-rails"))
     parser.add_argument("database", type=Path)
     parser.add_argument("files", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--template", type=Path, help="Matching offline Rails SQLite schema reference")
     args = parser.parse_args()
+    if args.operation.endswith("-rails") != (args.template is not None):
+        parser.error("Use --template only and always with export-rails or verify-rails.")
     try:
-        result = migrate(args.database, args.files, args.output, verify=args.operation == "verify")
+        result = migrate(args.database, args.files, args.output, verify=args.operation.startswith("verify"),
+                         rails_template=args.template)
     except CopyError as exc:
         print(str(exc), file=sys.stderr)
         return 1

@@ -53,6 +53,51 @@ and resume from the unchanged Rails backup. Reconcile any trial writes
 separately. Use the separate importer below for PostgreSQL and MySQL.
 Plugin compatibility requires independent verification.
 
+## Return a standalone SQLite trial to Rails
+
+Use this procedure to retain Python changes on a **new disposable SQLite
+copy**. Keep the original Rails backup and the complete Python trial,
+including queue history and private files. Stop both applications and all
+workers. Do not merge independent edits or run this against a live database.
+
+1. Use the unchanged Rails SQLite backup that seeded the trial as
+   `$TEMPLATE`. It must have the same migrated schema, indexes, triggers,
+   database properties and no standalone tables. The command uses its
+   schema for comparison. All exported rows come from the trial.
+2. Finish attachment cleanup, project deletions, mail and webhooks before
+   stopping workers. Investigate failed, uncertain and in-flight work.
+   Complete or expire outstanding Python authentication challenges. Never
+   edit queue states to force an export. Stop writers and checkpoint SQLite.
+3. Keep the private paths and ownership described above. Use the trial's
+   bound database and attachment directory at their original paths.
+   Choose a new output directory outside the source trees and web root.
+
+```sh
+umask 077
+for action in export-rails verify-rails
+do
+  python3 tools/python_core_migrate.py "$action" \
+    "$TRIAL/redmine.sqlite3" "$TRIAL/files" "$RETURN" \
+    --template "$TEMPLATE" || exit 1
+done
+```
+
+Both passes check the retained schema, typed rows, row IDs, sequence
+counters, integrity, foreign keys and every referenced file against its
+SHA-256 digest. The export omits the Python storage marker and known
+standalone tables including completed queue records. The Python source
+retains these records. Unexpected schema objects or unsupported queue
+definitions stop the export. Investigate any unreferenced files in the
+trial store before retrying. A rejected export must not be used.
+
+Keep the verified `$RETURN/redmine.sqlite3`, `$RETURN/files` and `READY`
+together. Test another copy in isolated Rails with delivery disabled.
+Check authentication, permissions, edited issues, history and downloads
+before switching writers. The verification compares snapshots and must
+run before opening the export for writes. To abandon the return, keep
+Rails stopped and resume the unchanged Python trial. Server database
+restoration and plugin data require separate procedures.
+
 ## Import PostgreSQL and MySQL backups
 
 Use `tools/python_core_import.py` to convert a **trusted offline restore**
@@ -131,7 +176,10 @@ ending in `_test` on each server with socket authentication. Use the matching
 test configuration and an isolated SQLite template. This test loads fixtures,
 replaces test attachment records with a generated binary attachment, imports
 the committed rows, downloads the file with an API key and checks that
-verification detects the resulting write. Run this test alone.
+verification detects the resulting write. It also returns the changed
+trial to a separate Rails SQLite copy using the same template and checks
+the file bytes, issue fields and sequence counter there. It leaves both
+server engines outside the return path. Run this test alone.
 
 ```sh
 REDMINE_IMPORT_TEST_READER="$READER" \
