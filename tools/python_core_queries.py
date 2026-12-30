@@ -83,6 +83,7 @@ def _scalar(raw: str) -> str:
     raise ValueError("Unsupported saved filter scalar")
 
 
+TIME_CUSTOM_FIELD = re.compile(r"(?:(?:issue|project|user)\.)?cf_[1-9][0-9]{0,17}")
 ISSUE_TIME_FILTERS = frozenset({
     "issue.fixed_version_id", "issue.status_id", "issue.tracker_id",
     "issue.category_id", "issue.parent_id", "issue.subject",
@@ -98,7 +99,8 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
     line = next(lines, None)
     while line is not None:
         field = line.removesuffix(":")
-        related = time_entries and (field in ("user.group", "user.role") or field in ISSUE_TIME_FILTERS)
+        related = time_entries and (field in ("user.group", "user.role", "project.status")
+                                    or field in ISSUE_TIME_FILTERS or TIME_CUSTOM_FIELD.fullmatch(field))
         if line != field + ":" or field in filters or not (related or re.fullmatch(r"[a-z_][a-z0-9_]*", field)):
             raise ValueError("Malformed or duplicate saved filter")
         line = next(lines, None)
@@ -264,12 +266,16 @@ GROUP_VALUE = """COALESCE((SELECT v.value FROM custom_values v WHERE v.customize
     AND v.customized_id=i.id AND v.custom_field_id=? ORDER BY v.id DESC LIMIT 1), '')"""
 
 
+def custom_expression(kind, raw):
+    return text_expression(raw, kind) if kind in ("string", "text") else short_filter(kind, raw)
+
+
 def custom_condition(field, expression, args, today):
     kind = field["field_format"]
     if field["is_filter"] != 1 or kind not in ("list", "string", "text", "bool", "int", "float", "date"):
         raise ValueError("Unsupported custom field filter")
     if isinstance(expression, str):
-        expression = text_expression(expression, kind) if kind in ("string", "text") else short_filter(kind, expression)
+        expression = custom_expression(kind, expression)
     operator, values = expression
     if not 1 <= len(values) <= 100:
         raise ValueError("Invalid custom field value count")

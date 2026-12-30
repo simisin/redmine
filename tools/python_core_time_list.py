@@ -6,7 +6,9 @@ from datetime import date
 from functools import partial
 from urllib.parse import urlencode
 
+import python_core_time_filters as custom
 from python_core_issue_list import _parameters
+from python_core_queries import TIME_CUSTOM_FIELD
 from python_core_locale import anonymous_locale, caller_language, label
 from python_core_projects import InvalidProjectQuery
 from python_core_time_atom import feed
@@ -23,7 +25,9 @@ from python_trackers_route import _id
 
 def time_list(path, route, query, language, credential, *, host, session=None, **modes):
     csv = route["suffix"] == ".csv"
-    params = _parameters(query, fmt="csv" if csv else None, extra=DIRECT | {"offset", "group_by"})
+    params = _parameters(query, fmt="csv" if csv else None, extra=DIRECT | {"offset", "group_by"},
+                         dynamic=TIME_CUSTOM_FIELD)
+    custom.strip_empty(params)
     filename = params.pop("query_name", "").strip()
     if len(filename) > 255 or filename and not filename.isprintable():
         raise InvalidProjectQuery
@@ -35,7 +39,7 @@ def time_list(path, route, query, language, credential, *, host, session=None, *
         params["limit"] = params.pop("per_page")
     if params.get("group_by") == "":
         del params["group_by"]
-    if params.pop("set_filter", "1") != "1" or params.keys() - PARAMS - {"group_by"}:
+    if params.pop("set_filter", "1") != "1" or params.keys() - PARAMS - {"group_by"} - custom.names(params):
         raise InvalidProjectQuery
     if "query_id" in params and columns:
         raise InvalidProjectQuery

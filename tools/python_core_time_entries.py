@@ -12,12 +12,13 @@ from pathlib import Path
 
 from python_catalog import LoginRequired, document
 import python_core_project_filters as project_filters
+import python_core_time_filters as custom
 from python_core_issues import Access, project_access, project_scope
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, query_parameters,
     resource_snapshot, timestamp,
 )
-from python_core_queries import ISSUE_TIME_FILTERS, saved_filters, saved_query, saved_sort
+from python_core_queries import ISSUE_TIME_FILTERS, TIME_CUSTOM_FIELD, saved_filters, saved_query, saved_sort
 from python_core_ranges import range_condition, short_filter
 from python_core_text import text_expression, text_match
 from python_tracker_xml_route import _text
@@ -30,7 +31,7 @@ TIME_PATH = re.compile(
 )
 FILTERS = {
     "user_id", "author_id", "user.group", "user.role", "activity_id", "issue_id",
-    "spent_on", "hours", "comments", *ISSUE_TIME_FILTERS,
+    "spent_on", "hours", "comments", "project.status", *ISSUE_TIME_FILTERS,
 }
 DIRECT = FILTERS | {"subproject_id", "from", "to"}
 PARAMS = DIRECT | {"project_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
@@ -140,6 +141,11 @@ def _parent_condition(op, values, args, visibility):
 
 def _condition(field: str, op: str, values: list[str], args: list, uid: int | None,
                visibility=("FALSE", ())) -> str:
+    if field == "project.status":
+        if op not in ("=", "!") or not values or set(values) - {"1", "5"}:
+            raise ValueError("Invalid project status")
+        args.extend(map(int, values))
+        return f"p.status {'NOT IN' if op == '!' else 'IN'} ({','.join('?' for _ in values)})"
     if field == "issue.parent_id":
         return _parent_condition(op, values, args, visibility)
     if field == "issue.subject":
@@ -186,13 +192,21 @@ def _condition(field: str, op: str, values: list[str], args: list, uid: int | No
 
 def _apply_filters(db, filters, project_id, clauses, args, access, time_only):
     visibility = ("FALSE", ())
-    if filters.keys() & ISSUE_TIME_FILTERS:
+    dynamic = {key: filters.pop(key) for key in custom.names(filters)}
+    if "project.status" in filters and not custom.project_status_available(db, project_id):
+        raise ValueError("Project status requires a project tree or a global query")
+    if filters.keys() - FILTERS:
+        raise ValueError("Unsupported time entry filter")
+    if filters.keys() & ISSUE_TIME_FILTERS or any(key.startswith("issue.") for key in dynamic):
         if not project_id and "issue.category_id" in filters:
             raise ValueError("A category requires a project")
-        issues = project_access(db, caller=access.caller) if time_only else access
-        visibility = issues.visible()
+        if time_only:
+            access = project_access(db, caller=access.caller)
+        visibility = access.visible()
         clauses.extend(("t.project_id=i.project_id", visibility[0]))
         args.extend(visibility[1])
+    if dynamic:
+        custom.apply(db, access, custom.available(db, access, project_id), dynamic, clauses, args)
     for field, expression in filters.items():
         clauses.append(_condition(field, *expression, args, access.uid, visibility))
 
@@ -203,8 +217,6 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
         row = saved_query(db, "TimeEntryQuery", params["query_id"], project_id, access.caller, access.roles)
         filters = saved_filters(row["filters"], time_entries=True)
         projects = project_filters.extract(filters, row["project_id"])
-        if filters.keys() - FILTERS:
-            raise ValueError("Unsupported saved time entry filter")
         _apply_filters(db, filters, row["project_id"], clauses, args, access, time_only)
         group = _text(row["group_by"]) or None
         try:
@@ -217,6 +229,7 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
         order = _order(params.get("sort", DEFAULT_SORT), params.get("group_by"), settings)
         try:
             filters = {field: _expression(field, params[field]) for field in params.keys() & FILTERS}
+            filters.update({key: params[key] for key in custom.names(params)})
             if "from" in params or "to" in params:
                 values = [params[key] for key in ("from", "to") if key in params]
                 op = "><" if len(values) == 2 else (">=" if "from" in params else "<=")
@@ -272,7 +285,8 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
                       credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None, session=None):
     detail = route["id"]
     allowed = PARAMS | {"group_by"} if render_list else PARAMS
-    params = query_parameters(query, set() if detail else allowed, max_fields=len(allowed))
+    params = query_parameters(query, set() if detail else allowed, extra=None if detail else TIME_CUSTOM_FIELD,
+                              max_fields=len(allowed) + custom.MAX_FILTERS)
     if "group_by" in params and (params["group_by"] not in GROUPS or "query_id" in params):
         raise InvalidProjectQuery
     if render_list or report:
@@ -280,13 +294,13 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
             raise LoginRequired
         if "nometa" in params:
             raise InvalidProjectQuery
-        for field in ("issue_id", "from", "to", *ISSUE_TIME_FILTERS):
+        for field in ("issue_id", "from", "to", "project.status", *ISSUE_TIME_FILTERS):
             if params.get(field) == "":
                 del params[field]
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
-    if "query_id" in params and params.keys() & DIRECT:
+    if "query_id" in params and (params.keys() & DIRECT or custom.names(params)):
         raise InvalidProjectQuery
     metadata = {}
     source = session.snapshot(path) if session else resource_snapshot(path, credential)

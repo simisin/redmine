@@ -23944,6 +23944,136 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    def _time_filter_credentials(self):
+        credentials = self._time_query_credentials()
+        self.db.executescript("""
+            UPDATE custom_fields SET is_filter=1 WHERE id IN (14,30,41,42);
+            UPDATE custom_fields SET field_format='list' WHERE id=41;
+            UPDATE custom_fields SET name='Cost <key>' WHERE id=30;
+            DELETE FROM member_roles WHERE member_id=5;
+            UPDATE issues SET author_id=6 WHERE id=2;
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_filter,is_for_all) VALUES
+                (61,1,'IssueCustomField','Phase','list',1,1,1,0),
+                (62,2,'TimeEntryCustomField','Points','int',1,0,1,0),
+                (63,3,'TimeEntryCustomField','Review date','date',1,0,1,0),
+                (64,4,'TimeEntryCustomField','Approved','bool',1,0,1,0),
+                (65,5,'TimeEntryCustomField','Rate','float',1,0,1,0),
+                (66,6,'TimeEntryCustomField','Note','text',1,0,1,0);
+            INSERT INTO custom_fields_projects VALUES(61,1);
+            INSERT INTO custom_fields_trackers VALUES(61,1);
+            INSERT INTO custom_values VALUES(NULL,'Issue',1,61,'A'),(NULL,'Issue',1,61,'B'),
+                (NULL,'Issue',2,61,'A'),(NULL,'TimeEntry',1,62,'12'),(NULL,'TimeEntry',2,62,'5'),
+                (NULL,'TimeEntry',1,63,'2025-01-02'),(NULL,'TimeEntry',1,64,'1'),
+                (NULL,'TimeEntry',1,65,'2.50'),(NULL,'TimeEntry',1,66,'Review only');
+        """)
+        return credentials
+
+    async def test_time_entry_custom_fields_filter_visible_owners_before_totals(self):
+        oauth, key = self._time_filter_credentials()
+        async with self._time_query_client() as client:
+            async def ids(query):
+                response = await client.get("/time_entries.json?" + query, headers=key)
+                self.assertEqual(200, response.status_code, query)
+                rows = response.json()
+                self.assertEqual(len(rows["time_entries"]), rows["total_count"])
+                return [r["id"] for r in rows["time_entries"]]
+
+            for raw in ("cf_30=~Task", "cf_62=%3E%3D10", "cf_63=2025-01-02", "cf_64=1", "cf_65=2.5",
+                        "cf_66=~only", "issue.cf_61=A%7CB", "project.status=1&user.cf_41=B", "issue.cf_61=!C"):
+                self.assertEqual([1], await ids(raw), raw)
+            self.assertEqual([1, 2], await ids("project.cf_14=~group"))
+            self.assertEqual([1, 4], await ids("user.cf_41=A%7CB"))
+            self.assertEqual([4], await ids("project.status=!1"))
+            self.assertEqual([4], await ids("project.status=5"))
+            self.assertEqual([2], await ids("project.status=1&cf_30=!*"))
+            self.assertEqual([2, 4], await ids("cf_30=!*"))
+            self.assertEqual([], await ids("issue.cf_61=!A"))
+            self.assertEqual([], await ids("user.cf_41=unrelated"))
+            self.assertEqual([], await ids("user.cf_41=!A"))
+            self.db.executescript("UPDATE time_entries SET user_id=23 WHERE id=2;")
+            self.assertEqual([2], await ids("project.status=1&user.cf_41=!A"))
+            for invalid in ("project.status=9", "project.status=*", "cf_30=", "cf_62=bad", "cf_30=*&cf_30=!*",
+                            "issue.cf_30=*", "cf_61=*", "user.cf_42=*", "cf_0=*", "project.cf_999=*",
+                            "cf_62=*&query_id=6", "author.cf_41=A", "cf_62.cf_14=*", "cf_62=*&cf_63=2025-02-30"):
+                result = await client.get("/time_entries.json?" + invalid, headers=key)
+                self.assertEqual(400, result.status_code, invalid)
+            self.assertEqual(400, (await client.get("/time_entries/1.json?cf_30=*", headers=key)).status_code)
+            self.assertEqual(400, (await client.get("/time_entries.json?issue.cf_61=A", headers=oauth)).status_code)
+            self.db.executescript("""
+                DELETE FROM custom_fields_trackers WHERE custom_field_id=61;
+                DELETE FROM custom_fields_roles WHERE custom_field_id=30;
+                UPDATE roles SET users_visibility='members_of_visible_projects' WHERE builtin=0;
+            """)
+            self.assertEqual([], await ids("issue.cf_61=!C"))
+            self.assertEqual([], await ids("user.cf_41=!A"))
+            self.assertEqual(400, (await client.get("/time_entries.json?cf_30=!*", headers=key)).status_code)
+
+    async def test_time_entry_filter_discovery_ignores_unrelated_assignments_and_private_profiles(self):
+        _, key = self._time_filter_credentials()
+        with self.db:
+            self.db.executemany("INSERT INTO custom_fields_projects VALUES(?,?)",
+                                ((fid, pid) for fid in range(200, 250) for pid in range(100, 150)))
+            self.db.execute("INSERT INTO custom_fields_roles VALUES(42,9)")
+            self.db.execute("UPDATE projects SET rgt=lft+1 WHERE id=4")
+        async with self._time_query_client() as client:
+            page = await client.get("/time_entries?cf_30=~Task", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('name="project.status"', page.text)
+            self.assertNotIn('name="user.cf_42"', page.text)
+            hidden = await client.get("/time_entries.json?user.cf_42=*", headers=key)
+            self.assertEqual(400, hidden.status_code)
+            path = "/projects/4/time_entries"
+            leaf = await client.get(path, headers=key)
+            self.assertEqual(200, leaf.status_code)
+            self.assertNotIn('name="project.status"', leaf.text)
+            self.assertEqual(400, (await client.get(path + ".json?project.status=5", headers=key)).status_code)
+            selection = path + ".json?project.cf_14=!*"
+            self.assertEqual(200, (await client.get(selection, headers=key)).status_code)
+            self.db.executescript("UPDATE custom_fields_roles SET role_id=9 WHERE custom_field_id=14;")
+            self.assertEqual(400, (await client.get(selection, headers=key)).status_code)
+            scoped = await client.get("/time_entries.json?project.cf_14=!*", headers=key)
+            self.assertEqual(0, scoped.json()["total_count"])
+
+    async def test_time_query_custom_field_forms_replay_and_preserve_unavailable_filters(self):
+        _, key = self._time_filter_credentials()
+        path = "/projects/1/time_entries"
+        data = {"query[name]": "Field review", "type": "TimeEntryQuery", "cf_30": "~Task", "cf_62": ">=10",
+                "issue.cf_61": "A|B", "project.cf_14": "~group", "user.cf_41": "A", "project.status": "1",
+                "c[]": ["comments"]}
+        mode = "oauth+api-key"
+        async with self._account_client(issue_mode=mode, time_entry_mode=mode, query_mode=mode,
+                                        query_write_mode=mode) as client:
+            page = await client.get(path + "?cf_30=~Task&issue.cf_61=A&cf_64=", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Cost &lt;key&gt;", page.text)
+            self.assertNotIn('name="user.cf_42"', page.text)
+            self.assertEqual(1, page.text.count('name="issue.cf_61"'))
+            self.assertIn("Total time 1:08", page.text)
+            report = await client.get(path + "/report?criteria[]=issue&issue.cf_61=A%7CB", headers=key)
+            self.assertIn('name="issue.cf_61" maxlength="256" value="A|B"', report.text)
+            self.assertIn(">1:08</td>", report.text)
+            create = "/projects/1/queries"
+            bad = await client.post(create, data={**data, "type": "IssueQuery"}, headers=key)
+            self.assertEqual(400, bad.status_code)
+            result = await client.post(create, data=data, headers=key)
+            self.assertEqual(302, result.status_code)
+            url = result.headers["location"]
+            qid = int(url.split("=")[-1])
+            member = f"/queries/{qid}"
+            edit = await client.get(member + "/edit", headers=key)
+            self.assertIn('name="cf_62" maxlength="256" value="&gt;=10"', edit.text)
+            self.assertIn('name="issue.cf_61" maxlength="256" value="A|B"', edit.text)
+            xml = await client.get(url.replace("?", ".xml?"), headers=key)
+            self.assertEqual("1", ElementTree.fromstring(xml.content).attrib["total_count"])
+            csv = await client.get(url.replace("?", ".csv?"), headers=key)
+            self.assertEqual("Comment\nTest & verify\n", csv.text)
+            self.db.executescript("UPDATE custom_fields SET is_filter=0 WHERE id=62;")
+            self.assertEqual(503, (await client.get(url, headers=key)).status_code)
+            revision = await self._query_revision(client, member, key)
+            metadata = {"revision": revision, "query[name]": "Legacy", "keep_definition": "1"}
+            self.assertEqual(302, (await client.post(member, data=metadata, headers=key)).status_code)
+            self.assertIn("cf_62:", self.db.execute("SELECT filters FROM queries WHERE id=?", (qid,)).fetchone()[0])
+
     async def test_time_entry_issue_predicates_require_live_visibility_before_paging(self):
         oauth, key = self._time_query_credentials()
         self.db.executescript("""
@@ -27166,6 +27296,7 @@ Last & final' WHERE id=1;
         credentials = self._browser_project_login(activity=True)
         self.db.executescript("""
             ALTER TABLE custom_fields ADD COLUMN field_format TEXT DEFAULT 'string';
+            ALTER TABLE custom_fields ADD COLUMN is_filter INTEGER DEFAULT 0;
             ALTER TABLE queries ADD COLUMN options TEXT;
             ALTER TABLE queries ADD COLUMN description TEXT;
             CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);

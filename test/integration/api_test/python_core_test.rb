@@ -9242,6 +9242,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native time custom filters match Rails direct and saved queries' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    field = TimeEntryCustomField.create!(:name => 'Review points', :field_format => 'int', :is_filter => true)
+    issue_field = IssueCustomField.generate!(:is_for_all => true, :tracker_ids => [1], :is_filter => true,
+                                             :field_format => 'string')
+    issue = Issue.generate!(:project_id => 1, :tracker_id => 1)
+    issue.custom_field_values = {issue_field.id.to_s => 'Morning'}
+    issue.save!
+    entry = TimeEntry.generate!(:issue => issue)
+    entry.custom_field_values = {field.id.to_s => '7'}
+    entry.save!
+    points = "cf_#{field.id}"
+    phase = "issue.cf_#{issue_field.id}"
+    query = TimeEntryQuery.generate!(
+      :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {points => {:operator => '>=', :values => ['6']},
+                   phase => {:operator => '~', :values => ['Morning']},
+                   'project.status' => {:operator => '=', :values => ['1']}}
+    )
+    User.current = User.find(1)
+    assert_equal [entry.id], query.results_scope.map(&:id)
+    User.current = nil
+    paths = [
+      "/time_entries.json?query_id=#{query.id}",
+      "/projects/1/time_entries.xml?#{points}=%3E%3D6",
+      "/time_entries.json?#{phase}=~Morning&project.status=1"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    query&.destroy!
+    entry&.destroy!
+    issue&.destroy!
+    issue_field&.destroy!
+    field&.destroy!
+    token&.destroy!
+  end
+
   test 'native time issue filters match Rails for visible release work' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     project = Project.find(1)
