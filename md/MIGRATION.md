@@ -2388,7 +2388,8 @@ project. The list checks up to 256 other imported repositories. Open a
 revision to compare files, inspect changes, download patches or follow
 the history. Source access and changeset access use distinct project
 permissions. The browser follows the last completed import even if the
-mirror already contains newer commits. It never starts a fetch.
+mirror already contains newer commits. Provider mirrors never trigger a
+fetch from a browser request.
 
 Enable [browser issue reads](#browser-issue-reads) for links in both
 directions. To let users with `manage_related_issues` add or remove
@@ -2398,6 +2399,36 @@ returns 409. Reload the revision before resubmitting. Local forms require
 same-origin POSTs and an action-specific token. The JSON and XML write
 routes remain header-only. Restore `read` to disable manual changes or
 `off` to disable browser repository access, then restart.
+
+#### Refresh trusted local Git history
+
+To opt in, first import an ordinary single-branch bare Git repository
+through the private repository service with commit effects enabled.
+Keep the mirror under exclusive operator control. A refresh can change
+issues and log time based on commit messages. Do not approve repositories
+with untrusted commit authors. In addition to the browser settings above:
+
+- Set `REDMINE_PYTHON_CORE_FETCH_REGISTRY` to a separate protected
+  repository registry in the same format as `REDMINE_GIT_SYNC_REGISTRY`.
+  Include only approved IDs. Both registries must agree on the path.
+- Set `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the same private directory
+  as the importer. Use the same service account for shared locks.
+- On PostgreSQL and MySQL set `REDMINE_PYTHON_CORE_FETCH_DB_WRITER` to a
+  distinct role with schema reads and the private importer's `SYS_APPLY`
+  grants. Keep those grants off the normal browser accounts. Leave this
+  variable unset for SQLite. Restart the browser service.
+
+With **Fetch commits automatically** enabled (the default), a signed-in
+user with source access refreshes the current repository on a GET of
+the latest file tree root. With it disabled, members with source access
+and **Manage repository** can select **Fetch changesets** on that page.
+Reload after a stale form conflict. The importer reads the local mirror
+only. It does not contact a remote or use the system API key. It rejects
+paths shared with host connections or reference-only repositories.
+Historical views, subdirectories, HEAD requests, API clients and search
+do not start imports. Use the direct repository URL for a non-default
+local repository. Remove the fetch registry and writer settings and
+restart to disable local repository access.
 
 ### Browser search
 

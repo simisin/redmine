@@ -6,7 +6,6 @@ from pathlib import Path
 
 from python_core_auth import _utc
 from python_core_git_evidence import Refused, binding, observation
-from tools import git_host_change_request_readback as readback
 
 MAX_STORED = 100_000
 
@@ -40,6 +39,8 @@ def connection(db, cid):
 
 
 def metadata(c, fields, *, discovery=False):
+    from tools import git_host_change_request_readback as readback
+
     pid, provider, instance, external, path, azure, *extra = fields
     require((int(pid), provider, instance, external) ==
             (c["project_id"], c["provider"], c["provider_instance"], c["external_repository_id"]))

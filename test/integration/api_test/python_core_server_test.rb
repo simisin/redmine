@@ -4771,6 +4771,55 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser repository fetch imports trusted local changes under separate grants' do
+    role = nil
+    skip 'Requires trusted import role' unless ENV['REDMINE_SERVER_TEST_EFFECTS_WRITER']
+
+    with_project_browser({}) do |user, project, base|
+      with_history(project) do |repo, change, ahead|
+        @browser_modes['REPOSITORY_MODE'] = 'read'
+        @fetch_root = File.dirname(@registry)
+        FileUtils.cp(@registry, File.join(@fetch_root, 'trusted'))
+        Dir.mkdir(File.join(@fetch_root, 'locks'), 0o700)
+        root = "#{base}/repository"
+        target = "#{root}/#{repo.id}"
+        endpoint = "#{target}/fetch_changesets"
+        with_settings(:autofetch_changesets => '0') do
+          assert_not browse(root).at_css("form[action='#{endpoint}']")
+          repo.update_column(:git_host_reference_only, false)
+          form = browser_fields(root, endpoint)
+          browse(endpoint, form, :origin => 'https://other.example.org', :status => 403)
+          role = Role.generate!(:permissions => [:browse_repository, :view_changesets])
+          User.add_to_project(user, project, role)
+          user.update_column(:admin, false)
+          browse(endpoint, form, :status => 403)
+          assert_not browse(root).at_css("form[action='#{endpoint}']")
+          assert_equal change.scmid, repo.reload.git_host_checkpoint_sha
+          role.add_permission!(:manage_repository)
+          browse(endpoint, form, :status => 302, :location => target)
+          assert_equal ahead, repo.reload.git_host_checkpoint_sha
+          assert_equal [change.id], repo.changesets.find_by!(:scmid => ahead).parent_ids
+          browse(endpoint, form, :status => 409)
+        end
+        with_settings(:autofetch_changesets => '1') do
+          tree = fixture_git(repo.url, 'mktree')
+          tip = fixture_git(repo.url, 'commit-tree', tree, '-p', ahead, '-m', 'Automatic')
+          fixture_git(repo.url, 'update-ref', 'refs/heads/main', tip, ahead)
+          assert_equal "Unpublished\n", browse("#{target}/raw/plan.txt", :raw => true)
+          assert_equal ahead, repo.reload.git_host_checkpoint_sha
+          role.remove_permission!(:manage_repository)
+          assert_includes browse("#{root}/sample").text, tip.first(12)
+          assert_equal tip, repo.reload.git_host_checkpoint_sha
+          assert_equal 4, repo.changesets.count
+        end
+      ensure
+        @fetch_root = nil
+      end
+    end
+  ensure
+    role&.destroy!
+  end
+
   test 'direct Git history serves the imported checkpoint and registered search links' do
     modes = {'SEARCH_MODE' => 'read', 'ISSUE_MODE' => 'read'}
     with_project_browser(modes) do |_user, project, base|
@@ -7029,6 +7078,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE'] = 'edit' if @browser_queries
       settings['REDMINE_PYTHON_CORE_FILES'] = @browser_files if @browser_files
       settings['REDMINE_PYTHON_CORE_TWOFA_KEY_FILE'] = @twofa_key if @twofa_key
+      if @fetch_root
+        settings['REDMINE_PYTHON_CORE_FETCH_REGISTRY'] = File.join(@fetch_root, 'trusted')
+        settings['REDMINE_PYTHON_CORE_FETCH_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_EFFECTS_WRITER')
+        settings['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] = File.join(@fetch_root, 'locks')
+      end
       if @git_browser
         settings['REDMINE_GIT_HOST_SECRET_KEY_FILE'] = File.join(@git_browser, 'key')
         settings['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] = File.join(@git_browser, 'locks')

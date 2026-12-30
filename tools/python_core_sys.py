@@ -93,9 +93,14 @@ def _projects(db):
     return json_bytes(projects)
 
 
-def _selection(db, target):
+def _selection(db, target, *, repository_id=None):
     pid = _project(db, target) if target is not None else None
     where = " AND p.id=?" if pid is not None else ""
+    values = (pid,) if pid is not None else ()
+    if repository_id is not None:
+        require(pid is not None)
+        where += " AND r.id=?"
+        values += (repository_id,)
     rows = db.execute(f"""SELECT r.id,r.project_id,r.type,r.url,r.root_url,r.is_default,r.path_encoding,
         r.identifier,r.created_on,p.identifier AS project_identifier,
         EXISTS (SELECT 1 FROM repositories alias_repo WHERE alias_repo.url=r.url
@@ -104,7 +109,7 @@ def _selection(db, target):
         EXISTS (SELECT 1 FROM git_host_connections c JOIN repositories bound ON bound.id=c.repository_id
                 WHERE bound.url=r.url) AS connected
         FROM repositories r JOIN projects p ON p.id=r.project_id WHERE {SCOPE}{where}
-        ORDER BY r.id LIMIT {MAX_SOURCES + 1}""", (pid,) if pid is not None else ()).fetchall()
+        ORDER BY r.id LIMIT {MAX_SOURCES + 1}""", values).fetchall()
     require(len(rows) <= MAX_SOURCES, 422)
     result = []
     for row in rows:
@@ -128,6 +133,40 @@ def _selection(db, target):
                 require(not repo["git_host_checkpoint_ref"], 409)
         result.append(repo)
     return result
+
+
+def import_sources(repos, root, locks, binding, transaction):
+    """Prepare under mirror locks and save only after the caller reauthorizes the selection."""
+    sources, trusted = binding()
+    deadline = time.monotonic() + 60
+    with ExitStack() as stack:
+        prepared = []
+        total = 0
+        for repo, source in zip(repos, sources):
+            identity = source.validate(root)
+            fd = stack.enter_context(worker.mirror_import_lock(source.path))
+            require(os.path.samestat(identity, os.fstat(fd)), 409)
+            check = stack.enter_context(_lock(locks, repo["id"]))
+            tip = source.tip(deadline)
+            revisions = source.read(repo, tip, deadline)
+            total += sum(len(repr(rev).encode()) for rev in revisions)
+            require(total <= 32 * 1024**2, 422)
+            prepared.append((fd, check, tip, revisions))
+        for source, (_, _, tip, _) in zip(sources, prepared):
+            require(source.tip(deadline) == tip, 409)
+        operation = WriteOperation.SYS_APPLY if trusted else WriteOperation.SYS_FETCH
+        with transaction(operation) as db:
+            require(binding() == (sources, trusted), 409)
+            for repo, (_, _, tip, revisions) in zip(repos, prepared):
+                effects = None
+                if repo["id"] in trusted and revisions:
+                    from python_core_commit_effects import CommitEffects
+                    effects = CommitEffects(db, repo)
+                save(db, repo, tip, revisions, effects=effects)
+            require(binding() == (sources, trusted), 409)
+            for source, (fd, check, _, _) in zip(sources, prepared):
+                check()
+                require(os.path.samestat(source.validate(root), os.fstat(fd)), 409)
 
 
 class RepositoryService:
@@ -208,39 +247,18 @@ class RepositoryService:
             repos = _selection(db, target)
         if not repos:
             return
-        sources = self._sources(repos)
-        trusted = self._trusted(repos, sources)
-        deadline = time.monotonic() + 60
-        with ExitStack() as stack:
-            prepared = []
-            total = 0
-            for repo, source in zip(repos, sources):
-                identity = source.validate(self.root)
-                fd = stack.enter_context(worker.mirror_import_lock(source.path))
-                require(os.path.samestat(identity, os.fstat(fd)), 409)
-                check = stack.enter_context(_lock(self.locks, repo["id"]))
-                tip = source.tip(deadline)
-                revisions = source.read(repo, tip, deadline)
-                total += sum(len(repr(rev).encode()) for rev in revisions)
-                require(total <= 32 * 1024**2, 422)
-                prepared.append((fd, check, tip, revisions))
-            for source, (_, _, tip, _) in zip(sources, prepared):
-                require(source.tip(deadline) == tip, 409)
-            operation = WriteOperation.SYS_APPLY if trusted else WriteOperation.SYS_FETCH
-            with self.transaction(key, operation) as db:
-                require(_selection(db, target) == repos and self._sources(repos) == sources, 409)
-                require(self._trusted(repos, sources) == trusted, 409)
-                for repo, (_, _, tip, revisions) in zip(repos, prepared):
-                    effects = None
-                    if repo["id"] in trusted and revisions:
-                        from python_core_commit_effects import CommitEffects
 
-                        effects = CommitEffects(db, repo)
-                    save(db, repo, tip, revisions, effects=effects)
-                require(self._sources(repos) == sources and self._trusted(repos, sources) == trusted, 409)
-                for source, (fd, check, _, _) in zip(sources, prepared):
-                    check()
-                    require(os.path.samestat(source.validate(self.root), os.fstat(fd)), 409)
+        def binding():
+            sources = self._sources(repos)
+            return sources, self._trusted(repos, sources)
+
+        @contextmanager
+        def transaction(operation):
+            with self.transaction(key, operation) as db:
+                require(_selection(db, target) == repos, 409)
+                yield db
+
+        import_sources(repos, self.root, self.locks, binding, transaction)
 
     def dispatch(self, route, params):
         # A disconnected HTTP client cannot cancel an already running worker thread.

@@ -34,17 +34,21 @@ ROUTE = re.compile(
     r"(?:/(?P<action>browse|show|entry|raw|changes|annotate|diff|statistics|graph)"
     r"(?P<extension>\.diff|\.json)?(?:/(?P<path>.+))?)?)?"
 )
+FETCH = re.compile(r"/projects/[a-zA-Z0-9_-]{1,100}/repository/[a-zA-Z0-9_-]{1,100}/fetch_changesets")
 LINK = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository/(?P<repo>[a-zA-Z0-9_-]{1,100})"
     rf"/revisions/(?P<rev>{SHA})/issues(?:/(?P<iid>[1-9][0-9]{{0,18}}))?(?:\.(?P<format>json|xml))?"
 )
-ELIGIBLE = """r.type='Repository::Git' AND r.git_host_reference_only=TRUE
+IMPORTED = """r.type='Repository::Git'
     AND r.git_host_checkpoint_ref IS NOT NULL AND EXISTS (
         SELECT 1 FROM changesets c WHERE c.repository_id=r.id AND c.scmid=r.git_host_checkpoint_sha)
     AND EXISTS (SELECT 1 FROM enabled_modules e WHERE e.project_id=r.project_id AND e.name='repository')"""
 
 
-def _lookup(db, pid, repo, browser):
+ELIGIBLE = IMPORTED + " AND r.git_host_reference_only=TRUE"
+
+
+def _lookup(db, pid, repo, browser, fetch=None):
     if browser and not repo:
         # Match Rails' project entry point. Check eligibility only after choosing
         # the default or first row so an unsupported default cannot be bypassed.
@@ -62,15 +66,22 @@ def _lookup(db, pid, repo, browser):
         column = "id"
     else:
         column, value = "identifier", repo
-    rows = db.execute(f"""SELECT id,identifier,url,git_host_checkpoint_ref,git_host_checkpoint_sha
-        FROM repositories r WHERE r.project_id=? AND r.{column}=? AND {ELIGIBLE} LIMIT 2""",
+    eligible = IMPORTED if fetch else ELIGIBLE
+    rows = db.execute(f"""SELECT id,identifier,url,git_host_checkpoint_ref,git_host_checkpoint_sha,git_host_reference_only
+        FROM repositories r WHERE r.project_id=? AND r.{column}=? AND {eligible} LIMIT 2""",
                       (pid, value)).fetchall()
-    return rows[0] if len(rows) == 1 else None
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if row["git_host_reference_only"] != 1 and not (
+            fetch and row["git_host_reference_only"] == 0 and fetch.available(db, row)):
+        return None
+    return row
 
 
-def has_repository(db, pid, access, *, browser=False):
+def has_repository(db, pid, access, *, browser=False, fetch=None):
     return ((access.permits(pid, "browse_repository") or access.permits(pid, "view_changesets"))
-            and _lookup(db, pid, None, browser) is not None)
+            and _lookup(db, pid, None, browser, fetch) is not None)
 
 
 def valid_path(path):
@@ -93,6 +104,7 @@ class Selection:
     history: bool
     manage: bool
     action: str
+    local: bool
 
 
 @dataclass(frozen=True)
@@ -106,7 +118,7 @@ class Request:
     graph: str | None
 
 
-def _select(db, caller, route, request, *, browser=False):
+def _select(db, caller, route, request, *, browser=False, fetch=None):
     writing = route.re is LINK
     permission = "manage_related_issues" if writing and route["format"] else "view_project"
     project = visible_project(db, route["key"], caller, permission)
@@ -129,16 +141,18 @@ def _select(db, caller, route, request, *, browser=False):
         raise ProjectUnavailable
     if action in ("revision", "revisions", "changes") and not history:
         raise ProjectUnavailable
-    row = _lookup(db, pid, route["repo"], browser)
+    row = _lookup(db, pid, route["repo"], browser, fetch)
     if row is None:
         raise ProjectNotFound
-    rid, identifier, url, ref, head = row
+    rid, identifier, url, ref, head, protected = row
+    if not protected and project["status"] != 1:
+        raise ProjectUnavailable
     for sha in (request.rev, request.rev_to):
         if sha and sha != head and not db.execute(
                 "SELECT 1 FROM changesets WHERE repository_id=? AND scmid=?", (rid, sha)).fetchone():
             raise ProjectNotFound
     return Selection(caller.uid, pid, project["name"], rid, identifier or str(rid), url, ref, head,
-                     request.rev or head, browse, history, manage, action)
+                     request.rev or head, browse, history, manage, action, not protected)
 
 
 def _messages(db, rid, ids):
@@ -249,15 +263,16 @@ def change_repository(database, credential, route, method, query, headers, body,
         raise InvalidProjectQuery
     submitted = links.submission(route, method, headers, body, host, session)
     request = Request("", route["rev"], None, None, "inline", False, None)
+    fetch = session.repository_fetch if session else None
     with _recheck(database, credential, session) as (db, caller):
-        repo = _select(db, caller, route, request)
+        repo = _select(db, caller, route, request, fetch=fetch)
         change = _id(links.changeset(db, repo)["id"])
     try:
         binding = mirror(worker.read_registry(registry), root, repo)
         git = Git(binding[0], repo.revision, repo.checkpoint)
         git.run("cat-file", "-e", repo.revision + "^{commit}")
         with editor_snapshot(database, credential, session, submitted[0]) as (db, caller):
-            if (repo != _select(db, caller, route, request) or change != links.changeset(db, repo)["id"]
+            if (repo != _select(db, caller, route, request, fetch=fetch) or change != links.changeset(db, repo)["id"]
                     or binding != mirror(worker.read_registry(registry), root, repo)):
                 raise ProjectUnavailable
             return links.update(db, caller, repo, change, route, submitted, language)
@@ -281,20 +296,33 @@ def _switcher(db, repo, mapping, key):
 
 
 def read_repository(database, credential, route, query, registry, root, overview, *, issues=False, writable=False,
-                    session=None):
+                    session=None, method="GET"):
     # Only this opt-in backend requires the Linux worker's mirror and process primitives.
     from python_core_repository_git import Git, mirror, worker
 
     request = _request(route, query)
     path = request.path
+    fetch = session.repository_fetch if session else None
+    latest = not (path or request.rev or request.page or route["log"] or route["single"])
+    rows = None
     with editor_snapshot(database, credential, session) as (db, caller):
-        repo = _select(db, caller, route, request, browser=session is not None)
+        repo = _select(db, caller, route, request, browser=session is not None, fetch=fetch)
+        if repo.local and latest and method == "GET" and repo.action in ("browse", "show"):
+            rows = fetch.prepare(db, repo)
         if repo.action == "revision":
             candidates = _neighbors(db, repo, links.changeset(db, repo))
         elif repo.action == "annotate":
             initial = file_preview.policy(db)
     if request.page and repo.action not in ("revisions", "changes"):
         raise InvalidProjectQuery
+    if rows is not None:
+        fetch.refresh(session, route, request, repo, rows)
+        with session.snapshot(database) as (db, caller):
+            updated = _select(db, caller, route, request, browser=True, fetch=fetch)
+            if (updated.uid, updated.id, updated.url, updated.local, updated.action) != (
+                    repo.uid, repo.id, repo.url, repo.local, repo.action):
+                raise ProjectUnavailable
+            repo = updated
     ids, more, content = [], False, None
     try:
         binding = mirror(worker.read_registry(registry), root, repo)
@@ -330,10 +358,13 @@ def read_repository(database, credential, route, query, registry, root, overview
         raise ValueError("Mirror read failed") from error
     navigation = ""
     with _recheck(database, credential, session) as (db, caller):
-        if repo != _select(db, caller, route, request, browser=session is not None):
+        if repo != _select(db, caller, route, request, browser=session is not None, fetch=fetch):
             raise ProjectUnavailable
         if session and not (request.graph or request.patch or repo.action == "raw"):
             navigation = session.workspace_nav() + _switcher(db, repo, mapping, route["key"])
+            if repo.local and latest and repo.action in ("browse", "show"):
+                from python_core_repository_fetch import button
+                navigation += button(db, caller, session, route["key"], repo)
         policy = file_preview.policy(db) if repo.action in ("entry", "annotate", "diff") and not request.patch else None
         formatting = ""
         if repo.action in ("revision", "revisions", "changes"):
