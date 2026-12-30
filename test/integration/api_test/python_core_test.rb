@@ -1601,7 +1601,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     attachment = nil
     user = User.generate!
     role = Role.generate!(:permissions => [:view_files, :view_issues, :edit_issues, :add_issue_notes])
-    project = Project.generate!(:enabled_module_names => %w[files issue_tracking], :tracker_ids => [1])
+    project = Project.generate!(:is_public => false, :enabled_module_names => %w[files issue_tracking], :tracker_ids => [1])
     User.add_to_project(user, project, role)
     issue = Issue.generate!(:project => project, :author => user, :subject => 'Original', :tracker_id => 1)
     token = Token.create!(:user => user, :action => 'api')
@@ -1625,6 +1625,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       assert_equal 'Original', issue.reload.subject
       assert_equal 2, data.dig('exported', 'attachments')
       assert_equal 'rails', data.dig('exported', 'format')
+      assert_equal 1, data.dig('exported', 'expired_challenges')
       Attachment.storage_path = root.join('returned', 'files').to_s
       SQLite3::Database.open(root.join('returned', 'redmine.sqlite3').to_s, :readonly => true) do |db|
         db.results_as_hash = true
@@ -1647,6 +1648,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_equal added.digest, Digest::SHA256.file(added.diskfile).hexdigest
         assert_nil db.get_first_value("SELECT 1 FROM sqlite_schema WHERE name GLOB 'python_*'")
       end
+      assert_return_rehearsal(root, issue, token, data.fetch('upload'))
+      assert_equal 'Original', issue.reload.subject
     ensure
       Attachment.storage_path = input.to_s
       attachment&.destroy!
@@ -9783,6 +9786,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_return_rehearsal(root, issue, token, upload)
+    output, error, status = Open3.capture3(
+      {'RAILS_ENV' => 'test', 'COVERAGE' => nil}, RbConfig.ruby, Rails.root.join('test/support/python_core_return.rb').to_s,
+      root.to_s, issue.id.to_s, upload.to_s, token.user_id.to_s, :stdin_data => token.value
+    )
+    assert status.success?, error.lines.last
+    assert_includes output.lines.map(&:strip), 'Rails return verified'
+
+    script = <<~PYTHON
+      import json, sys
+      from pathlib import Path
+      sys.path.insert(0, sys.argv[1])
+      from python_core_issues import ISSUE_PATH, read_issues
+      from python_core_migrate import DATABASE, migrate
+
+      root = Path(sys.argv[2])
+      original = root / "copy"
+      migrate(original / DATABASE, original / "files", root / "returned",
+              rails_template=root / "backup.sqlite3", verify=True)
+      trial, imported = root / "rehearsal", root / "reimported"
+      migrate(trial / DATABASE, trial / "files", imported)
+      migrate(trial / DATABASE, trial / "files", imported, verify=True)
+      route = ISSUE_PATH.fullmatch(f"/issues/{sys.argv[3]}.json")
+      key = (b"x-redmine-api-key", sys.stdin.buffer.read())
+      payload = read_issues(imported / DATABASE, route, b"include=journals,attachments", False,
+                            "https://example.invalid", "off", credential=key)
+      issue = json.loads(payload)["issue"]
+      print(json.dumps([issue["subject"], [j["notes"] for j in issue["journals"]],
+                        [a["id"] for a in issue["attachments"]]]))
+    PYTHON
+    output, error, status = Open3.capture3(
+      'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s,
+      root.to_s, issue.id.to_s, :stdin_data => token.value
+    )
+    assert status.success?, error.lines.last
+    assert_equal ['Edited in Rails', ['Return trial', 'Rehearsal'], [upload]], JSON.parse(output)
+  end
+
   def run_data_copy(root, attachment, token, issue)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
@@ -9795,6 +9836,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core_issue_updates import update_issue
       from python_core_downloads import prepare_download
       from python_core_migrate import DATABASE, migrate
+      from python_core_twofa import challenge
 
       root = Path(sys.argv[3])
       source = root / "backup.sqlite3"
@@ -9834,6 +9876,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               [(b"content-type", b"application/json")], body, b"", files=files)
       if response.status != 204:
           raise ValueError("Issue update failed")
+      with closing(sqlite3.connect(path)) as db, db:
+          db.row_factory = sqlite3.Row
+          uid = db.execute("SELECT user_id FROM tokens WHERE action='api' AND value=?", (key.decode(),)).fetchone()[0]
+          challenge(db, b"example.invalid", uid, "2001-01-01 00:00:00", stage="e")
       returned = root / "returned"
       exported = migrate(path, files, returned, rails_template=source)
       if migrate(path, files, returned, rails_template=source, verify=True) != exported:

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,7 +46,8 @@ class DataCopyTest(unittest.TestCase):
                 CREATE TABLE schema_migrations(version TEXT PRIMARY KEY);
                 CREATE TABLE settings(name TEXT, value TEXT);
                 CREATE TABLE users(id INTEGER PRIMARY KEY, login TEXT UNIQUE);
-                CREATE TABLE tokens(id INTEGER PRIMARY KEY AUTOINCREMENT, secret TEXT NOT NULL, action TEXT);
+                CREATE TABLE tokens(id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL, action TEXT,
+                                    created_on TEXT, user_id INTEGER DEFAULT 1);
                 CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
                 CREATE TABLE issues(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id));
                 CREATE TABLE versions(id INTEGER PRIMARY KEY);
@@ -61,7 +63,7 @@ class DataCopyTest(unittest.TestCase):
                 CREATE INDEX project_ref ON issues(project_id) WHERE project_id IS NOT NULL;
                 CREATE TRIGGER protect BEFORE DELETE ON journals BEGIN SELECT raise(ABORT,'protected'); END;
                 INSERT INTO users VALUES(1,'owner');
-                INSERT INTO tokens(secret) VALUES('never-emit-this'),('deleted');
+                INSERT INTO tokens(value) VALUES('never-emit-this'),('deleted');
                 DELETE FROM tokens WHERE id=2;
                 INSERT INTO projects VALUES(1,'Project ✓');
                 INSERT INTO issues VALUES(1,1);
@@ -135,7 +137,7 @@ class DataCopyTest(unittest.TestCase):
     def test_checks_typed_values_sequences_and_ddl(self):
         self.run_copy()
         for query in (
-            "UPDATE tokens SET secret='changed'", "UPDATE sqlite_sequence SET seq=1",
+            "UPDATE tokens SET value='changed'", "UPDATE sqlite_sequence SET seq=1",
             "UPDATE projects_trackers SET rowid=5 WHERE rowid=2", "DELETE FROM pairs WHERE b=8",
             'UPDATE "extra ""table" SET v=1.0 WHERE id=1', "UPDATE wiki_contents SET body=x'00ff01'",
             "DROP INDEX project_ref", "DROP TRIGGER protect", "CREATE TABLE extra(id INTEGER)",
@@ -273,7 +275,7 @@ class DataCopyTest(unittest.TestCase):
                 UPDATE users SET login='changed';
                 INSERT INTO python_attachment_removals VALUES(1,'','file','x',0,0,0,0);
                 DELETE FROM python_attachment_removals;
-                INSERT INTO tokens(secret,action) VALUES('rotated','api');
+                INSERT INTO tokens(value,action) VALUES('rotated','api');
                 INSERT INTO journals VALUES(2,'New note');
                 INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,
                     payload,state,finished_at) VALUES(1,1,1,x'00','update',x'01','sent',CURRENT_TIMESTAMP);
@@ -301,6 +303,55 @@ class DataCopyTest(unittest.TestCase):
         self.assertEqual(data["rows"], copied["rows"])
         self.assertEqual(self.payload, (again / "files/2026/12" / self.name).read_bytes())
 
+    def test_return_leaves_only_expired_standalone_challenges_behind(self):
+        self.run_copy()
+        with closing(sqlite3.connect(self.dest)) as db, db:
+            db.executemany("INSERT INTO tokens(value,action,created_on) VALUES(?,?,?)", [
+                (hashlib.sha256(action.encode()).hexdigest()[:40], action, "2001-01-01 00:00:00") for action in (
+                    "api", "python_twofa", "twofa_backup_code", "session", "recovery", "python_enroll"
+                )
+            ])
+            retained = db.execute("SELECT id,value,action FROM tokens WHERE id NOT IN (4,8) ORDER BY id").fetchall()
+        before = self.dest.read_bytes()
+        result = self.export()
+        self.assertEqual(2, result["expired_challenges"])
+        self.assertEqual(result, self.export(verify=True))
+        self.assertEqual(before, self.dest.read_bytes())
+        with closing(sqlite3.connect(self.root / "rails" / migration.DATABASE)) as db, db:
+            self.assertEqual(retained, db.execute("SELECT id,value,action FROM tokens ORDER BY id").fetchall())
+            self.assertEqual((8,), db.execute("SELECT seq FROM sqlite_sequence WHERE name='tokens'").fetchone())
+            db.execute("INSERT INTO tokens(value,action) VALUES('extra','python_twofa')")
+        with self.assertRaises(ValueError):
+            self.export(verify=True)
+
+    def test_return_uses_the_browser_expiry_boundary_and_rejects_ambiguous_proofs(self):
+        self.run_copy()
+        now = datetime(2026, 12, 30, 12, 2, tzinfo=UTC)
+        with closing(sqlite3.connect(self.dest)) as db:
+            db.execute("INSERT INTO tokens(value,action,created_on) VALUES(?,'python_twofa','2026-12-30 12:00:00')",
+                       ("b" * 40,))
+            self.assertEqual(1, migration._expired_challenges(db, now))
+            for stamp in ("2026-12-30 12:00:01", "2026-12-30 12:03:00", "2026-12-30", "2026-02-30 12:00:00", None):
+                db.execute("UPDATE tokens SET created_on=? WHERE action='python_twofa'", (stamp,))
+                with self.subTest(stamp=stamp), self.assertRaises(ValueError):
+                    migration._expired_challenges(db, now)
+            db.rollback()
+        expired, proof = "2001-01-01 00:00:00", "a" * 40
+        for action, stamp, uid, verifier in (
+            ("python_enroll", "2999-01-01 00:00:00", 1, proof),
+            ("python_new", expired, 1, proof),
+            (b"python_twofa", expired, 1, proof),
+            ("python_twofa", expired, 0, proof),
+            ("python_enroll", expired, 1, "invalid"),
+        ):
+            with closing(sqlite3.connect(self.dest)) as db, db:
+                db.execute("DELETE FROM tokens WHERE id>1")
+                db.execute("INSERT INTO tokens(action,created_on,user_id,value) VALUES(?,?,?,?)",
+                           (action, stamp, uid, verifier))
+            with self.subTest(action=action, uid=uid), self.assertRaises(ValueError):
+                self.export()
+            self.assertFalse((self.root / "rails").exists())
+
     def test_export_blocks_unresolved_work_and_unrecognized_schema(self):
         self.run_copy()
         with closing(sqlite3.connect(self.dest)) as db, db:
@@ -308,7 +359,7 @@ class DataCopyTest(unittest.TestCase):
                 initialize(db)
         before = self.dest.read_bytes()
         for sql in (
-            "INSERT INTO tokens(secret,action) VALUES('temporary','python_twofa')",
+            "INSERT INTO tokens(value,action) VALUES('temporary','python_twofa')",
             "INSERT INTO python_attachment_removals VALUES(1,'','file','x',0,0,0,0)",
             "INSERT INTO python_project_deletions VALUES(1,1,1,0,'[]','now',NULL,NULL,NULL,NULL,NULL)",
             "INSERT INTO python_issue_notifications VALUES(1,1,'t',1,1,1,'a','m','sending','now',NULL)",

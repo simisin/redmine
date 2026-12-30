@@ -13,6 +13,10 @@ from pathlib import Path
 
 from python_core_auth import _utc
 
+CHALLENGE_LIFETIME = timedelta(minutes=2)
+SIGN_IN_ACTION = "python_twofa"
+ENROLL_ACTION = "python_enroll"
+
 CONFIRM = "/account/twofa/confirm"
 VERIFY = "/account/twofa"
 
@@ -44,7 +48,7 @@ def bound_verifier(db, secret, host):
 
 def challenge(db, host, uid, stamp, attempt=1, *, stage=None):
     secret = factor_cookie(uid, attempt, stage=stage)
-    action = "python_enroll" if stage else "python_twofa"
+    action = ENROLL_ACTION if stage else SIGN_IN_ACTION
     verifier = bound_verifier(db, secret, host)
     if not verifier:
         raise ValueError("Missing registered factor")
@@ -55,7 +59,7 @@ def challenge(db, host, uid, stamp, attempt=1, *, stage=None):
 
 
 def pending(db, host, secret, now, *, consume, enrollment=False):
-    action = "python_enroll" if enrollment else "python_twofa"
+    action = ENROLL_ACTION if enrollment else SIGN_IN_ACTION
     if not secret.startswith((b"e.", b"q") if enrollment else b"t"):
         return None
     verifier = bound_verifier(db, secret, host)
@@ -73,7 +77,7 @@ def pending(db, host, secret, now, *, consume, enrollment=False):
                             (row["id"], action, verifier))
         if result.rowcount != 1:
             return None
-    if not now - timedelta(minutes=2) < _utc(row["created_on"]) <= now:
+    if not now - CHALLENGE_LIFETIME < _utc(row["created_on"]) <= now:
         return None
     return row
 
