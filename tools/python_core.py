@@ -171,7 +171,9 @@ class PythonCore:
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
                  repository_mode: str = "off", repository_write_mode: str = "off", browser_repository_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
-                 browser_repository_admin_mode: str = "off",
+                 browser_repository_admin_mode: str = "off", repository_delete_mode: str = "off",
+                 repository_git_projects: Path | None = None, repository_svn_projects: Path | None = None,
+                 repository_writer: str | None = None,
                  fetch_registry: Path | None = None, fetch_locks: Path | None = None, fetch_writer: str | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_gantt_preference_mode: str = "off", browser_relation_mode: str = "off",
@@ -508,6 +510,18 @@ class PythonCore:
         if browser_repository_mode == "read+links" and not self.browser_issues:
             raise ValueError("Browser revision links require browser issue reads")
         self.browser_repository_admin_mode = browser_repository_admin_mode
+        self.repository_lifecycle = None
+        if repository_delete_mode not in ("off", "confirm"):
+            raise ValueError("Invalid repository removal mode")
+        if repository_git_projects or repository_svn_projects or repository_delete_mode != "off" or repository_writer:
+            if browser_repository_admin_mode != "edit":
+                raise ValueError("Repository lifecycle actions require browser repository editing")
+            from python_core_repository_lifecycle import RepositoryLifecycle
+
+            self.repository_lifecycle = RepositoryLifecycle(
+                database, mirror_root, fetch_locks, repository_git_projects, repository_svn_projects,
+                repository_delete_mode == "confirm", repository_writer, fetch_writer, (registry, fetch_registry),
+            )
         self.browser_repository_mode = browser_repository_mode
         if browser_git_host_mode != "off" and not self.browser_projects:
             raise ValueError("Git host pages require local browser projects")
@@ -712,7 +726,9 @@ class PythonCore:
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
             return await respond(404)
         use_repository_admin = use_projects and self.browser_repository_admin_mode != "off"
-        repo_admin = repository_admin.match(path, scope.get("query_string", b"")) if use_repository_admin else None
+        repo_admin = repository_admin.match(
+            path, scope.get("query_string", b""), self.repository_lifecycle,
+        ) if use_repository_admin else None
         repo_edit = self.browser_repository_admin_mode == "edit"
         if repo_admin and repo_admin["id"] and repo_admin["action"] != "committers" and not repo_edit:
             return await respond(404)
@@ -1575,7 +1591,7 @@ class PythonCore:
                     if repo_admin:
                         result = await asyncio.to_thread(
                             repository_admin.repository_admin, self.database, repo_admin, method, session, raw_query,
-                            headers, bytes(payload), writable=repo_edit,
+                            headers, bytes(payload), writable=repo_edit, lifecycle=self.repository_lifecycle,
                         )
                         return await respond(*browser_response(result, workspace=session))
                     if git_page:
@@ -2356,6 +2372,10 @@ def create_app() -> PythonCore:
         project_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_DELETE_MODE", "off"),
         project_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE", "off"),
         directory_mode=os.environ.get("REDMINE_PYTHON_CORE_DIRECTORY_MODE", "off"),
+        repository_delete_mode=os.getenv("REDMINE_PYTHON_CORE_REPOSITORY_DELETE_MODE", "off"),
+        repository_git_projects=Path(git) if (git := os.getenv("REDMINE_PYTHON_CORE_REPOSITORY_GIT_PROJECTS")) else None,
+        repository_svn_projects=Path(svn) if (svn := os.getenv("REDMINE_PYTHON_CORE_REPOSITORY_SVN_PROJECTS")) else None,
+        repository_writer=os.getenv("REDMINE_PYTHON_CORE_REPOSITORY_DB_WRITER"),
         browser_repository_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_ADMIN_MODE", "off"),
         browser_repository_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_MODE", "off"),
         repository_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_MODE", "off"),

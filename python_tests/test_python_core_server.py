@@ -341,6 +341,24 @@ class ServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.execute(server.SESSION_UPDATE)
 
+    def test_repository_lifecycle_operation_boundaries(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db"), "redmine", "reader", "writer")
+        insert = "INSERT INTO repositories(project_id) VALUES(?)"
+        delete = "DELETE FROM repositories WHERE id=?"
+        for op, allowed, forbidden in ((WriteOperation.BROWSER_CREATE_REPOSITORY, insert, delete),
+                                       (WriteOperation.BROWSER_DELETE_REPOSITORY, delete, insert)):
+            with patch.object(server, "_open") as connect:
+                with self.assertRaisesRegex(ValueError, "local browser"):
+                    with server.server_snapshot(config, False, op):
+                        self.fail("Unexpected REST access")
+                connect.assert_not_called()
+            writer = server.Writer(MagicMock(), "mysql", False, op, browser=True)
+            writer.execute(allowed, (1,))
+            for denied in (forbidden, "DELETE FROM issues WHERE id=?", "DELETE FROM git_host_connections WHERE id=?",
+                           "UPDATE repositories SET git_host_reference_only=FALSE WHERE id=?"):
+                with self.assertRaises(ValueError):
+                    writer.execute(denied, (1,))
+
     def test_repository_administration_has_separate_browser_grants(self):
         config = server.ServerDatabase("postgresql", Path("/private/db"), "redmine", "reader", "writer")
         attrib = "UPDATE changesets SET user_id=? WHERE repository_id=? AND committer=?"

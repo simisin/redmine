@@ -20,8 +20,8 @@ from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
 ROUTE = re.compile(
-    r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/settings(?P<tab>/repositories)?"
-    r"|/repositories/(?P<id>[1-9][0-9]{0,18})(?:/(?P<action>edit|committers))?"
+    r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})(?:/settings(?P<tab>/repositories)?|(?P<create>/repositories)(?P<new>/new)?)"
+    r"|/repositories/(?P<id>[1-9][0-9]{0,18})(?:/(?P<action>edit|committers|delete))?"
 )
 RESERVED = {"browse", "show", "entry", "raw", "changes", "annotate", "diff", "statistics", "graph", "revisions", "revision"}
 PAGE_SIZE = 25
@@ -34,14 +34,22 @@ form p{margin:1rem 0}td small{display:block;color:#44586c}.scroll{overflow-x:aut
 """
 
 
-def match(path, query):
+def match(path, query, lifecycle=None):
     route = ROUTE.fullmatch(path)
-    if route and route["key"] and not route["tab"] and query != b"tab=repositories":
+    if not route:
+        return None
+    if route["create"]:
+        return route if lifecycle and lifecycle.projects else None
+    if route["action"] == "delete" and not (lifecycle and lifecycle.removal):
+        return None
+    if route["key"] and not route["tab"] and query != b"tab=repositories":
         return None
     return route
 
 
 def methods(route, writable):
+    if route["create"]:
+        return ("GET", "HEAD") if route["new"] else ("POST",)
     if route["id"] and not route["action"]:
         return ("POST",) if writable else ()
     if writable and route["action"] == "committers":
@@ -74,8 +82,10 @@ def _heading(project, title, *, back=True):
     return [_start(title, CSS), links + "</nav>", f"<h1>{escape(title)}</h1>"]
 
 
-def _index(project, rows, writable):
+def _index(project, rows, writable, lifecycle):
     parts = _heading(project, "Repositories", back=False)
+    if lifecycle and lifecycle.projects:
+        parts.append(f'<p><a href="{base(project)}/repositories/new">New repository</a></p>')
     if not rows:
         return page(parts + ["<p>No repositories configured.</p>"])
     parts.append('<div class="scroll"><table><thead><tr><th>Identifier</th><th>SCM</th><th>Default</th>'
@@ -88,8 +98,23 @@ def _index(project, rows, writable):
                      f'<td><nav aria-label="{label}"><a href="{url}/committers">Committers</a>')
         if writable:
             parts.append(f'<a href="{url}/edit">Edit</a>')
+        if lifecycle and lifecycle.removal:
+            parts.append(f'<a href="{url}/delete">Remove</a>')
         parts.append("</nav></td></tr>")
     return page(parts + ["</tbody></table></div>"])
+
+
+def validate_identifier(rows, rid, proposed, *, frozen=False):
+    if not frozen and (not re.fullmatch(r"(?![0-9]+$)[a-z0-9_-]{0,255}", proposed) or proposed in RESERVED):
+        return "Use lowercase letters, digits, hyphens or underscores. Avoid reserved names and all-digit identifiers."
+    if any(other != rid and (existing or "") == proposed for other, existing, _, _ in rows):
+        return "That identifier is already in use."
+    return ""
+
+
+def clear_default(db, pid, rid):
+    db.execute("UPDATE repositories SET is_default=FALSE WHERE project_id=? AND id<>? AND is_default=TRUE",
+               (pid, rid))
 
 
 def _edit(db, project, rows, repo, session, version, fields):
@@ -106,14 +131,10 @@ def _edit(db, project, rows, repo, session, version, fields):
             raise InvalidProjectQuery
         default = value == "1"
         proposed = name or fields["repository[identifier]"].strip()
-        if not name and (not re.fullmatch(r"(?![0-9]+$)[a-z0-9_-]{0,255}", proposed) or proposed in RESERVED):
-            error = "Use lowercase letters, digits, hyphens or underscores. Avoid reserved names and all-digit identifiers."
-        elif any(other != rid and (existing or "") == proposed for other, existing, _, _ in rows):
-            error = "That identifier is already in use."
-        else:
+        error = validate_identifier(rows, rid, proposed, frozen=bool(name))
+        if not error:
             if default:
-                db.execute("UPDATE repositories SET is_default=FALSE WHERE project_id=? AND id<>? AND is_default=TRUE",
-                           (project["id"], rid))
+                clear_default(db, project["id"], rid)
             db.execute("UPDATE repositories SET identifier=?,is_default=? WHERE id=? AND project_id=?",
                        (proposed, default, rid, project["id"]))
             return _saved(project)
@@ -229,14 +250,14 @@ def _stale():
     return page([_start("Repository changed", CSS), '<p role="alert">Reload the page before saving changes.</p>'], 409)
 
 
-def repository_admin(database, route, method, session, query, headers, body, *, writable):
+def repository_admin(database, route, method, session, query, headers, body, *, writable, lifecycle=None):
     mapping = route["action"] == "committers"
     number = 1
     if mapping:
         number = identifier(query_parameters(query, {"page"}).get("page", "1"))
         if number > LAST_PAGE:
             raise InvalidProjectQuery
-    elif query and not (route["key"] and not route["tab"] and query == b"tab=repositories"):
+    elif query and not (route["key"] and not route["create"] and not route["tab"] and query == b"tab=repositories"):
         raise InvalidProjectQuery
     operation = fields = submitted = None
     if method == "POST":
@@ -247,13 +268,21 @@ def repository_admin(database, route, method, session, query, headers, body, *, 
                              max_form_fields=PAGE_SIZE + 2)
         submitted = fields.pop("revision", "")
         url = route[0] + (f"?page={number}" if mapping else "")
-        action = project_action(url, "post" if mapping else "put", submitted)
+        verb = "post" if mapping or route["create"] else fields.get("_method", "put")
+        if verb not in ("post", "put", "delete"):
+            raise InvalidProjectQuery
+        action = project_action(url, verb, submitted)
         session.check_form_token(action, fields.pop("authenticity_token", ""))
         operation = WriteOperation.BROWSER_COMMITTERS if mapping else WriteOperation.BROWSER_REPOSITORY
+    removing = route["action"] == "delete" or (fields and not route["action"] and fields.get("_method") == "delete")
+    if route["create"] or removing:
+        if not lifecycle or not writable:
+            raise ProjectUnavailable
+        return lifecycle.handle(database, route, session, fields, submitted)
     with session.snapshot(database, operation) as (db, caller):
         project, rows = _scope(db, caller, route)
         if route["key"]:
-            return _index(project, rows, writable)
+            return _index(project, rows, writable, lifecycle)
         repo = next((row for row in rows if row[0] == identifier(route["id"])), None)
         if not repo:
             raise ProjectNotFound

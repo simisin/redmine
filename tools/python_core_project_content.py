@@ -118,28 +118,32 @@ def _inventory(ids):
     return selectors, blockers, references, repos
 
 
-def _schema_guard(db, blockers, repos):
-    known = set(DIRECT) | PROTECTED | {
-        "python_project_deletions", "python_file_notifications", "python_content_notifications",
-        "python_webhook_deliveries", "python_wiki_notifications", "python_forum_notifications",
-    }
+def dependency_columns(db):
     if isinstance(db, Reader) and db.engine == "postgresql":
         # information_schema hides new tables that lack a grant to this role.
         tables = db.execute("""
             SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
             WHERE c.relnamespace='public'::regnamespace AND c.relkind='r'
-              AND NOT a.attisdropped AND lower(a.attname) IN ('project_id','repository_id') LIMIT 513
+              AND NOT a.attisdropped AND lower(a.attname) IN ('project_id','repository_id','changeset_id') LIMIT 513
         """).fetchall()
     elif isinstance(db, Reader):
         tables = db.execute("""
             SELECT table_name,column_name FROM information_schema.columns
-            WHERE table_schema=DATABASE() AND LOWER(column_name) IN ('project_id','repository_id') LIMIT 513
+            WHERE table_schema=DATABASE() AND LOWER(column_name) IN ('project_id','repository_id','changeset_id') LIMIT 513
         """).fetchall()
     else:
         tables = db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' LIMIT 513").fetchall()
     if len(tables) > 512:
         raise ValueError("Too many tables")
-    for name, ddl in tables:
+    return tables
+
+
+def _schema_guard(db, blockers, repos):
+    known = set(DIRECT) | PROTECTED | {
+        "python_project_deletions", "python_file_notifications", "python_content_notifications",
+        "python_webhook_deliveries", "python_wiki_notifications", "python_forum_notifications",
+    }
+    for name, ddl in dependency_columns(db):
         if name not in known and re.search(r"\bproject_id\b", ddl or "", re.I):
             raise ValueError("Unsupported project table")
         if name.lower().startswith("git_host_") and re.search(r"\brepository_id\b", ddl or "", re.I):
