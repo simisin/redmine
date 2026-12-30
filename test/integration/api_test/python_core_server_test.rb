@@ -1645,9 +1645,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         mirror = File.join(root, 'sample.git')
         fixture_git(directory, 'init', '--bare', '--initial-branch=main', mirror)
         repo = Repository::Git.create!(:project => project, :identifier => 'sample', :url => mirror)
-        repo.update_columns(:root_url => mirror, :created_on => 1.day.ago)
+        committed = Time.iso8601('2025-01-02T00:15:00+09:00')
+        repo.update_columns(:root_url => mirror, :created_on => committed - 1.day)
         tree = fixture_git(mirror, 'mktree')
-        head = fixture_git(mirror, 'commit-tree', tree, '-m', "Fixes ##{issues.first.id} @1h15min")
+        head = fixture_git(mirror, 'commit-tree', tree, '-m', "Fixes ##{issues.first.id} @1h15min", :committed => committed)
         fixture_git(mirror, 'update-ref', 'refs/heads/main', head)
         File.write(File.join(directory, 'registry'), JSON.generate(:version => 1, :repositories => {repo.id => mirror}),
                    :perm => 0o600)
@@ -1655,8 +1656,13 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         assert_equal [200, 200], native([], {}, :method => 'EFFECTS', :payload => data)
         change = repo.changesets.sole
         assert_equal [head, user.id, [issues.first.id]], [change.scmid, change.user_id, change.issue_ids]
+        # The database timestamp is UTC. Rails takes the working day from the original Git offset.
+        revision = repo.scm.revisions('', nil, head).sole
+        assert_equal committed.getutc, change.committed_on
+        assert_equal committed.to_date, change.commit_date
+        assert_equal committed.utc_offset, revision.time.utc_offset
         Changeset.create!(:repository => repo, :revision => 'b' * 40, :scmid => 'b' * 40,
-                          :committed_on => change.committed_on, :committer => change.committer,
+                          :committed_on => revision.time, :committer => change.committer,
                           :comments => "Fixes ##{issues.last.id} @1h15min")
         assert_equal [5, 5], duplicates.map {|item| item.reload.status_id}
         actual, expected = issues.zip([head, 'b' * 40]).map do |issue, sha|
@@ -6710,8 +6716,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert @browser_cookie && @browser_cookie != challenge
   end
 
-  def fixture_git(directory, *, input: '')
+  def fixture_git(directory, *, input: '', committed: nil)
     env = {'PATH' => '/usr/bin:/bin', 'HOME' => directory, 'GIT_CONFIG_NOSYSTEM' => '1'}
+    env['GIT_COMMITTER_DATE'] = committed.iso8601 if committed
     output, error, status = Open3.capture3(
       env, '/usr/bin/git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *,
       :chdir => directory, :unsetenv_others => true, :stdin_data => input

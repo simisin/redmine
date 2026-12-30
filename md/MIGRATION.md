@@ -193,8 +193,12 @@ replaces test attachment records with a generated binary attachment, imports
 the committed rows, downloads the file with an API key and checks that
 verification detects the resulting write. It also returns the changed
 trial to a separate Rails SQLite copy using the same template and checks
-the file bytes, issue fields and sequence counter there. It leaves both
-server engines outside the return path. Run this test alone.
+the file bytes, issue fields and sequence counter there. Run this test alone.
+To also test native recovery, set `REDMINE_RESTORE_TEST_DATABASE` to a
+separate schema-only target ending in `_restore_test` as described below.
+The Rails test user must have access to both databases. The optional
+`REDMINE_RESTORE_TEST_WRITER` selects a separate restore account. This
+test writes to the restored database and consumes it for the next run.
 
 ```sh
 REDMINE_IMPORT_TEST_READER="$READER" \
@@ -202,6 +206,70 @@ REDMINE_IMPORT_TEST_TEMPLATE="$TEMPLATE" \
 REDMINE_IMPORT_TEST_PYTHON="$VIRTUAL_ENV/bin/python" \
   bin/rails test test/integration/api_test/python_core_import_test.rb
 ```
+
+## Restore a Python trial to PostgreSQL or MySQL
+
+Use `tools/python_core_restore.py` on a dedicated offline server. First
+[export and verify a Rails SQLite return](#return-a-standalone-sqlite-trial-to-rails).
+For a trial imported from a server, use the same SQLite template as the
+import. Keep the stopped trial, template, verified return and original
+backups intact. Only plugin-free data is supported.
+
+1. Prepare a **new** local database ending in `_restore` or
+   `_restore_test`. Load a trusted native schema-only dump from a clean
+   instance migrated with this checkout on the same engine. Preserve
+   foreign keys, indexes, sequences, functions and triggers. For example,
+   use PostgreSQL `pg_dump --schema-only` or MySQL `mysqldump --no-data`
+   on that reference. Inspect the dump before loading it into the new
+   database. Running migrations alone creates seed records and the
+   restore will refuse that destination. Never clear an existing database
+   to make it qualify.
+2. Use the private socket, optional drivers, UTC clock and path rules for
+   offline imports. Stop all other clients and jobs. Use a dedicated
+   account with full visibility of the target schema, read and insert
+   access to all application tables, and permission to restart PostgreSQL
+   sequences or alter MySQL table counters. Keep constraints enabled.
+   Allow space for a complete second copy of the attachment store.
+3. Choose `postgresql` and the socket directory or `mysql` and the socket
+   file. Use a fresh private output path outside all source directories.
+   Use socket authentication or add `--password-stdin` and provide one
+   password line to each invocation through a protected pipe.
+
+```sh
+umask 077
+for action in restore verify
+do
+  python3 tools/python_core_restore.py "$action" "$ENGINE" \
+    "$TRIAL" "$TEMPLATE" "$RETURN" "$OUTPUT" \
+    --socket "$SOCKET" --database "$TARGET" --user "$WRITER" || exit 1
+done
+```
+
+On MySQL, Python edits can require more precision than the original
+second-resolution columns allow. The default preflight rejects such a
+restore before changing the schema. After reviewing the destination,
+append `--mysql-microseconds` to the **restore command only** to change
+the necessary plain DATETIME or TIMESTAMP columns to precision 6. This
+requires explicit timestamp defaults. Customized columns need separate
+review. Verify the resulting schema before use.
+
+The tool inserts into empty application tables in foreign key order.
+It loads an empty migration ledger or checks an existing one. Rails
+environment metadata stays local to the target. It checks the foreign
+key column pairs against SQLite, mapped types,
+every application row, duplicate joins, counters including deleted IDs,
+and attachment bytes. A fresh read-only connection verifies committed
+data before the tool writes `$OUTPUT/READY`. Both commands must succeed
+before opening Rails against the target and `$OUTPUT/files`. Keep jobs
+and external deliveries disabled during the rehearsal. Check the target
+environment, schema-specific constraints and permissions separately.
+
+MySQL precision and counter changes can survive rollback. A late failure on either
+engine can leave committed data without a completion record. Quarantine
+the failed target and output and start again with a new pair. Never
+retry against an occupied target. Preserve the verified input for
+recovery. Verification compares stopped snapshots and will fail after
+Rails writes, including changes to download counts.
 
 ## Direct PostgreSQL and MySQL reads
 
