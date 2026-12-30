@@ -460,6 +460,8 @@ class WriteOperation(Enum):
             "changesets", "changes", "changeset_parents", "changesets_issues")
     ) | frozenset((sqlite3.SQLITE_UPDATE, "repositories", field) for field in (
         "extra_info", "git_host_checkpoint_ref", "git_host_checkpoint_sha"))
+    SYS_REGISTER = frozenset({(sqlite3.SQLITE_INSERT, "repositories", None)})
+    SYS_FETCH = IMPORT_GIT_PUSH - UPDATE_GIT_PUSH
     RECOVER_GIT_PUSH = (IMPORT_GIT_PUSH - UPDATE_GIT_PUSH) | frozenset({
         (sqlite3.SQLITE_INSERT, "git_host_recovery_runs", None)})
     UPDATE_GIT_APPLICATION = frozenset((sqlite3.SQLITE_UPDATE, "git_host_push_head_applications", field)
@@ -1050,6 +1052,8 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
               local: bool = False, git_worker: str | None = None,
               project_worker: bool = False) -> Iterator[sqlite3.Connection]:
     worker = git_worker is not None
+    if operation in (WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH) and git_worker != "sys":
+        raise ValueError("Repository management requires a private service")
     if not local and operation in (WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
                                    WriteOperation.BROWSER_DISABLE_TWOFA):
         raise ValueError("Site settings require a local browser")
@@ -1096,7 +1100,7 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
 def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                  operation: WriteOperation | None) -> Iterator[sqlite3.Connection]:
     # Keep lock acquisition short. A verified batch can contain up to 10,000 revisions.
-    batch = operation in (WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH,
+    batch = operation in (WriteOperation.SYS_FETCH, WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH,
                           WriteOperation.IMPORT_GIT_APPLICATION)
     deadline = time.monotonic() + (30 if batch else READ_SECONDS)
     writer = record_token_use or operation is not None
@@ -1107,7 +1111,8 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
         db.execute("PRAGMA trusted_schema = OFF")
-        if operation in (WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
+        if operation in (WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH,
+                         WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
                          WriteOperation.DELETE_GIT_CONNECTION, WriteOperation.SAVE_GIT_PAGE,
                          WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
                          WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.UPDATE_GIT_PUSH,

@@ -25,7 +25,7 @@ ATTRS = ("keywords", "if_tracker_id", "status_id", "done_ratio")
 EMPTY = ("", "", "0", "")
 MAX_RULES = 32
 FLAGS = {"autofetch_changesets": "Fetch changes automatically in Rails",
-         "sys_api_enabled": "Enable repository management service in Rails",
+         "sys_api_enabled": "Enable repository management service",
          "commit_logs_formatting": "Format commit messages", "commit_cross_project_ref": "Allow cross-project references",
          "commit_logtime_enabled": "Log time from commits in Rails"}
 DEFAULTS = {SCM: ("Subversion", "Mercurial", "Cvs", "Bazaar", "Git"), KEY: "", RULES: (), LIMIT: "100",
