@@ -1600,9 +1600,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     previous = Attachment.storage_path
     attachment = nil
     user = User.generate!
-    role = Role.generate!(:permissions => [:view_files])
-    project = Project.generate!(:enabled_module_names => %w[files])
+    role = Role.generate!(:permissions => [:view_files, :view_issues, :edit_issues, :add_issue_notes])
+    project = Project.generate!(:enabled_module_names => %w[files issue_tracking], :tracker_ids => [1])
     User.add_to_project(user, project, role)
+    issue = Issue.generate!(:project => project, :author => user, :subject => 'Original', :tracker_id => 1)
     token = Token.create!(:user => user, :action => 'api')
     Dir.mktmpdir do |directory|
       root = Pathname.new(directory).realpath
@@ -1613,20 +1614,38 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       file = mock_file_with_options(:original_filename => '移行.pdf', :size => payload.bytesize, :content => payload)
       attachment = Attachment.create!(:author => user, :container => project, :file => file)
       original = attachment.reload.downloads
-      data = run_data_copy(root, attachment, token)
+      data = with_settings(:notified_events => [], :rest_api_enabled => '1') do
+        run_data_copy(root, attachment, token, issue)
+      end
       assert_equal 1, data['files']
       assert_equal 1, data['attachments']
       assert_equal 256, data['bytes']
       assert_equal attachment.digest, data['download']
       assert_equal original, attachment.reload.downloads
-      Attachment.storage_path = root.join('copy', 'files').to_s
-      SQLite3::Database.open(root.join('copy', 'redmine.sqlite3').to_s, :readonly => true) do |db|
+      assert_equal 'Original', issue.reload.subject
+      assert_equal 2, data.dig('exported', 'attachments')
+      assert_equal 'rails', data.dig('exported', 'format')
+      Attachment.storage_path = root.join('returned', 'files').to_s
+      SQLite3::Database.open(root.join('returned', 'redmine.sqlite3').to_s, :readonly => true) do |db|
         db.results_as_hash = true
         record = db.get_first_row("SELECT * FROM attachments WHERE id=#{attachment.id}")
         restored = Attachment.instantiate(record)
         assert_equal original + 1, restored.downloads
         assert_equal attachment.filename, restored.filename
         assert_equal attachment.digest, Digest::SHA256.file(restored.diskfile).hexdigest
+        updated = Issue.instantiate(db.get_first_row('SELECT * FROM issues WHERE id=?', [issue.id]))
+        assert_equal 'Edited in Python', updated.subject
+        assert_equal issue.lock_version + 1, updated.lock_version
+        journal = Journal.instantiate(
+          db.get_first_row("SELECT * FROM journals WHERE journalized_type='Issue' AND journalized_id=? ORDER BY id DESC", [issue.id])
+        )
+        assert_equal 'Return trial', journal.notes
+        assert_equal user.id, journal.user_id
+        added = Attachment.instantiate(db.get_first_row('SELECT * FROM attachments WHERE id=?', [data['upload']]))
+        assert_equal ['Issue', issue.id, 'return.txt'], [added.container_type, added.container_id, added.filename]
+        assert_equal 'New attachment', File.binread(added.diskfile)
+        assert_equal added.digest, Digest::SHA256.file(added.diskfile).hexdigest
+        assert_nil db.get_first_value("SELECT 1 FROM sqlite_schema WHERE name GLOB 'python_*'")
       end
     ensure
       Attachment.storage_path = input.to_s
@@ -9764,13 +9783,16 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def run_data_copy(root, attachment, token)
+  def run_data_copy(root, attachment, token, issue)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
-      import hashlib, json, sqlite3, sys
+      import asyncio, hashlib, json, sqlite3, sys
       from contextlib import closing
       from pathlib import Path
       sys.path.insert(0, sys.argv[1])
+      from python_core_attachment_writes import upload
+      from python_core_issue_mail import initialize
+      from python_core_issue_updates import update_issue
       from python_core_downloads import prepare_download
       from python_core_migrate import DATABASE, migrate
 
@@ -9792,11 +9814,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                                 "GET", (b"x-redmine-api-key", key), [])
       if result.status != 200:
           raise ValueError("Download failed")
-      print(json.dumps(dict(stats, download=hashlib.sha256(b"".join(result.chunks)).hexdigest())))
+      digest = hashlib.sha256(b"".join(result.chunks)).hexdigest()
+      path, files = output / DATABASE, output / "files"
+      initialize(path)
+      credential = (b"x-redmine-api-key", key)
+      payload = b"New attachment"
+
+      async def receive():
+          return {"type": "http.request", "body": payload}
+
+      response = asyncio.run(upload(path, files, {"format": "json"}, credential, b"filename=return.txt",
+                                    [(b"content-type", b"application/octet-stream")], len(payload), b"", receive))
+      if response.status != 201:
+          raise ValueError("Upload failed")
+      staged = json.loads(response.body)["upload"]
+      body = json.dumps({"issue": {"subject": "Edited in Python", "notes": "Return trial",
+                                  "uploads": [{"token": staged["token"]}]}}).encode()
+      response = update_issue(path, {"id": sys.argv[5], "format": "json"}, "PUT", credential, b"",
+                              [(b"content-type", b"application/json")], body, b"", files=files)
+      if response.status != 204:
+          raise ValueError("Issue update failed")
+      returned = root / "returned"
+      exported = migrate(path, files, returned, rails_template=source)
+      if migrate(path, files, returned, rails_template=source, verify=True) != exported:
+          raise ValueError("Return verification failed")
+      print(json.dumps(dict(stats, download=digest, exported=exported, upload=staged["id"])))
     PYTHON
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
-      root.to_s, attachment.id.to_s, :stdin_data => token.value
+      root.to_s, attachment.id.to_s, issue.id.to_s, :stdin_data => token.value
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

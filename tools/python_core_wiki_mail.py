@@ -16,6 +16,7 @@ from python_core_issue_mail import _mentions
 from python_core_notifications import NotificationQueue, eligible_project, recipients, render, translator
 from python_core_project_mail import mail_settings
 from python_core_wiki import SEGMENT_SAFE
+from python_core_queue_schema import create_wiki_mail
 from python_project_route import _sqlite_file
 
 
@@ -24,18 +25,7 @@ def initialize(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_wiki_notifications(
-                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, wiki_id INTEGER NOT NULL,
-                page_id INTEGER NOT NULL, title TEXT NOT NULL, author_id INTEGER NOT NULL,
-                version INTEGER NOT NULL, stamp TEXT NOT NULL, event TEXT NOT NULL, mentioned INTEGER NOT NULL,
-                user_id INTEGER NOT NULL, address_id INTEGER NOT NULL, address TEXT NOT NULL,
-                message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
-        """)
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_wiki_pending ON python_wiki_notifications(id) WHERE state='pending'
-        """)
+        create_wiki_mail(db)
         db.commit()
 
 

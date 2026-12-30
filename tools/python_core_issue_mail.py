@@ -20,6 +20,7 @@ from python_core_notifications import NotificationQueue, _suppress_self, render,
 from python_core_project_mail import mail_settings
 from python_core_users import principal_visible
 from python_core_watchers import watcher_visible
+from python_core_queue_schema import create_issue_mail
 from python_project_route import _sqlite_file
 
 
@@ -28,29 +29,7 @@ def initialize(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_issue_notifications(
-                id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL, issue_stamp TEXT NOT NULL,
-                author_id INTEGER NOT NULL, user_id INTEGER NOT NULL, address_id INTEGER NOT NULL,
-                address TEXT NOT NULL, message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
-        """)
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_issue_pending ON python_issue_notifications(id)
-            WHERE state='pending'
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_issue_updates(
-                id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL, issue_stamp TEXT NOT NULL,
-                author_id INTEGER NOT NULL, journal_id INTEGER NOT NULL, journal_stamp TEXT NOT NULL,
-                actor_id INTEGER NOT NULL, user_id INTEGER NOT NULL, address_id INTEGER NOT NULL,
-                address TEXT NOT NULL, message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
-        """)
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_issue_update_pending ON python_issue_updates(id)
-            WHERE state='pending'
-        """)
+        create_issue_mail(db)
         db.commit()
 
 

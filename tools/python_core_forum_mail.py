@@ -13,6 +13,7 @@ from python_core_custom_fields import _list_values
 from python_core_notifications import NotificationQueue, eligible_project, recipients, render, translator
 from python_core_project_mail import mail_settings
 from python_core_projects import assignees
+from python_core_queue_schema import create_forum_mail
 from python_project_route import _sqlite_file
 
 
@@ -21,18 +22,7 @@ def initialize(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_forum_notifications(
-                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, author_id INTEGER NOT NULL,
-                board_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, record_id INTEGER NOT NULL,
-                record_stamp TEXT NOT NULL, user_id INTEGER NOT NULL, address_id INTEGER NOT NULL,
-                address TEXT NOT NULL, message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
-        """)
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_forum_notifications_pending ON python_forum_notifications(id)
-            WHERE state='pending'
-        """)
+        create_forum_mail(db)
         db.commit()
 
 

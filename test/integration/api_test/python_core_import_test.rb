@@ -43,7 +43,10 @@ class Redmine::ApiTest::PythonCoreImportTest < Redmine::ApiTest::Base
       assert_equal 256, data['bytes']
       assert_equal attachment.digest, data['download']
       assert_equal original, attachment.reload.downloads
-      assert_equal original + 1, Attachment.instantiate(data['record']).downloads
+      Attachment.storage_path = root.join('returned', 'files').to_s
+      restored = Attachment.instantiate(data['record'])
+      assert_equal original + 1, restored.downloads
+      assert_equal payload, File.binread(restored.diskfile)
       assert_equal attachment.filename, data['record']['filename']
       assert_equal issue.subject, data['issue'].first
       assert_equal issue.estimated_hours, data['issue'].last
@@ -78,6 +81,7 @@ class Redmine::ApiTest::PythonCoreImportTest < Redmine::ApiTest::Base
       tools, engine, template, directory, socket, database, user, attachment, issue = sys.argv[1:]
       sys.path.insert(0, tools)
       from python_core_downloads import prepare_download
+      from python_core_migrate import DATABASE, migrate
       root = Path(directory)
       output = root / "output"
       def run(action):
@@ -93,7 +97,14 @@ class Redmine::ApiTest::PythonCoreImportTest < Redmine::ApiTest::Base
                                 "GET", (b"x-redmine-api-key", sys.stdin.buffer.read()), [])
       if result.status != 200:
           sys.exit("Authenticated download failed")
-      with closing(sqlite3.connect(path)) as db:
+      digest = hashlib.sha256(b"".join(result.chunks)).hexdigest()
+      returned = root / "returned"
+      exported = migrate(path, output / "files", returned, rails_template=Path(template))
+      if migrate(path, output / "files", returned, rails_template=Path(template), verify=True) != exported:
+          sys.exit("Return verification failed")
+      with closing(sqlite3.connect(returned / DATABASE)) as db:
+          if db.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'python_*'").fetchone():
+              sys.exit("Unexpected standalone schema")
           seq = db.execute("SELECT seq FROM sqlite_sequence WHERE name='tokens'").fetchone()[0]
           item = db.execute("SELECT subject,estimated_hours FROM issues WHERE id=?", (issue,)).fetchone()
           db.row_factory = sqlite3.Row
@@ -101,7 +112,7 @@ class Redmine::ApiTest::PythonCoreImportTest < Redmine::ApiTest::Base
       if run("verify").returncode != 1:
           sys.exit("A changed download count was accepted")
       print(json.dumps(dict(json.loads(copied.stdout), record=record, issue=item, sequence=seq,
-                            download=hashlib.sha256(b"".join(result.chunks)).hexdigest())))
+                            download=digest)))
     PYTHON
   end
 end

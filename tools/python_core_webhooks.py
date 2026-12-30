@@ -25,6 +25,7 @@ from python_core_projects import ProjectNotFound, ProjectUnavailable, add_custom
 from python_core_resources import resource_permissions
 from python_core_versions import read_versions
 from python_core_wiki import _page, wiki_item
+from python_core_queue_schema import create_webhooks
 from python_project_route import _sqlite_file
 
 
@@ -33,22 +34,7 @@ def initialize(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_webhook_deliveries(
-                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, webhook_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL, endpoint_hash BLOB NOT NULL, event TEXT NOT NULL,
-                payload BLOB NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at TEXT)
-        """)
-        columns = {row[1] for row in db.execute("PRAGMA table_info(python_webhook_deliveries)")}
-        if "wiki_page_id" not in columns:
-            db.execute("ALTER TABLE python_webhook_deliveries ADD COLUMN wiki_page_id INTEGER")
-        if "wiki_snapshot" not in columns:
-            db.execute("ALTER TABLE python_webhook_deliveries ADD COLUMN wiki_snapshot BLOB")
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_webhook_pending ON python_webhook_deliveries(id)
-            WHERE state='pending'
-        """)
+        create_webhooks(db)
         db.commit()
 
 

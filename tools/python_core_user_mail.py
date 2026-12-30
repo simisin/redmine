@@ -16,6 +16,7 @@ from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, user_mail_snap
 from python_core_account_links import LINKS, account_policy, delivery_link, require_mail_origin
 from python_core_notifications import NotificationQueue, translator
 from python_core_project_mail import envelope, mail_settings
+from python_core_queue_schema import create_user_mail
 from python_project_route import _sqlite_file
 
 
@@ -24,19 +25,7 @@ def initialize(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS python_user_notifications(
-                id INTEGER PRIMARY KEY, kind TEXT NOT NULL, actor_login TEXT NOT NULL, subject_login TEXT NOT NULL,
-                user_id INTEGER NOT NULL, address_id INTEGER NOT NULL, address TEXT NOT NULL,
-                message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
-        """)
-        if "event_address" not in {row[1] for row in db.execute("PRAGMA table_info(python_user_notifications)")}:
-            db.execute("ALTER TABLE python_user_notifications ADD COLUMN event_address TEXT")
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS python_user_pending ON python_user_notifications(id)
-            WHERE state='pending'
-        """)
+        create_user_mail(db)
         db.commit()
 
 
