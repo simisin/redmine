@@ -29,8 +29,8 @@ font-weight:600;background:#115b54}.references li button{background:#fbe7df;colo
 
 
 def changeset(db, repo):
-    rows = db.execute("""SELECT id,committer,user_id,committed_on FROM changesets
-        WHERE repository_id=? AND scmid=? LIMIT 2""", (repo.id, repo.revision)).fetchall()
+    rows = db.execute(f"""SELECT id,committer,user_id,committed_on FROM changesets
+        WHERE repository_id=? AND {repo.column}=? LIMIT 2""", (repo.id, repo.revision)).fetchall()
     if len(rows) != 1:
         raise ProjectNotFound
     return rows[0]

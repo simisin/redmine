@@ -2476,6 +2476,29 @@ same-origin POSTs and an action-specific token. The JSON and XML write
 routes remain header-only. Restore `read` to disable manual changes or
 `off` to disable browser repository access, then restart.
 
+#### Browse local Subversion history
+
+The same repository read modes also support local Subversion repositories.
+Install `svn`, `svnlook` and `prlimit` on Linux. Register a whole repository
+directly under the operator-owned root. Set both Redmine URLs to its
+canonical file URI and import its history with the private repository
+service. In the browser service's `REDMINE_GIT_SYNC_REGISTRY`, map the
+numeric **repository** ID to the absolute directory path. Keep the Git
+sync worker's registry separate and Git-only.
+
+Open **Repository** or `/projects/:project/repository/:identifier`.
+Files, downloads, annotations, history, diffs and statistics use the
+last imported numeric revision or an earlier imported revision. Related
+issues use the same visibility and write controls as Git. Refresh history
+through the private service. The browser never imports newer SVN revisions.
+
+Use a private temporary directory for the service. Only Subversion diff
+and blame need scratch files, limited to 2 MiB per file and removed after
+each command. Large files or histories may exceed the browser limits.
+Remote repositories, subdirectory roots and Git host bindings are
+unsupported for this adapter. Preserve the identity of each registered
+repository across imports and remove its approval before replacing it.
+
 #### Refresh trusted local Git history
 
 To opt in, first import an ordinary single-branch bare Git repository

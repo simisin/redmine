@@ -5,6 +5,8 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,14 +18,20 @@ from python_core_git_events import require
 from python_core_git_worker_common import stamp
 
 
-def _run(argv, *, timeout, output_limit, memory_limit=512 * 1024**2, failure_code="git_failed", env=None):
+def _run(argv, *, timeout, output_limit, memory_limit=512 * 1024**2, failure_code="git_failed", env=None,
+         scratch_limit=0):
     # Never run a Python pre-exec callback in an ASGI thread or inherit service credentials.
     environment = {k: v for k, v in (env or {}).items() if k.startswith("GIT_")}
     environment.update(PATH="/usr/bin:/bin", HOME="/nonexistent", LC_ALL="C.UTF-8", GIT_ATTR_NOSYSTEM="1")
-    command = ["/usr/bin/prlimit", f"--as={memory_limit}", "--cpu=20", "--core=0", "--fsize=0", "--", *argv]
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          cwd="/", env=environment, start_new_session=True) as process:
-        return worker.bounded_output(process, timeout, output_limit, failure_code)
+    command = ["/usr/bin/prlimit", f"--as={memory_limit}", "--cpu=20", "--core=0",
+               f"--fsize={scratch_limit}", "--", *argv]
+    # Subversion diff and blame materialize revisions in temporary files.
+    with tempfile.TemporaryDirectory() if scratch_limit else nullcontext() as scratch:
+        if scratch:
+            environment["TMPDIR"] = scratch
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              cwd="/", env=environment, start_new_session=True) as process:
+            return worker.bounded_output(process, timeout, output_limit, failure_code)
 
 
 class LocalGit(worker.LocalGit):
