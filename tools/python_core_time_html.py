@@ -5,6 +5,7 @@ import secrets
 from html import escape
 from urllib.parse import urlencode
 
+import python_core_time_filters as custom
 from python_core_issue_bulk_form import STYLE, page
 from python_core_issue_fields import custom_html
 from python_core_issue_list import SCRIPT, _column_picker, _select as dropdown
@@ -13,7 +14,7 @@ from python_core_projects import global_permission
 from python_core_queries import query_page
 from python_core_query_writes import rights
 from python_core_time_form import log_projects
-from python_core_time_queries import GROUP_MENU, ISSUE_LABELS
+from python_core_time_queries import GROUP_MENU, ISSUE_LABELS, LABELS
 from python_core_time_writes import _loggable
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -44,6 +45,19 @@ td::before{content:attr(data-label);font-weight:600;color:#42566e}td:first-child
 #time-report td{column-gap:.5rem}#time-report .total{font-weight:700;background:#edf3fa}
 }
 """
+
+
+def time_controls(db, access, pid, params):
+    status = ""
+    if custom.project_status_available(db, pid):
+        value = escape(params.get("project.status", ""))
+        status = f'<label>{LABELS["project.status"]}<input type="text" name="project.status" value="{value}"></label>'
+    return status + issue_controls(pid, params) + custom.controls(custom.available(db, access, pid), params)
+
+
+def retained_filters(params, excluded):
+    visible = set(ISSUE_LABELS) | custom.names(params) | {"project.status"} | excluded
+    return "".join(_hidden(key, value) for key, value in params.items() if key not in visible)
 
 
 def issue_controls(pid, params):
@@ -121,10 +135,9 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
             kind = "text" if name == "issue_id" else "date"
             parts.append(f'<label>{label}<input type="{kind}" name="{name}" '
                          f'value="{escape(params.get(name, ""))}"></label>')
-        parts.append(issue_controls(pid, params))
+        parts.append(time_controls(db, access, pid, params))
         parts.append(dropdown("group_by", "Group by", GROUP_MENU, params.get("group_by", "")))
-        parts.extend(_hidden(k, v) for k, v in params.items()
-                     if k not in filters and k not in ISSUE_LABELS and k not in ("c[]", "group_by"))
+        parts.append(retained_filters(params, filters.keys() | {"c[]", "group_by"}))
         parts.append(_column_picker(available, selected, include_id=False))
         parts.append('<button type="submit">Apply</button>')
         if query_writes and rights(db, access, pid, time=True)[0]:

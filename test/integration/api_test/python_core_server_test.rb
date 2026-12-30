@@ -547,6 +547,44 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser time custom filters share Rails queries and scope all exports' do
+    with_time_browser do |user, project|
+      @browser_queries = true
+      @browser_time = 'read'
+      field = TimeEntryCustomField.create!(:name => 'Invoice units', :field_format => 'int', :is_filter => true)
+      phase = IssueCustomField.generate!(:field_format => 'string', :tracker_ids => [1], :is_for_all => true,
+                                         :is_filter => true)
+      issue = Issue.generate!(:project => project, :tracker_id => 1)
+      issue.custom_field_values = {phase.id.to_s => 'Morning'}
+      issue.save!
+      visible = TimeEntry.generate!(:issue => issue, :user => user, :hours => 1.75)
+      visible.custom_field_values = {field.id.to_s => '8'}
+      visible.save!
+      TimeEntry.generate!(:issue => issue, :hours => 2)
+      attrs = {'query[name]' => 'Invoice', "cf_#{field.id}" => '>=5', "issue.cf_#{phase.id}" => '~Morning',
+               'project.status' => '1', 'sort' => 'hours:desc'}
+      fields = browser_fields('/queries/new?type=TimeEntryQuery', '/queries')
+      browse('/queries', fields.merge(attrs), :status => 302)
+      saved = TimeEntryQuery.find_by!(:user => user, :name => 'Invoice')
+      User.current = user
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal [visible.id], saved.results_scope.map(&:id)
+      filter = "query_id=#{saved.id}"
+      listing = browse("/time_entries?#{filter}")
+      assert_equal ["time-entry-#{visible.id}"], listing.css('tr.time-entry').pluck('id')
+      assert_includes browse("/time_entries/report.csv?criteria[]=issue&#{filter}&encoding=UTF-8").text, '1.75'
+      assert_equal 2, browse("/time_entries.csv?#{filter}&encoding=UTF-8").text.lines.size
+      assert_equal 1, browse("/time_entries.atom?#{filter}").css('entry').size
+      edit = browse("/queries/#{saved.id}/edit")
+      assert_equal '>=5', edit.at_css("input[name='cf_#{field.id}']")['value']
+    ensure
+      User.current = nil
+      saved&.destroy!
+      field&.destroy!
+      phase&.destroy!
+    end
+  end
+
   test 'direct browser time queries retain their type and filter lists, reports and exports' do
     with_time_browser do |user, project|
       @browser_queries = true

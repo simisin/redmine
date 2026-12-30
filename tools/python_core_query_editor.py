@@ -8,6 +8,7 @@ from html import escape
 import python_core_gantt_query as chart
 import python_core_project_filters as project_filters
 import python_core_search_filters as search_filters
+import python_core_time_filters as time_filters
 import python_core_time_queries as time_queries
 from python_catalog import WriteOperation
 from python_core_issue_columns import _selection, choices
@@ -15,7 +16,7 @@ from python_core_issue_includes import _rows
 from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
 from python_core_issues import GROUPS, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
-from python_core_queries import saved_query
+from python_core_queries import TIME_CUSTOM_FIELD, saved_query
 from python_core_query_writes import current, definition, read_definition, remove, rights, save
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -120,7 +121,7 @@ def _definition(db, access, pid, params, time, schedule, browser):
 
 
 def _draft(db, access, pid, row, time, schedule, browser, search):
-    params = time_queries.read_definition(row, browser=browser) if time else read_definition(
+    params = time_queries.read_definition(db, access, row, browser=browser) if time else read_definition(
         row, schedule=schedule, browser=browser, search=search
     )
     if params is not None:
@@ -215,7 +216,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             extra.update({"authenticity_token", project_filters.VALUES})
     if not writing and not route["id"]:
         extra.update(chart.OPTIONS)
-    params = _parameters(body if writing else query, form=writing, extra=extra)
+    params = _parameters(body if writing else query, form=writing, extra=extra, dynamic=TIME_CUSTOM_FIELD)
     schedules = params.keys() & {"gantt", "calendar"}
     schedule = next(iter(schedules), None)
     if len(schedules) > 1 or (schedule and params.pop(schedule) != "1"):
@@ -279,7 +280,10 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         base = f"/projects/{pid}" if pid else ""
         time = kind == "TimeEntryQuery"
         issue_filters = FILTERS | {"author_id"} if browser else FILTERS
-        filters = time_queries.DIRECT if time else issue_filters
+        custom = time_filters.names(params)
+        if custom and not time:
+            raise InvalidProjectQuery
+        filters = time_queries.DIRECT | custom if time else issue_filters
         if time:
             if params.keys() & (search_filters.FIELDS - {"project_scope"}):
                 raise InvalidProjectQuery

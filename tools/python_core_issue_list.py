@@ -281,7 +281,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     return WikiDocument(content, "html", None, policy), access.uid, pid, metadata["limit"]
 
 
-def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
+def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=None):
     # Rails sends one c[] per column. Other parameters remain single-valued.
     if len(query) > (32768 if form else 8192):
         raise InvalidProjectQuery
@@ -317,7 +317,7 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
                 if value in columns:
                     raise InvalidProjectQuery
                 columns.append(value)
-        elif name in allowed and name not in params:
+        elif name not in params and (name in allowed or dynamic and dynamic.fullmatch(name)):
             params[name] = value
         else:
             raise InvalidProjectQuery
