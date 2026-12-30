@@ -167,9 +167,13 @@ def overview(db, caller, project, language, enabled, jump, policy, bookmark, ses
     context = tree if policy.get("display_subprojects_issues", "1") == "1" else scope(db, caller, pid, False)
     links = _navigation(db, pid, context, enabled, session=session)
     if session:
-        if (session.git_hosts and project["status"] == 1 and permitted(db, caller, pid, "manage_repository")
+        if ((session.git_hosts or "repository_admin" in enabled) and project["status"] == 1
+                and permitted(db, caller, pid, "manage_repository")
                 and db.execute("SELECT 1 FROM enabled_modules WHERE project_id=? AND name='repository'", (pid,)).fetchone()):
-            links["git_host_connections"] = "Git hosts"
+            if "repository_admin" in enabled:
+                links["settings/repositories"] = "Repository settings"
+            if session.git_hosts:
+                links["git_host_connections"] = "Git hosts"
         if session.search:
             links["search"] = "Search project"
         if "settings" in links and (project["status"] != 1 or not permitted(db, caller, pid, "edit_project")):

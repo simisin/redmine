@@ -58,6 +58,7 @@ from python_core_field_admin import FIELD_ADMIN, field_admin, field_methods
 from python_core_workflow_admin import WORKFLOW_ADMIN, WORKFLOW_LIMIT, workflow_admin, workflow_methods
 from python_core_role_admin import ROLE_ADMIN, role_admin, role_methods
 from python_core_project_writes import PROJECT_ACTION_PATH, change_project
+import python_core_repository_admin as repository_admin
 from python_core_repositories import (
     FETCH as FETCH_CHANGESETS, LINK as CHANGESET_LINK, ROUTE as REPOSITORY, change_repository, read_repository,
 )
@@ -170,6 +171,7 @@ class PythonCore:
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
                  repository_mode: str = "off", repository_write_mode: str = "off", browser_repository_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
+                 browser_repository_admin_mode: str = "off",
                  fetch_registry: Path | None = None, fetch_locks: Path | None = None, fetch_writer: str | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_gantt_preference_mode: str = "off", browser_relation_mode: str = "off",
@@ -361,7 +363,7 @@ class PythonCore:
         if browser_search_mode not in ("off", "read") or browser_search_mode == "read" and not self.browser_projects:
             raise ValueError("Browser search requires project access and supports only read mode")
         self.browser_search = browser_search_mode == "read"
-        for mode in (browser_project_settings_mode, browser_membership_mode, browser_roadmap_mode,
+        for mode in (browser_project_settings_mode, browser_membership_mode, browser_roadmap_mode, browser_repository_admin_mode,
                      browser_project_file_mode, browser_project_admin_mode, browser_project_activity_mode):
             if mode not in ("off", "read", "edit"):
                 raise ValueError("Invalid browser project feature mode")
@@ -505,6 +507,7 @@ class PythonCore:
             raise ValueError("Browser repositories require browser projects")
         if browser_repository_mode == "read+links" and not self.browser_issues:
             raise ValueError("Browser revision links require browser issue reads")
+        self.browser_repository_admin_mode = browser_repository_admin_mode
         self.browser_repository_mode = browser_repository_mode
         if browser_git_host_mode != "off" and not self.browser_projects:
             raise ValueError("Git host pages require local browser projects")
@@ -708,6 +711,11 @@ class PythonCore:
         autocomplete = AUTOCOMPLETE.fullmatch(path) if use_projects and self.browser_search else None
         if autocomplete and not (use_wiki if autocomplete["kind"] == "wiki_pages" else self.browser_issues):
             return await respond(404)
+        use_repository_admin = use_projects and self.browser_repository_admin_mode != "off"
+        repo_admin = repository_admin.match(path, scope.get("query_string", b"")) if use_repository_admin else None
+        repo_edit = self.browser_repository_admin_mode == "edit"
+        if repo_admin and repo_admin["id"] and repo_admin["action"] != "committers" and not repo_edit:
+            return await respond(404)
         use_repository = use_projects and self.browser_repository_mode != "off"
         use_links = use_repository and self.browser_repository_mode == "read+links"
         repository = REPOSITORY.fullmatch(path) if use_repository or self.repository_mode != "off" else None
@@ -852,7 +860,7 @@ class PythonCore:
         if not browser_fields and self.field_admin_mode == "off":
             field_page = None
         if server and not (browser or site_page or browser_deletion or browser_project or wizard or project or action or binary or time_issue or download or group_users
-                           or search_page or autocomplete or repository or related or fetch or file_page or attachment_form or git_page
+                           or search_page or autocomplete or repo_admin or repository or related or fetch or file_page or attachment_form or git_page
                            or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_form or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
@@ -886,8 +894,10 @@ class PythonCore:
         browser_files = use_files and file_page
         if browser_roadmap and roadmap["view"] == "/status_by":
             return await respond(404)
-        if field_page or roadmap or forum:
+        if field_page or roadmap or forum or repo_admin:
             settings = None
+        if repo_admin:
+            member_page = None
         if member_page and member_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) <= 2048 and unquote_to_bytes(raw_tab) == b"tab=members":
@@ -925,7 +935,7 @@ class PythonCore:
         browser_editor = (site_page or delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_deletion or browser_settings or browser_members or browser_roadmap
                           or browser_files or browser_content or content_reaction or browser_users or browser_groups
-                          or browser_roles or browser_workflows or browser_fields or browser_import or attachment_form or archive or git_page)
+                          or browser_roles or browser_workflows or browser_fields or browser_import or attachment_form or archive or git_page or repo_admin)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
                                 (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
@@ -939,7 +949,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = (browser or git_page or attachment_form or delegated or subscription or content_reaction or reaction_form or journal_diff
+        dynamic = (browser or git_page or repo_admin or attachment_form or delegated or subscription or content_reaction or reaction_form or journal_diff
                    or quote_form or journal or journal_form or watcher_form
                    or relation_form or search_page or autocomplete
                    or browser_upload or wiki_stream or related or repository or fetch or project or action or resource or queries
@@ -1015,7 +1025,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if git_page:
+        if repo_admin:
+            allowed = repository_admin.methods(repo_admin, repo_edit)
+        elif git_page:
             if git_page["events"]:
                 allowed = ("GET", "HEAD")
             elif git_page["cid"]:
@@ -1217,7 +1229,7 @@ class PythonCore:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
             elif not (browser or site_page or browser_deletion or browser_project or related or fetch or issue_interaction or browser_upload or delegated or subscription
-                      or project or binary or attachment_form or git_page or time_page or time_entry or time_issue or group or group_users or membership or user
+                      or project or binary or attachment_form or git_page or repo_admin or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or field_page or management or settings or category or version
                       or roadmap or file_page or relation or gantt_save
@@ -1234,7 +1246,7 @@ class PythonCore:
         lengths = [v for k, v in headers if k == b"content-length"]
         delete_with_body = delegated or subscription or emails or query_form or delete_form or time_page or admin_page
         optional_body = action or wiki_action or (method == "DELETE" and not delete_with_body)
-        editing = (git_page or attachment_form or quote_form or journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
+        editing = (git_page or repo_admin or attachment_form or quote_form or journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if streaming else 6 if editing else 4
@@ -1560,6 +1572,12 @@ class PythonCore:
                         return await respond(*browser_response(result))
                     if archive:
                         return await asyncio.to_thread(prepare_archive, self.database, self.files, download, method, session)
+                    if repo_admin:
+                        result = await asyncio.to_thread(
+                            repository_admin.repository_admin, self.database, repo_admin, method, session, raw_query,
+                            headers, bytes(payload), writable=repo_edit,
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if git_page:
                         result = await asyncio.to_thread(
                             self.git_pages.handle, self.database, git_page, method, session, raw_query,
@@ -1684,6 +1702,8 @@ class PythonCore:
                             enabled.add("wiki")
                         if use_files:
                             enabled.add("files")
+                        if use_repository_admin:
+                            enabled.add("repository_admin")
                         if use_repository:
                             enabled.add("repository")
                         if use_management:
@@ -2336,6 +2356,7 @@ def create_app() -> PythonCore:
         project_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_DELETE_MODE", "off"),
         project_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE", "off"),
         directory_mode=os.environ.get("REDMINE_PYTHON_CORE_DIRECTORY_MODE", "off"),
+        browser_repository_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_ADMIN_MODE", "off"),
         browser_repository_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_MODE", "off"),
         repository_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_MODE", "off"),
         repository_write_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_WRITE_MODE", "off"),

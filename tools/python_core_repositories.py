@@ -29,14 +29,14 @@ LAST_PAGE = 9999
 MAX_EDGES = 8
 ROUTE = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository"
-    r"(?:/(?P<repo>[a-zA-Z0-9_-]{1,100})"
+    r"(?:/(?P<repo>[a-zA-Z0-9_-]{1,255})"
     rf"(?:/(?P<log>revisions)(?:/(?P<rev>{SHA}))?|/(?P<single>revision))?"
     r"(?:/(?P<action>browse|show|entry|raw|changes|annotate|diff|statistics|graph)"
     r"(?P<extension>\.diff|\.json)?(?:/(?P<path>.+))?)?)?"
 )
-FETCH = re.compile(r"/projects/[a-zA-Z0-9_-]{1,100}/repository/[a-zA-Z0-9_-]{1,100}/fetch_changesets")
+FETCH = re.compile(r"/projects/[a-zA-Z0-9_-]{1,100}/repository/[a-zA-Z0-9_-]{1,255}/fetch_changesets")
 LINK = re.compile(
-    r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository/(?P<repo>[a-zA-Z0-9_-]{1,100})"
+    r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository/(?P<repo>[a-zA-Z0-9_-]{1,255})"
     rf"/revisions/(?P<rev>{SHA})/issues(?:/(?P<iid>[1-9][0-9]{{0,18}}))?(?:\.(?P<format>json|xml))?"
 )
 IMPORTED = """r.type='Repository::Git'
@@ -282,7 +282,7 @@ def change_repository(database, credential, route, method, query, headers, body,
 
 def _switcher(db, repo, mapping, key):
     """List only other imported, registered repositories in the authorized project."""
-    rows = db.execute(f"""SELECT id,substr(identifier,1,100),url FROM repositories r
+    rows = db.execute(f"""SELECT id,substr(identifier,1,255),url FROM repositories r
         WHERE project_id=? AND id<>? AND {ELIGIBLE} ORDER BY CASE WHEN is_default THEN 0 ELSE 1 END,id LIMIT ?""",
                       (repo.project, repo.id, MAX_ROWS))
     items = []

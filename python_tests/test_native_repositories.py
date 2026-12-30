@@ -312,6 +312,143 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(403, result.status_code)
             self.assertFalse(self.linked())
 
+    def admin_client(self, mode="edit"):
+        return self.core._browser(browser_project_mode="read", browser_repository_admin_mode=mode,
+                                  browser_membership_mode="edit", browser_project_settings_mode="edit")
+
+    def allow_repository_admin(self):
+        self.db.executescript("UPDATE roles SET permissions=permissions || '- :manage_repository\n' WHERE id=9")
+
+    async def test_repository_admin_settings_modes_and_authority(self):
+        password = self.browser_password()
+        tab = "/projects/cookbook/settings/repositories"
+        path = "/repositories/1/committers"
+        with self.assertRaises(ValueError):
+            self.core._browser(browser_repository_admin_mode="edit")
+        async with self.admin_client("off") as client:
+            await self.core._sign_in(client, password)
+            self.assertEqual(404, (await client.get(tab)).status_code)
+        async with self.admin_client("read") as client:
+            self.assertEqual("/login", (await client.get(tab)).headers["location"])
+            await self.core._sign_in(client, password)
+            self.assertEqual(403, (await client.get(tab)).status_code)
+            self.assertEqual(403, (await client.get(path)).status_code)
+            self.allow_repository_admin()
+            self.assertIn(f'href="{tab}"', (await client.get("/projects/cookbook")).text)
+            for url in (tab, "/projects/1/settings?tab=repositories"):
+                result = await client.get(url)
+                self.assertEqual(200, result.status_code)
+                self.assertIn(f'href="{path}"', result.text)
+                self.assertNotIn(str(self.mirror), result.text)
+                self.assertNotIn("/edit", result.text)
+            self.assertEqual(200, (await client.head(path)).status_code)
+            self.assertNotIn("<form", (await client.get(path)).text)
+            self.assertEqual(405, (await client.post(path, data={"action": "save"})).status_code)
+            self.assertEqual(404, (await client.get("/repositories/1/edit")).status_code)
+            self.assertEqual(404, (await client.get(path, headers=self.key)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='repository'")
+            self.assertEqual(403, (await client.get(path)).status_code)
+
+    async def test_repository_admin_default_and_frozen_identifier(self):
+        password = self.browser_password()
+        self.allow_repository_admin()
+        self.add_repository()
+        self.db.executescript("UPDATE repositories SET identifier='' WHERE id=2")
+        path = "/repositories/2"
+        origin = {"Origin": "https://redmine.example"}
+        async with self.admin_client() as client:
+            await self.core._sign_in(client, password)
+            fields = self.core._project_form_fields(await client.get(path + "/edit"))
+            fields.update({"_method": "put", "repository[is_default]": "1"})
+            for value in ("main", "entry", "123", "a.b", "a" * 256):
+                data = fields | {"repository[identifier]": value}
+                self.assertEqual(422, (await client.post(path, data=data, headers=origin)).status_code)
+            longest = "a" * 255
+            data = fields | {"repository[identifier]": longest}
+            forged = data | {"repository[url]": "/unapproved"}
+            self.assertEqual(400, (await client.post(path, data=forged, headers=origin)).status_code)
+            self.assertEqual(403, (await client.post(path, data=data)).status_code)
+            result = await client.post(path, data=data, headers=origin)
+            self.assertEqual("/projects/cookbook/settings/repositories", result.headers["location"])
+            self.assertEqual([(2, longest)], self.db.execute(
+                "SELECT id,identifier FROM repositories WHERE is_default=1 AND project_id=1").fetchall())
+            self.assertEqual(409, (await client.post(path, data=data, headers=origin)).status_code)
+            data.update(self.core._project_form_fields(await client.get(path + "/edit")))
+            data["repository[identifier]"] = "renamed"
+            self.assertEqual(400, (await client.post(path, data=data, headers=origin)).status_code)
+            self.assertEqual(longest, self.db.execute("SELECT identifier FROM repositories WHERE id=2").fetchone()[0])
+        async with self.browser() as client:
+            await self.core._sign_in(client, password)
+            self.assertEqual(200, (await client.get(f"{self.base}/{longest}")).status_code)
+            self.assertEqual(404, (await client.get(f"{self.base}/{longest}a")).status_code)
+
+    async def test_repository_admin_committer_scope_mixed_and_stale(self):
+        password = self.browser_password()
+        self.allow_repository_admin()
+        self.add_repository()
+        self.db.executescript("""UPDATE changesets SET committer='A <script>';
+            UPDATE changesets SET user_id=23 WHERE id=(SELECT MIN(id) FROM changesets);""")
+        path = "/repositories/1/committers"
+        origin = {"Origin": "https://redmine.example"}
+        async with self.admin_client() as client:
+            await self.core._sign_in(client, password)
+            result = await client.get(path)
+            self.assertIn("Mixed assignments", result.text)
+            self.assertIn("(#21)", result.text)
+            self.assertIn("A &lt;script&gt;", result.text)
+            self.assertNotIn('value="23"', result.text)
+            fields = self.core._project_form_fields(result)
+            field = re.search(r'name="(committers\[\d+\])"', result.text)[1]
+            for value in ("23", "22", "999"):
+                response = await client.post(path, data=fields | {field: value}, headers=origin)
+                self.assertEqual(403, response.status_code)
+            self.assertEqual(302, (await client.post(path, data=fields | {field: "keep"}, headers=origin)).status_code)
+            self.assertEqual(1, self.db.execute("SELECT COUNT(*) FROM changesets WHERE user_id=23").fetchone()[0])
+            data = fields | {field: "21"}
+            self.assertEqual(403, (await client.post(path, data={field: "21", "revision": fields["revision"]},
+                                                     headers=origin)).status_code)
+            self.assertEqual(302, (await client.post(path, data=data, headers=origin)).status_code)
+            self.assertEqual([(1, 2)], self.db.execute(
+                "SELECT repository_id,COUNT(*) FROM changesets WHERE user_id=21 GROUP BY repository_id").fetchall())
+            self.assertEqual(409, (await client.post(path, data=data, headers=origin)).status_code)
+            blank = self.core._project_form_fields(await client.get(path)) | {field: ""}
+            self.assertEqual(302, (await client.post(path, data=blank, headers=origin)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM changesets WHERE user_id IS NOT NULL").fetchone())
+            updated = self.core._project_form_fields(await client.get(path)) | {field: "21"}
+            self.db.executescript("INSERT INTO changesets(repository_id,committer) VALUES(1,'A <script>')")
+            self.assertEqual(409, (await client.post(path, data=updated, headers=origin)).status_code)
+            updated = self.core._project_form_fields(await client.get(path)) | {field: "21"}
+            self.db.executescript("INSERT INTO members(id,user_id,project_id) VALUES(99,23,1)")
+            self.assertEqual(409, (await client.post(path, data=updated, headers=origin)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_changesets\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(path, data=updated, headers=origin)).status_code)
+
+    async def test_repository_admin_committer_pagination_and_future_git_attribution(self):
+        password, options = self.local_fetch()
+        self.db.executescript("UPDATE changesets SET committer='Fixture <test@example.invalid>'")
+        with self.db:
+            self.db.executemany("INSERT INTO changesets(repository_id,committer) VALUES(1,?)",
+                                [(f"Author {i}",) for i in range(25)])
+        path = "/repositories/1/committers"
+        async with self.browser(browser_repository_admin_mode="edit", **options) as client:
+            await self.core._sign_in(client, password)
+            result = await client.get(path)
+            self.assertIn("?page=2", result.text)
+            self.assertNotIn("Author 24", result.text)
+            self.assertEqual(404, (await client.get(path + "?page=3")).status_code)
+            other = await client.get(path + "?page=2")
+            self.assertIn("Author 24", other.text)
+            fields = self.core._project_form_fields(result)
+            names = re.findall(r'name="(committers\[\d+\])"', result.text)
+            self.assertEqual(25, len(names))
+            fields.update(dict.fromkeys(names, "keep"))
+            fields[names[0]] = "21"
+            origin = {"Origin": "https://redmine.example"}
+            self.assertEqual(403, (await client.post(path + "?page=2", data=fields, headers=origin)).status_code)
+            self.assertEqual(302, (await client.post(path, data=fields, headers=origin)).status_code)
+            self.assertEqual(200, (await client.get(self.base)).status_code)
+            self.assertEqual((21,), self.db.execute("SELECT user_id FROM changesets WHERE scmid=?", (self.new_head,)).fetchone())
+
     def local_fetch(self):
         password = self.browser_password()
         self.db.executescript(DELIVERY_SCHEMA + """

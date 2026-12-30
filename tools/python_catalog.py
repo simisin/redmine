@@ -873,6 +873,11 @@ class WriteOperation(Enum):
     BROWSER_SESSION = frozenset({
         (sqlite3.SQLITE_UPDATE, "tokens", "updated_on"),
     })
+    BROWSER_REPOSITORY = BROWSER_SESSION | {
+        (sqlite3.SQLITE_UPDATE, "repositories", "identifier"),
+        (sqlite3.SQLITE_UPDATE, "repositories", "is_default"),
+    }
+    BROWSER_COMMITTERS = BROWSER_SESSION | {(sqlite3.SQLITE_UPDATE, "changesets", "user_id")}
     BROWSER_GENERAL_SETTINGS = BROWSER_SESSION | {
         (sqlite3.SQLITE_INSERT, "settings", None),
         (sqlite3.SQLITE_UPDATE, "settings", "value"),
@@ -1068,8 +1073,9 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
     if operation in (WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH) and git_worker != "sys":
         raise ValueError("Repository management requires a private service")
     if not local and operation in (WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
-                                   WriteOperation.BROWSER_DISABLE_TWOFA):
-        raise ValueError("Site settings require a local browser")
+                                   WriteOperation.BROWSER_DISABLE_TWOFA, WriteOperation.BROWSER_REPOSITORY,
+                                   WriteOperation.BROWSER_COMMITTERS):
+        raise ValueError("These settings require a local browser")
     if project_worker and (worker or local or anonymous or delivery or record_token_use or operation not in (
             WriteOperation.SCHEDULE_PROJECT, WriteOperation.DELETE_PROJECT, WriteOperation.DELIVER_PROJECT)):
         raise ValueError("Unsupported local project worker operation")
@@ -1220,8 +1226,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                          WriteOperation.BROWSER_ACTIVATE, WriteOperation.BROWSER_SEND_LINK,
                          WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_DASHBOARD,
                          WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
-                         WriteOperation.BROWSER_DISABLE_TWOFA,
-                         WriteOperation.BROWSER_ADD_EMAIL,
+                         WriteOperation.BROWSER_DISABLE_TWOFA, WriteOperation.BROWSER_REPOSITORY,
+                         WriteOperation.BROWSER_COMMITTERS, WriteOperation.BROWSER_ADD_EMAIL,
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")
     return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, local=True)
