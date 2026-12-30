@@ -144,8 +144,12 @@ def new_preview(query):
 
 def _new_form(path, route, credential, query, method, headers, body, files, session):
     params = query_parameters(query, {*CONTEXT, "copy_from", "lock_version", "issue[tracker_id]",
-                                      "issue[status_id]", "issue[parent_issue_id]"})
+                                      "issue[status_id]", "issue[parent_issue_id]", "issue[fixed_version_id]"})
     parent = params.pop("issue[parent_issue_id]", None)
+    version = params.pop("issue[fixed_version_id]", None)
+    if version is not None and (method == "POST" or not route["key"] or route["copy"]
+                                or "copy_from" in params or parent is not None):
+        raise InvalidProjectQuery
     if parent is not None and (method == "POST" or route["copy"] or "copy_from" in params):
         raise InvalidProjectQuery
     for name in ("tracker_id", "status_id"):
@@ -173,6 +177,11 @@ def _new_form(path, route, credential, query, method, headers, body, files, sess
         if result is None:
             return WriteResponse(409)
         project, issue, fields, custom, selection = result
+        if version is not None:
+            vid = identifier(version)
+            if vid not in fields.get("fixed_version_id", {}):
+                raise ProjectUnavailable
+            issue["fixed_version_id"] = selection["fixed_version_id"] = vid
         if parent is not None:
             _, _, source = visible_source(db, caller, identifier(parent))
             if ("parent_issue_id" not in fields or source["project_id"] != project["id"]

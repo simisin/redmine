@@ -6030,6 +6030,41 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser roadmap matches Rails release progress and creates a version issue' do
+    modes = {'ROADMAP_MODE' => 'read', 'ISSUE_MODE' => 'read', 'ISSUE_WRITE_MODE' => 'create'}
+    with_project_browser(modes) do |user, project, base|
+      release = Version.generate!(:project => project, :name => 'Test release')
+      planned = Issue.generate!(:project => project, :fixed_version => release, :estimated_hours => 1, :status_id => 1)
+      done = Issue.generate!(:project => project, :fixed_version => release, :estimated_hours => 3, :status_id => 5)
+      report = browse("/versions/#{release.id}")
+      User.current = user
+      visible = release.visible_fixed_issues
+      assert_includes report.text, "#{visible.completed_percent.round}% complete"
+      assert_includes report.text, "#{visible.closed_percent.round}% closed by weight"
+      summary = browse("#{base}/roadmap").at_css("#version-#{release.id}")
+      counts = summary.css('.counts a').index_by(&:text)
+      assert_equal ['2 total', '1 open', '1 closed'], counts.keys
+      {'1 open' => planned, '1 closed' => done}.each do |label, issue|
+        page = browse(counts[label]['href'])
+        assert_equal ["/issues/#{issue.id}"], page.css('a.subject').pluck('href')
+      end
+      group = report.at_css('.by-project a')
+      assert_equal 2, browse(group['href']).css('a.subject').size
+      link = report.at_css("a[href*='/issues/new?']")['href']
+      form = browse(link)
+      target = form.at_css('#issue_fixed_version_id option[selected]')['value']
+      assert_equal release.id.to_s, target
+      attrs = {:subject => 'New release work', :tracker_id => 1, :fixed_version_id => target}
+      browse("/projects/#{project.id}/issues", {:issue => attrs}, :status => 201, :csrf => issue_editor_token(form))
+      assert_equal release.id, project.issues.find_by!(:subject => attrs[:subject]).fixed_version_id
+      release.update!(:status => 'locked')
+      assert_nil browse("/versions/#{release.id}").at_css("a[href*='/issues/new?']")
+      browse(link, :status => 403)
+    ensure
+      User.current = nil
+    end
+  end
+
   test 'direct browser projects manage versions and categories from release pages' do
     with_project_browser('ROADMAP_MODE' => 'edit') do |_user, project, base|
       list = "#{base}/versions"

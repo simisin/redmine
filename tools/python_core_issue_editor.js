@@ -3,7 +3,9 @@
   "use strict";
   let form, controls, initial, files, message;
   const staged = new WeakMap();
-  const creating = !document.getElementById("issue-form").dataset.issue;
+  const context = document.getElementById("issue-form").dataset;
+  const creating = !context.issue;
+  const fromRelease = creating && !!JSON.parse(context.selection).fixed_version_id;
   const lock = node => node.elements["issue[lock_version]"]?.value;
   const selectors = ["project_id", "tracker_id", "status_id"];
   let busy = false;
@@ -241,6 +243,9 @@
     // A parent supplied by the subtask link is an explicit choice, not a server default.
     const parent = form.elements["issue[parent_issue_id]"];
     if (!baseline && creating && !form.dataset.copyFrom && parent?.value) initial.set(parent, "");
+    // A release link is an explicit selection. Preserve it or a deliberate clear across draft refreshes.
+    const version = form.elements["issue[fixed_version_id]"];
+    if (fromRelease && version) initial.set(version, undefined);
     message = form.querySelector("#message");
     files = form.querySelector("#files");
     updateSizes();

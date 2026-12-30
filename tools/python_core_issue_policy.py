@@ -36,7 +36,7 @@ def _optional(value):
     return None if value in (None, "") else identifier(value)
 
 
-def _tracker(db, access, pid, requested, inherited, errors):
+def _creation_trackers(db, access, pid):
     grants = [tracker_ids(role["settings"], "add_issues") for role in access.roles[pid]
               if "add_issues" in permissions_for([role])]
     rows = _rows(db, """
@@ -44,6 +44,11 @@ def _tracker(db, access, pid, requested, inherited, errors):
         WHERE pt.project_id=? ORDER BY t.position,t.id
     """, (pid,))
     allowed = {t["id"]: t for t in rows if access.admin or any(g is None or t["id"] in g for g in grants)}
+    return rows, allowed
+
+
+def _tracker(db, access, pid, requested, inherited, errors):
+    rows, allowed = _creation_trackers(db, access, pid)
     selection = allowed.get(_optional(requested))
     if selection or not inherited:
         return selection or next(iter(allowed.values()), None)
@@ -93,7 +98,10 @@ def workflow(db, access, pid, attrs, errors, *, source=None, child=False):
     tracker = _tracker(db, access, pid, attrs.get("tracker_id"), source and source["tracker_id"], errors)
     if not tracker:
         return None, None, {}, []
-    role_ids = workflow_roles(db, access, pid)
+    return _initial_workflow(db, tracker, workflow_roles(db, access, pid), attrs, child)
+
+
+def _initial_workflow(db, tracker, role_ids, attrs, child=False):
     choices = initial_statuses(db, tracker, role_ids, child=child)
     if not choices:
         return tracker, None, {}, []
@@ -101,6 +109,22 @@ def workflow(db, access, pid, attrs, errors, *, source=None, child=False):
     allowed = {s["id"]: s for s in choices}
     status = allowed.get(_optional(attrs.get("status_id")), allowed.get(default, choices[0]))
     return tracker, status, _rules(db, role_ids, tracker["id"], status["id"]), choices
+
+
+def version_issue_tracker(db, access, pid):
+    """Find the first permitted tracker whose initial draft accepts a target version."""
+    if not access.permits(pid, "add_issues"):
+        return None
+    _, trackers = _creation_trackers(db, access, pid)
+    roles = workflow_roles(db, access, pid)
+    disabled = 1 << CORE_FIELDS.index("fixed_version_id")
+    for tracker in trackers.values():
+        if (tracker["fields_bits"] or 0) & disabled:
+            continue
+        _, status, rules, _ = _initial_workflow(db, tracker, roles, {})
+        if status and rules.get("fixed_version_id") != "readonly":
+            return tracker["id"]
+    return None
 
 
 def _assignable(db, pid, tracker, user, author, groups):

@@ -391,7 +391,8 @@ def list_query(route, params, *, dashboard=False, profiles=False):
         if params.get(name) == "":
             del params[name]
     for name in REPORT_FILTERS.keys() & params.keys():
-        if (not key or not dashboard or "search_field" in params
+        global_version = name == "fixed_version_id" and params[name] != "!*"
+        if (not dashboard or not (key or global_version) or "search_field" in params
                 or params[name] != "!*" and (name == "subproject_id" or not re.fullmatch("[1-9][0-9]{0,17}", params[name]))):
             raise InvalidProjectQuery
 

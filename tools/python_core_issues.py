@@ -412,12 +412,13 @@ def done_ratio(row, settings):
     return row["done_ratio"]
 
 
-def version_progress(rows):
-    return int(weighted_progress(rows) + .5)
-
-
 def weighted_progress(rows):
-    """Use the mean weight for missing estimates and retain fractions for Gantt geometry."""
+    """Retain fractional progress for Gantt geometry."""
+    return version_progress(rows)[1]
+
+
+def version_progress(rows):
+    """Return the closed share and overall completion using the same mean estimate."""
     # Rails divides the closed and open contributions separately. Combining
     # them first can change which pixel contains a fractional progress date.
     weighted = [0.0, 0.0]
@@ -440,13 +441,13 @@ def weighted_progress(rows):
         else:
             unestimated[closed] += ratio
     if not count:
-        return 0
+        return 0, 0
     if all_closed:
-        return 100
+        return 100, 100
     average = hours / estimated if estimated else 1
     total = average * count
-    percent = sum((value + missing * average) / total for value, missing in zip(weighted, unestimated))
-    return min(percent, 100)
+    partial, closed = ((value + missing * average) / total for value, missing in zip(weighted, unestimated))
+    return min(closed, 100), min(partial + closed, 100)
 
 
 def _items(db, rows, access, settings, resolve, *, extended_prose=False):
