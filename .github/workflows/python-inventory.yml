@@ -21,7 +21,7 @@ jobs:
       - name: Prepare isolated renderer build
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libfreetype-dev libraqm-dev libwebp-dev libavif-dev libtiff-dev libopenjp2-7-dev liblcms2-dev
+          sudo apt-get install -y --no-install-recommends subversion libjpeg-dev zlib1g-dev libfreetype-dev libraqm-dev libwebp-dev libavif-dev libtiff-dev libopenjp2-7-dev liblcms2-dev
           python -m venv "$RUNNER_TEMP/redmine-python"
           echo "$RUNNER_TEMP/redmine-python/bin" >> "$GITHUB_PATH"
       - name: Install Python front controller dependencies

@@ -1591,6 +1591,37 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct repository service registers and imports a local Git repository' do
+    project = Project.generate!(:enabled_module_names => ['repository'])
+    key = SecureRandom.hex(20)
+    with_settings :sys_api_enabled => '1', :sys_api_key => key, :enabled_scm => ['Git'], :rest_api_enabled => '0' do
+      Dir.mktmpdir('sys-') do |directory|
+        root = File.join(directory, 'mirrors')
+        Dir.mkdir(root, 0o700)
+        Dir.mkdir(File.join(directory, 'locks'), 0o700)
+        mirror = File.join(root, 'sample.git')
+        fixture_git(directory, 'init', '--bare', '--initial-branch=main', mirror)
+        blob = fixture_git(mirror, 'hash-object', '-w', '--stdin', :input => "example\n")
+        tree = fixture_git(mirror, 'mktree', :input => "100644 blob #{blob}\tsample.txt\n")
+        head = fixture_git(mirror, 'commit-tree', tree, '-m', 'First revision')
+        fixture_git(mirror, 'update-ref', 'refs/heads/main', head)
+        File.write(File.join(directory, 'registry'), JSON.generate(:version => 1, :repositories => {project.id => mirror}),
+                   :perm => 0o600)
+        result = native([], {}, :method => 'SYS', :payload => [directory, project.id, project.identifier, key])
+        assert_equal [201, 409, 200, 200], result.first
+        repo = project.reload.repository
+        assert_instance_of Repository::Git, repo
+        assert_equal({'id' => repo.id, 'url' => mirror}, result.last)
+        assert_equal head, repo.git_host_checkpoint_sha
+        change = repo.changesets.sole
+        assert_equal 'First revision', change.comments
+        assert_equal 'sample.txt', change.filechanges.sole.path
+      end
+    end
+  ensure
+    project&.destroy!
+  end
+
   test 'direct browser site admin saves mail and repository settings' do
     with_browser_user do |admin, password|
       admin.update_column(:admin, true)
@@ -6930,6 +6961,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     if method.start_with?('PROJECT_') || %w[USER_MAIL USER_LOCAL_MAIL WIKI_EVENTS CONTENT_EVENTS FORUM_EVENTS].include?(method)
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WORKER')
     end
+    if method == 'SYS'
+      settings['REDMINE_PYTHON_CORE_DB_USER'] = ENV.fetch('REDMINE_SERVER_TEST_SYS_READER')
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_SYS_WRITER')
+    end
     output, error, status = Open3.capture3(
       settings, ENV.fetch('REDMINE_SERVER_TEST_PYTHON'), '-I', '-B', '-c', script, Rails.root.join('tools').to_s,
       :stdin_data => JSON.generate([paths, headers, fail_render, fail_event, method, payload])
@@ -6947,6 +6982,26 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
       async def run():
           paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if method == "SYS":
+              import os
+              from pathlib import Path
+              sys.path.insert(0, str(Path(sys.argv[1]).parent))
+              from python_core_server import configured_database
+              from python_core_sys import RepositoryService, worker
+              directory, pid, identifier, key = payload
+              base = Path(directory)
+              root = worker.MirrorRoot(base / "mirrors", worker_uid=os.geteuid() + 1)
+              service = RepositoryService(configured_database(), "sys.example", root, base / "registry", base / "locks")
+              async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service), base_url="https://sys.example",
+                                           headers={"X-Redmine-Sys-API-Key": key}) as client:
+                  url = f"/sys/projects/{pid}/repository.json"
+                  data = {"vendor": "Git", "repository": {"url": str(base / "mirrors/sample.git")}}
+                  results = [(await client.post(url, json=data)).status_code for _ in range(2)]
+                  results.extend([(await client.get("/sys/fetch_changesets", params={"id": identifier})).status_code,
+                                  (await client.post("/sys/fetch_changesets", json={"id": pid})).status_code])
+                  listing = await client.get("/sys/projects.json")
+                  print(json.dumps([results, next(p.get("repository") for p in listing.json() if p["id"] == pid)]))
+              return
           if method == "GIT_AUDIT":
               from pathlib import Path
               sys.path.insert(0, str(Path(sys.argv[1]).parent))

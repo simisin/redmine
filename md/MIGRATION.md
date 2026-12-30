@@ -609,8 +609,9 @@ the Python Git browser. Formatted messages use the isolated renderer
 without Wiki or attachment context. Unavailable formatters fall back to
 escaped text. The editor supports up to 32 commit rules and 256 keywords.
 Python imports use keywords for references only. Rails still provides
-automatic fetching, repository management services, status changes and
-time logging from commits.
+automatic fetching, status changes and time logging from commits.
+For local registration and explicit imports see
+[Repository web services](#repository-web-services).
 
 Use **Authentication** for access, registration, password and session
 policies. Missing `login_required` rows require sign-in locally. Select
@@ -5471,3 +5472,80 @@ Anonymous issue categories index XML owner rule: keep `REDMINE_PYTHON_FRONT_ISSU
 # Private owner admission rule
 
 The standard Python front currently disables private Python owner promotion for every public route, even when a legacy owner flag and token are configured. An eligible legacy owner request uses one ordinary unmarked Ruby request and returns native Ruby bytes. The first-party plugin bridge probe exercises private approval through a test-only subclass; that positive control does not authorize a public Python route. A future owner admission design requires an independently trusted worker identity, immutable code and dependencies, a controlled launch environment, plugin and hook provenance, and route-specific authorization before production promotion can be reviewed.
+
+## Repository web services
+
+Run the optional Linux service separately from public routes. Use a
+private TLS proxy with request and query logging disabled. Route only
+`/sys/` to this listener. Keep the Rails service for other SCM vendors,
+remote URLs, plugin installations or workflows requiring commit-driven
+status and time changes. Stop competing repository writers during cutover.
+
+Use a dedicated account with a private directory for the registry and
+a 0700 repository lock directory shared with the existing import worker.
+Set `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the canonical lock directory.
+Configure these variables under the `REDMINE_PYTHON_SYS_` prefix.
+
+| Suffix | Value |
+| --- | --- |
+| `HOST` | Exact incoming Host value including any port |
+| `SQLITE_DB` | Absolute path to a local plugin-free database |
+| `DB_ENGINE`, `DB_SOCKET`, `DB_NAME`, `DB_USER`, `DB_WRITER` | Alternative PostgreSQL or MySQL connection with separate read and write identities |
+| `ROOT` | Absolute local repository root owned by a separate trusted operator |
+| `PROJECTS` | Absolute path to the project registry |
+| `REPOSITORIES` | Optional separate registry keyed by repository ID for existing additional sources |
+
+Use the existing version 1 registry format. For example,
+`{"version":1,"repositories":{"5":"/srv/scm/project.git"}}` in
+`PROJECTS` approves one default source for project 5. Both files must
+be private 0600 files under directories accessible only to the service
+account. Do not reuse a file for both ID spaces. Validate every path
+against your Rails path policy before adding it. Provision only trusted
+operator-controlled bare single-branch Git mirrors or complete local
+Subversion repositories directly under the root. Keep the root and
+contents read-only to the service, with no symlinks, untrusted hooks or
+external object stores. Coordinate updates with the mirror directory
+lock. Install Git, Subversion including svnlook, and util-linux.
+
+Grant both identities the schema checks and reads needed for settings,
+projects, enabled modules, repositories, Git host connection repository
+IDs, changesets, issue links, users, email addresses and issues. Give
+only the service writer inserts on repositories, changesets, changes,
+changeset_parents and changesets_issues, plus updates of extra_info,
+git_host_checkpoint_ref and git_host_checkpoint_sha on repositories.
+Grant usage on the corresponding PostgreSQL ID sequences. Keep token,
+credential, delivery and issue writes out of this service.
+
+Start from the repository root with the Python server dependencies.
+
+```sh
+PYTHONPATH="$PWD:$PWD/tools" python -m uvicorn python_core_sys:create_app \
+  --factory --host 127.0.0.1 --port 8091 --no-access-log --no-proxy-headers
+```
+
+Enable the repository management service and set its key in the
+Repositories tab. Prefer the `X-Redmine-Sys-API-Key` header. Legacy
+clients can supply a single `key` parameter instead. Keep keys out of
+shell arguments, browser history and proxy logs. Cookies, user API
+credentials and browser-originated requests are rejected.
+
+- `GET /sys/projects.json` lists active repository-enabled projects and
+  default repository IDs and URLs. URLs with user information, a query
+  or a fragment are withheld. Responses are limited to 4,096 projects
+  and 1 MiB.
+- `POST /sys/projects/5/repository.json` accepts `vendor` and
+  `repository[url]` or a nested JSON repository object. Supply the
+  exact approved Git path or Subversion file URI. The source must already
+  exist, have a unique URL and belong to a project without a default
+  or unnamed repository.
+- `POST /sys/fetch_changesets` imports the selected project by numeric
+  `id` or identifier. Omit it to select all active projects. Legacy
+  GET requests also trigger the import. Requests are atomic and bounded
+  to 32 repositories, 1,000 new Subversion revisions per source and the
+  existing Git worker limits. A connected repository or another row with the same URL as a connected
+  repository blocks the batch.
+  Use the verified host sync and approval flow for those repositories.
+  A successful import records references without updating issues or time.
+
+All paths accept the optional `.json` suffix. Disable routing to this
+listener to roll back. Existing imported history remains in Redmine.

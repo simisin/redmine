@@ -173,7 +173,7 @@ GENERATED_IDS = {"users", "projects", "issues", "journals", "members", "member_r
                  "git_host_change_request_events", "git_host_change_request_issue_links",
                  "git_host_change_request_provider_snapshot_runs", "git_host_change_request_discovery_runs",
                  "git_host_push_head_applications", "git_host_push_head_application_reconciliations",
-                 "changesets"}
+                 "changesets", "repositories"}
 SERVER_BROWSER_OPERATIONS = frozenset({
     "BROWSER_SESSION", "BROWSER_TOKENS", "BROWSER_KEYS", "BROWSER_LOGIN", "BROWSER_TWOFA", "BROWSER_PAIRING",
     "BROWSER_GENERAL_SETTINGS", "BROWSER_SECURITY_SETTINGS", "BROWSER_DISABLE_TWOFA",
@@ -214,6 +214,7 @@ GIT_AUDIT_OPERATIONS = frozenset({"RESERVE_GIT_AUDIT", "ABORT_GIT_AUDIT", "COMMI
 GIT_APPROVAL_OPERATIONS = frozenset({"QUEUE_GIT_APPLICATION", "REOPEN_GIT_APPLICATION"})
 GIT_IMPORT_OPERATIONS = frozenset({"UPDATE_GIT_APPLICATION", "IMPORT_GIT_APPLICATION"})
 GIT_WORKERS = {
+    "sys": frozenset({"SYS_REGISTER", "SYS_FETCH"}),
     "refresh": GIT_REFRESH_OPERATIONS, "push": GIT_PUSH_OPERATIONS, "audit": GIT_AUDIT_OPERATIONS,
     "approval": GIT_APPROVAL_OPERATIONS, "application": GIT_IMPORT_OPERATIONS,
 }
@@ -238,7 +239,7 @@ class Writer(Reader):
         super().__init__(connection, engine, token_use and not browser)
         self.browser = browser
         self.savepoint = {"DELETE_PROJECT": "project_removal", "RUN_ISSUE_IMPORT": "issue_row"}.get(operation.name)
-        if operation.name in ("IMPORT_GIT_PUSH", "RECOVER_GIT_PUSH"):
+        if operation.name in ("IMPORT_GIT_PUSH", "RECOVER_GIT_PUSH", "SYS_FETCH"):
             # Match the bounded SQLite batch budget without extending the per-statement limits.
             self.deadline = time.monotonic() + 30
         self.permissions = operation.value

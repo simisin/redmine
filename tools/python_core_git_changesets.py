@@ -56,7 +56,7 @@ def _parse(data, limit):
     return revisions
 
 
-def history(worker, mirror, head, checkpoint, deadline):
+def history(worker, mirror, head, checkpoint, deadline, *, runner=None):
     """Read fixed-format NUL-delimited fields. Never interpret a file name as an option."""
     require(worker.SHA.fullmatch(head) and (checkpoint is None or worker.SHA.fullmatch(checkpoint)))
     commits = head if checkpoint is None else f"{checkpoint}..{head}"
@@ -64,7 +64,7 @@ def history(worker, mirror, head, checkpoint, deadline):
                "--no-color", "--no-show-signature", "--no-renames", "--no-ext-diff", "--no-textconv",
                "--reverse", "--topo-order", "--encoding=UTF-8", "-z", "--name-status",
                "--format=%H%x00%P%x00%an <%ae>%x00%cI%x00%B", f"--max-count={worker.MAX_COMMITS+1}", commits, "--"]
-    code, output = worker.run_bounded(
+    code, output = (runner or worker.run_bounded)(
         command, timeout=worker._remaining_timeout(deadline, 60), output_limit=MAX_LOG_BYTES,
         memory_limit=512 * 1024**2, failure_code="git_failed", env=worker.safe_git_environment())
     require(code == 0)
@@ -167,20 +167,22 @@ def _author(db, rid, author):
     return user[0] if user else None
 
 
-def _link(db, repo, revision, change_id, keywords):
+def _link(db, repo, revision, change_id, keywords, *, subversion=False):
+    identity = "cs.revision" if subversion else "cs.scmid"
+    vendor = "Repository::Subversion" if subversion else "Repository::Git"
     for number in _references(revision.message, keywords):
         # MySQL cannot read the insert target in this nested duplicate check.
         # The caller holds the writer lock throughout both statements.
-        eligible = db.execute("""SELECT i.id FROM issues i
+        eligible = db.execute(f"""SELECT i.id FROM issues i
             JOIN projects p ON p.id=i.project_id JOIN projects owner ON owner.id=?
             WHERE i.id=? AND (? OR p.id=owner.id OR (p.lft<owner.lft AND p.rgt>owner.rgt)
                 OR (owner.lft<p.lft AND owner.rgt>p.rgt)) AND NOT EXISTS (
                 SELECT 1 FROM changesets_issues ci JOIN changesets cs ON ci.changeset_id=cs.id
-                JOIN repositories r ON r.id=cs.repository_id WHERE ci.issue_id=i.id AND cs.scmid=?
+                JOIN repositories r ON r.id=cs.repository_id WHERE ci.issue_id=i.id AND {identity}=?
                 AND r.url=? AND (r.root_url=? OR (r.root_url IS NULL AND ? IS NULL))
-                AND r.type='Repository::Git')""",
+                AND r.type=?)""",
             (repo["project_id"], number, keywords[1], revision.sha, repo["url"],
-             repo["root_url"], repo["root_url"])).fetchone()
+             repo["root_url"], repo["root_url"], vendor)).fetchone()
         if eligible:
             db.execute("INSERT INTO changesets_issues(changeset_id,issue_id) VALUES(?,?)", (change_id, number))
 
