@@ -33,6 +33,7 @@ from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
 from python_core_my_page import MY_PAGE, methods as my_methods, my_page
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
+from python_core_git_evidence import Refused as GitRefused
 from python_core_git_pages import GIT_PAGE, GitPages
 from python_core_attachment_pages import ARCHIVE_PATH, ATTACHMENT_FORM, attachment_page, prepare_archive
 from python_core_attachment_writes import UPLOAD_PATH, change_attachment, upload
@@ -57,7 +58,9 @@ from python_core_field_admin import FIELD_ADMIN, field_admin, field_methods
 from python_core_workflow_admin import WORKFLOW_ADMIN, WORKFLOW_LIMIT, workflow_admin, workflow_methods
 from python_core_role_admin import ROLE_ADMIN, role_admin, role_methods
 from python_core_project_writes import PROJECT_ACTION_PATH, change_project
-from python_core_repositories import LINK as CHANGESET_LINK, ROUTE as REPOSITORY, change_repository, read_repository
+from python_core_repositories import (
+    FETCH as FETCH_CHANGESETS, LINK as CHANGESET_LINK, ROUTE as REPOSITORY, change_repository, read_repository,
+)
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects, resource_snapshot,
 )
@@ -167,6 +170,7 @@ class PythonCore:
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
                  repository_mode: str = "off", repository_write_mode: str = "off", browser_repository_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
+                 fetch_registry: Path | None = None, fetch_locks: Path | None = None, fetch_writer: str | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_gantt_preference_mode: str = "off", browser_relation_mode: str = "off",
                  browser_journal_mode: str = "off", journal_write_mode: str = "off",
@@ -507,6 +511,12 @@ class PythonCore:
         self.git_pages = GitPages(browser_git_host_mode) if browser_git_host_mode != "off" else None
         if (repository_mode != "off" or browser_repository_mode != "off") and (not registry or not mirror_root):
             raise ValueError("The repository browser requires a registry and a mirror root")
+        self.repository_fetch = None
+        if fetch_registry or fetch_writer:
+            if browser_repository_mode == "off":
+                raise ValueError("Local refresh requires the repository browser")
+            from python_core_repository_fetch import BrowserFetch
+            self.repository_fetch = BrowserFetch(database, registry, mirror_root, fetch_registry, fetch_locks, fetch_writer)
         self.repository_mode = repository_mode
         self.repository_write_mode = repository_write_mode
         self.registry, self.mirror_root = registry, mirror_root
@@ -701,6 +711,7 @@ class PythonCore:
         use_repository = use_projects and self.browser_repository_mode != "off"
         use_links = use_repository and self.browser_repository_mode == "read+links"
         repository = REPOSITORY.fullmatch(path) if use_repository or self.repository_mode != "off" else None
+        fetch = FETCH_CHANGESETS.fullmatch(path) if use_repository and self.repository_fetch else None
         api_links = "off" not in (self.repository_mode, self.repository_write_mode, self.issue_mode)
         related = CHANGESET_LINK.fullmatch(path) if use_links or api_links else None
         browser_link = related and use_links and not related["format"]
@@ -841,7 +852,7 @@ class PythonCore:
         if not browser_fields and self.field_admin_mode == "off":
             field_page = None
         if server and not (browser or site_page or browser_deletion or browser_project or wizard or project or action or binary or time_issue or download or group_users
-                           or search_page or autocomplete or repository or related or file_page or attachment_form or git_page
+                           or search_page or autocomplete or repository or related or fetch or file_page or attachment_form or git_page
                            or content or forum or document_upload or comment or content_reaction
                            or wiki_stream or editor or wiki_form or wiki_action
                            or account_form or emails or user_page or group_page or member_page or settings
@@ -931,7 +942,7 @@ class PythonCore:
         dynamic = (browser or git_page or attachment_form or delegated or subscription or content_reaction or reaction_form or journal_diff
                    or quote_form or journal or journal_form or watcher_form
                    or relation_form or search_page or autocomplete
-                   or browser_upload or wiki_stream or related or repository or project or action or resource or queries
+                   or browser_upload or wiki_stream or related or repository or fetch or project or action or resource or queries
                    or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
                    or document_upload or comment or wiki_form or wiki_action or editor or issue_form or query_form
@@ -957,7 +968,7 @@ class PythonCore:
             browser_wiki = editor
         elif use_wiki and wiki_view and (reader is read_wiki_view or not linked["format"]):
             browser_wiki = linked
-        browser_editor = browser_editor or search_page or browser_wiki or browser_link or (use_repository and repository)
+        browser_editor = browser_editor or search_page or browser_wiki or browser_link or fetch or (use_repository and repository)
         if wiki_view and not browser_wiki and self.wiki_mode == "off":
             return await respond(404)
         wiki_route = wiki_stream or editor or wiki_form or wiki_action or (linked if reader is read_wiki or wiki_view else None)
@@ -1038,6 +1049,8 @@ class PythonCore:
             allowed = ("POST",) if watcher_form["user"] else ("GET", "HEAD", "POST")
         elif relation_form:
             allowed = ("POST",) if relation_form["id"] else ("GET", "HEAD", "POST")
+        elif fetch:
+            allowed = ("POST",)
         elif related:
             allowed = ("DELETE",) if related["iid"] and related["format"] else ("POST",)
         elif settings:
@@ -1203,7 +1216,7 @@ class PythonCore:
         if server:
             if action or (project and self.project_delete_mode == "off"):
                 allowed = tuple(verb for verb in allowed if verb != "DELETE")
-            elif not (browser or site_page or browser_deletion or browser_project or related or issue_interaction or browser_upload or delegated or subscription
+            elif not (browser or site_page or browser_deletion or browser_project or related or fetch or issue_interaction or browser_upload or delegated or subscription
                       or project or binary or attachment_form or git_page or time_page or time_entry or time_issue or group or group_users or membership or user
                       or account or account_form or emails or user_page or group_page or member_page
                       or role_page or workflow_page or field_page or management or settings or category or version
@@ -1464,7 +1477,7 @@ class PythonCore:
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
                             self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files, self.browser_search,
                             user_directory=use_users, imports=self.browser_imports, git_hosts=bool(self.git_pages),
-                            factor_admin=factor_admin,
+                            factor_admin=factor_admin, repository_fetch=self.repository_fetch,
                             attachment_mode=self.browser_attachment_mode, attachment_edits=self.browser_attachment_edits,
                         )
                     if home:
@@ -1755,6 +1768,11 @@ class PythonCore:
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
                         return await respond(result.status, result.body, result.response_headers(fmt))
+                    if fetch:
+                        status, location = await asyncio.to_thread(
+                            self.repository_fetch.submit, self.database, session, fetch, raw_query, headers, bytes(payload),
+                        )
+                        return await respond(status, extra=((b"location", location),) if location else ())
                     if related:
                         result = await asyncio.to_thread(
                             change_repository, self.database, None if session else credential, related, method,
@@ -1771,7 +1789,8 @@ class PythonCore:
                             read_repository, self.database, None if session else credential, repository, raw_query,
                             self.registry, self.mirror_root, True if session else _accepts(self.overview_mode, header),
                             issues=self.browser_issues if session else _accepts(self.issue_mode, header),
-                            writable=use_links if session else _accepts(self.repository_write_mode, header), session=session,
+                            writable=use_links if session else _accepts(self.repository_write_mode, header),
+                            session=session, method=method,
                         )
                         if session:
                             extra.append((b"referrer-policy", b"same-origin"))
@@ -2163,6 +2182,8 @@ class PythonCore:
                     else:
                         root, extension = CATALOG[path]
                         body = await asyncio.to_thread(read_catalog, self.database, root, extension, credential)
+            except GitRefused as error:
+                return await respond(error.status if fetch or repository else 503)
             except InvalidProjectQuery:
                 return await respond(400)
             except ProjectNotFound:
@@ -2318,6 +2339,9 @@ def create_app() -> PythonCore:
         browser_repository_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_MODE", "off"),
         repository_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_MODE", "off"),
         repository_write_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_WRITE_MODE", "off"),
+        fetch_registry=Path(approved) if (approved := os.getenv("REDMINE_PYTHON_CORE_FETCH_REGISTRY")) else None,
+        fetch_locks=Path(locks) if (locks := os.getenv("REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR")) else None,
+        fetch_writer=os.getenv("REDMINE_PYTHON_CORE_FETCH_DB_WRITER"),
         registry=Path(registry) if (registry := os.environ.get("REDMINE_GIT_SYNC_REGISTRY")) else None,
         mirror_root=Path(root) if (root := os.environ.get("REDMINE_GIT_SYNC_MIRROR_ROOT")) else None,
         overview_mode=os.environ.get("REDMINE_PYTHON_CORE_OVERVIEW_MODE", "off"),

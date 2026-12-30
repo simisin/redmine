@@ -175,7 +175,7 @@ def end_session(db, host, secret):
     db.execute("DELETE FROM tokens WHERE action='session' AND value=?", (_verifier(db, secret, host),))
 
 
-def session_user(db, host, secret, policy, now):
+def session_user(db, host, secret, policy, now, *, refresh=True):
     if not secret.startswith(b"s"):
         return None
     verifier = _verifier(db, secret, host)
@@ -193,7 +193,7 @@ def session_user(db, host, secret, policy, now):
     user = local_user(db, policy, uid=_id(token["user_id"]), allow_totp=verified)
     if verified and (not user or user["twofa_scheme"] != "totp" or int(secret.split(b".")[1]) != user["id"]):
         return None
-    if user and used <= now - timedelta(minutes=1):
+    if refresh and user and used <= now - timedelta(minutes=1):
         db.execute(SESSION_UPDATE, (_stamp(now), token["id"]))
     return user
 
@@ -235,6 +235,7 @@ class BrowserSession:
     attachment_edits: frozenset[str] = frozenset()
     git_hosts: bool = False
     factor_admin: bool = False
+    repository_fetch: object | None = None
 
     def attachment_link(self, collection, owner):
         if self.attachment_mode == "off" or self.visitor:
@@ -291,11 +292,14 @@ class BrowserSession:
     def snapshot(self, path, operation=None):
         """Authenticate inside the reader's transaction, with no public fallback."""
         with browser_snapshot(path, operation or WriteOperation.BROWSER_SESSION) as db:
-            now = datetime.now(UTC)
-            policy = settings(db)
-            user = session_user(db, self.host, self.secret, policy, now)
-            if not user:
-                raise BrowserRedirect("/login", b"" if self.secret.startswith(b"s") else None)
-            if password_due(user, policy, now):
-                raise BrowserRedirect("/my/password")
-            yield db, Caller(user, None)
+            yield db, self.authenticate(db, refresh=True)
+
+    def authenticate(self, db, *, refresh=False):
+        now = datetime.now(UTC)
+        policy = settings(db)
+        user = session_user(db, self.host, self.secret, policy, now, refresh=refresh)
+        if not user:
+            raise BrowserRedirect("/login", b"" if self.secret.startswith(b"s") else None)
+        if password_due(user, policy, now):
+            raise BrowserRedirect("/my/password")
+        return Caller(user, None)

@@ -312,6 +312,121 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(403, result.status_code)
             self.assertFalse(self.linked())
 
+    def local_fetch(self):
+        password = self.browser_password()
+        self.db.executescript(DELIVERY_SCHEMA + """
+            ALTER TABLE repositories ADD COLUMN root_url TEXT DEFAULT '';
+            ALTER TABLE repositories ADD COLUMN path_encoding TEXT;
+            ALTER TABLE repositories ADD COLUMN created_on TEXT;
+            ALTER TABLE repositories ADD COLUMN extra_info TEXT;
+            UPDATE repositories SET git_host_reference_only=0;
+            UPDATE roles SET permissions=permissions || '- :manage_repository\n' WHERE id=9;
+        """)
+        locks = self.registry.parent / "locks"
+        locks.mkdir(mode=0o700)
+        approval = self.registry.parent / "trusted"
+        approval.write_bytes(self.registry.read_bytes())
+        approval.chmod(0o600)
+        (self.work / "original").write_text("three")
+        git("commit", "-am", "Third", cwd=self.work)
+        git("push", "origin", "main", cwd=self.work)
+        self.new_head = git("rev-parse", "HEAD", cwd=self.work)
+        return password, {"fetch_registry": approval, "fetch_locks": locks}
+
+    def checkpoint(self):
+        return self.db.execute("SELECT git_host_checkpoint_sha FROM repositories WHERE id=1").fetchone()[0]
+
+    async def test_browser_repository_fetch_automatic_scope(self):
+        password, options = self.local_fetch()
+        with self.assertRaises(ValueError):
+            self.browser(fetch_registry=self.registry, fetch_locks=options["fetch_locks"])
+        async with self.browser() as client:
+            await self.core._sign_in(client, password)
+            self.assertEqual(404, (await client.get(self.base)).status_code)
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            self.assertIn(f'href="{self.base}"', (await client.get("/projects/cookbook")).text)
+            self.assertEqual(200, (await client.head(self.base)).status_code)
+            self.assertEqual("two\n", (await client.get(self.base + "/1/raw/original")).text)
+            self.assertEqual(200, (await client.get(self.detail + "/browse")).status_code)
+            self.assertEqual(400, (await client.get(self.base + "?page=1")).status_code)
+            self.assertEqual(self.head, self.checkpoint())
+            page = await client.get(self.base)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("Fetch changesets", page.text)
+            self.assertIn(self.new_head, page.text)
+            self.assertEqual(self.new_head, self.checkpoint())
+            self.assertEqual(200, (await client.get(self.base + "/1/show")).status_code)
+            self.assertEqual("three", (await client.get(self.base + "/1/raw/original")).text)
+            self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM changesets").fetchone()[0])
+
+    async def test_browser_repository_fetch_manual_and_revocation(self):
+        from python_core_sys_sources import Source
+
+        password, options = self.local_fetch()
+        self.db.executescript("INSERT INTO settings(name,value) VALUES('autofetch_changesets','0')")
+        endpoint = self.base + "/1/fetch_changesets"
+        origin = {"Origin": "https://redmine.example"}
+        original = Source.read
+
+        def expire(instance, *args, **kwargs):
+            rows = original(instance, *args, **kwargs)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            return rows
+
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            form = self.core._project_form_fields(await client.get(self.base))
+            self.assertEqual(405, (await client.get(endpoint)).status_code)
+            self.assertEqual(403, (await client.post(endpoint, data=form)).status_code)
+            self.assertEqual(403, (await client.post(endpoint, data={"revision": form["revision"]}, headers=origin)).status_code)
+            with patch.object(Source, "read", expire):
+                self.assertEqual(401, (await client.post(endpoint, data=form, headers=origin)).status_code)
+            self.assertEqual(self.head, self.checkpoint())
+            await self.core._sign_in(client, password)
+            form = self.core._project_form_fields(await client.get(self.base))
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='autofetch_changesets'")
+            self.assertEqual(403, (await client.post(endpoint, data=form, headers=origin)).status_code)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='autofetch_changesets'")
+            self.assertEqual(self.head, self.checkpoint())
+            result = await client.post(endpoint, data=form, headers=origin)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(self.base + "/1", result.headers["location"])
+            self.assertEqual(self.new_head, self.checkpoint())
+            self.assertEqual(409, (await client.post(endpoint, data=form, headers=origin)).status_code)
+
+    async def test_browser_repository_fetch_approval_removed_during_read(self):
+        from python_core_sys_sources import Source
+
+        password, options = self.local_fetch()
+        original = Source.read
+
+        def withdraw(instance, *args, **kwargs):
+            rows = original(instance, *args, **kwargs)
+            options["fetch_registry"].write_text(json.dumps({"version": 1, "repositories": {}}))
+            return rows
+
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            with patch.object(Source, "read", withdraw):
+                self.assertEqual(404, (await client.get(self.base)).status_code)
+            self.assertEqual(self.head, self.checkpoint())
+            self.assertEqual(2, self.db.execute("SELECT COUNT(*) FROM changesets").fetchone()[0])
+
+    async def test_browser_repository_fetch_rejects_reserved_sources(self):
+        password, options = self.local_fetch()
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            self.db.executescript("""INSERT INTO repositories(id,project_id,type,url,identifier,is_default)
+                SELECT 2,1,type,url,'alias',0 FROM repositories WHERE id=1""")
+            self.assertEqual(404, (await client.get(self.base)).status_code)
+            self.db.executescript("""UPDATE repositories SET git_host_reference_only=0 WHERE id=2;
+                INSERT INTO git_host_connections VALUES(41,1,2,1,1,'github','github.com','12345')""")
+            self.assertEqual(404, (await client.get(self.base)).status_code)
+            self.db.executescript("UPDATE repositories SET git_host_reference_only=1 WHERE id=1")
+            self.assertEqual(200, (await client.get(self.base)).status_code)
+            self.assertEqual(self.head, self.checkpoint())
+
     async def test_browser_follows_completed_native_pushes_only(self):
         password = self.browser_password()
         self.db.executescript(DELIVERY_SCHEMA + """
