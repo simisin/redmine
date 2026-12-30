@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from datetime import date
@@ -448,6 +449,158 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(302, (await client.post(path, data=fields, headers=origin)).status_code)
             self.assertEqual(200, (await client.get(self.base)).status_code)
             self.assertEqual((21,), self.db.execute("SELECT user_id FROM changesets WHERE scmid=?", (self.new_head,)).fetchone())
+
+    def lifecycle(self):
+        password = self.browser_password()
+        self.allow_repository_admin()
+        self.db.executescript(DELIVERY_SCHEMA + """
+            ALTER TABLE repositories ADD COLUMN root_url TEXT;
+            ALTER TABLE repositories ADD COLUMN created_on TEXT;
+            UPDATE repositories SET git_host_reference_only=0;
+            INSERT INTO changes SELECT id,'M','original' FROM changesets;
+            INSERT INTO changesets_issues SELECT id,1 FROM changesets;
+        """)
+        locks = self.registry.parent / "locks"
+        locks.mkdir(mode=0o700)
+        return password, {"browser_repository_admin_mode": "edit", "repository_delete_mode": "confirm",
+                          "fetch_locks": locks}
+
+    def approve_project(self, path):
+        registry = self.registry.parent / (path.name + ".json")
+        registry.write_text(json.dumps({"version": 1, "repositories": {"1": str(path)}}))
+        registry.chmod(0o600)
+        return registry
+
+    async def test_repository_lifecycle_registers_local_sources_only(self):
+        password, options = self.lifecycle()
+        other = self.mirror.parent / "other.git"
+        git("clone", "--bare", str(self.mirror), str(other), cwd=self.work)
+        svn = self.mirror.parent / "svn"
+        subprocess.run(["/usr/bin/svnadmin", "create", svn], timeout=10, capture_output=True, check=True)
+        options.update(repository_git_projects=self.approve_project(other), repository_svn_projects=self.approve_project(svn))
+        origin = {"Origin": "https://redmine.example"}
+        path = "/projects/cookbook/repositories"
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            listing = await client.get("/projects/cookbook/settings/repositories")
+            self.assertIn(path + "/new", listing.text)
+            result = await client.get(path + "/new")
+            self.assertNotIn(str(other), result.text)
+            fields = self.core._project_form_fields(result)
+            data = fields | {"repository[scm]": "Git", "repository[identifier]": "second", "repository[is_default]": "1"}
+            self.assertEqual(403, (await client.post(path, data=data)).status_code)
+            self.assertEqual(400, (await client.post(path, data=data | {"repository[url]": "/tmp"},
+                                                     headers=origin)).status_code)
+            self.assertEqual(422, (await client.post(path, data=data | {"repository[identifier]": "main"},
+                                                     headers=origin)).status_code)
+            self.assertEqual(403, (await client.post(path, data=data | {"repository[scm]": "Cvs"},
+                                                     headers=origin)).status_code)
+            self.assertEqual(302, (await client.post(path, data=data, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(path, data=data, headers=origin)).status_code)
+            form = await client.get(path + "/new")
+            self.assertNotIn('value="Git"', form.text)
+            fields = self.core._project_form_fields(form)
+            data = fields | {"repository[scm]": "Subversion", "repository[identifier]": "svn", "repository[is_default]": "0"}
+            self.assertEqual(302, (await client.post(path, data=data, headers=origin)).status_code)
+            self.assertEqual([(str(self.mirror), 0), (str(other), 1), (svn.as_uri(), 0)],
+                             self.db.execute("SELECT url,is_default FROM repositories ORDER BY id").fetchall())
+            self.assertNotIn("<form", (await client.get(path + "/new")).text)
+
+    async def test_repository_lifecycle_rechecks_authority_and_source_after_probe(self):
+        from python_core_sys_sources import Source
+
+        password, options = self.lifecycle()
+        other = self.mirror.parent / "other.git"
+        git("clone", "--bare", str(self.mirror), str(other), cwd=self.work)
+        with self.assertRaises(ValueError):
+            self.browser(**options, repository_git_projects=self.registry)
+        options["repository_git_projects"] = self.approve_project(other)
+        origin = {"Origin": "https://redmine.example"}
+        path = "/projects/cookbook/repositories"
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            self.db.executescript("INSERT INTO settings(name,value) VALUES('enabled_scm','--- []\n')")
+            self.assertNotIn("<form", (await client.get(path + "/new")).text)
+            self.db.executescript("DELETE FROM settings WHERE name='enabled_scm'")
+            options["repository_git_projects"].write_text(json.dumps(
+                {"version": 1, "repositories": {"1": str(other), "2": str(other)}}))
+            self.assertNotIn("<form", (await client.get(path + "/new")).text)
+            self.approve_project(other)
+            fields = self.core._project_form_fields(await client.get(path + "/new"))
+            data = fields | {"repository[scm]": "Git", "repository[identifier]": "", "repository[is_default]": "1"}
+            with patch("python_core_repository_lifecycle.RepositoryLifecycle._binding_changed", return_value=True):
+                self.assertEqual(409, (await client.post(path, data=data, headers=origin)).status_code)
+            self.assertEqual([(1, 1)], self.db.execute("SELECT id,is_default FROM repositories").fetchall())
+            with patch.object(Source, "tip", side_effect=lambda _: options["repository_git_projects"].write_text(
+                    json.dumps({"version": 1, "repositories": {}}))):
+                self.assertEqual(409, (await client.post(path, data=data, headers=origin)).status_code)
+            self.approve_project(other)
+            with patch.object(Source, "tip", side_effect=lambda _: self.db.executescript(
+                    "DELETE FROM enabled_modules WHERE name='repository'")):
+                self.assertEqual(403, (await client.post(path, data=data, headers=origin)).status_code)
+            self.assertEqual([(1, 1)], self.db.execute("SELECT id,is_default FROM repositories").fetchall())
+
+    async def test_repository_lifecycle_confirm_and_remove_only_scoped_rows(self):
+        password, options = self.lifecycle()
+        self.add_repository()
+        path = "/repositories/1"
+        origin = {"Origin": "https://redmine.example"}
+        async with self.admin_client() as client:
+            await self.core._sign_in(client, password)
+            self.assertEqual(404, (await client.get(path + "/delete")).status_code)
+            self.assertEqual(404, (await client.get("/projects/1/repositories/new")).status_code)
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            result = await client.get(path + "/delete")
+            self.assertIn("<dt>Changesets</dt><dd>2", result.text)
+            self.assertNotIn(str(self.mirror), result.text)
+            fields = self.core._project_form_fields(result) | {"_method": "delete"}
+            self.assertEqual(400, (await client.post(path, data=fields, headers=origin)).status_code)
+            fields["confirm"] = "1"
+            self.assertEqual(403, (await client.post(path, data=fields)).status_code)
+            self.assertEqual(403, (await client.post("/repositories/2", data=fields, headers=origin)).status_code)
+            self.db.executescript("UPDATE changesets SET comments='changed' WHERE repository_id=1")
+            self.assertEqual(409, (await client.post(path, data=fields, headers=origin)).status_code)
+            fields.update(self.core._project_form_fields(await client.get(path + "/delete")))
+            self.db.executescript("""CREATE TRIGGER stop_removal BEFORE DELETE ON repositories
+                BEGIN SELECT RAISE(ABORT,'test rollback'); END;""")
+            self.assertEqual(503, (await client.post(path, data=fields, headers=origin)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT COUNT(*) FROM changesets_issues").fetchone()[0])
+            self.db.executescript("DROP TRIGGER stop_removal")
+            self.assertEqual(302, (await client.post(path, data=fields, headers=origin)).status_code)
+            self.assertEqual(404, (await client.post(path, data=fields, headers=origin)).status_code)
+            self.assertTrue(self.mirror.is_dir())
+            self.assertEqual(self.head, git("rev-parse", "HEAD", cwd=self.mirror))
+            for table in ("changesets_issues", "changes", "changeset_parents"):
+                self.assertEqual(0, self.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            self.assertEqual([(2,), (3,), (4,)], self.db.execute("SELECT repository_id FROM changesets ORDER BY id").fetchall())
+            self.assertTrue(self.db.execute("SELECT id FROM issues WHERE id=1").fetchone())
+
+    async def test_repository_lifecycle_preserves_host_evidence_and_cross_repository_dependencies(self):
+        password, options = self.lifecycle()
+        path = "/repositories/1/delete"
+        async with self.browser(**options) as client:
+            await self.core._sign_in(client, password)
+            fields = self.core._project_form_fields(await client.get(path)) | {"_method": "delete", "confirm": "1"}
+            with patch("python_core_repository_lifecycle.MAX_RECORDS", 1):
+                self.assertEqual(409, (await client.get(path)).status_code)
+            for setup, cleanup in (
+                ("CREATE TABLE extra_history(changeset_id)", "DROP TABLE extra_history"),
+                ("UPDATE repositories SET git_host_reference_only=1", "UPDATE repositories SET git_host_reference_only=0"),
+                ("INSERT INTO git_host_connections(id,repository_id) VALUES(12,1)", "DELETE FROM git_host_connections"),
+                ("CREATE TABLE git_host_recovery_runs(repository_id); INSERT INTO git_host_recovery_runs VALUES(1)",
+                 "DROP TABLE git_host_recovery_runs"),
+                ("CREATE TABLE extra_binding(repository_id)", "DROP TABLE extra_binding"),
+                ("INSERT INTO changeset_parents SELECT 999,id FROM changesets", "DELETE FROM changeset_parents WHERE changeset_id=999"),
+            ):
+                self.db.executescript(setup)
+                result = await client.get(path)
+                self.assertEqual(409, result.status_code)
+                self.assertNotIn("<form", result.text)
+                post = await client.post("/repositories/1", data=fields, headers={"Origin": "https://redmine.example"})
+                self.assertEqual(409, post.status_code)
+                self.db.executescript(cleanup)
+            self.assertEqual(200, (await client.get(path)).status_code)
 
     def local_fetch(self):
         password = self.browser_password()

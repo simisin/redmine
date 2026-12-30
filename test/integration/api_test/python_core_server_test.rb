@@ -4771,6 +4771,63 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct repository lifecycle registers approved Git and removes only its history' do
+    skip 'Requires repository lifecycle writer' unless ENV['REDMINE_SERVER_TEST_LIFECYCLE_WRITER']
+
+    with_project_browser('REPOSITORY_ADMIN_MODE' => 'edit') do |_user, project, base|
+      project.enable_module!(:repository)
+      Dir.mktmpdir('repository-lifecycle-') do |directory|
+        @lifecycle_root = directory
+        @mirror_root = File.join(directory, 'mirrors')
+        @registry = File.join(directory, 'registry')
+        Dir.mkdir(@mirror_root, 0o700)
+        Dir.mkdir(File.join(directory, 'locks'), 0o700)
+        mirror = File.join(@mirror_root, 'approved.git')
+        fixture_git(directory, 'init', '--bare', '--initial-branch=main', mirror)
+        File.write(@registry, JSON.generate(:version => 1, :repositories => {}), :perm => 0o600)
+        File.write(File.join(directory, 'projects'), JSON.generate(:version => 1, :repositories => {project.id => mirror}),
+                   :perm => 0o600)
+        path = "#{base}/repositories"
+        tab = "#{base}/settings/repositories"
+        with_settings(:enabled_scm => ['Git']) do
+          assert browse(tab).at_css("a[href='#{path}/new']")
+          fields = browser_fields("#{path}/new", path)
+          data = fields.merge('repository[identifier]' => 'approved', 'repository[is_default]' => '0', 'repository[scm]' => 'Git')
+          browse(path, data.except('authenticity_token'), :status => 403)
+          browse(path, data, :status => 302, :location => tab)
+          browse(path, data, :status => 409)
+        end
+        repo = project.repositories.reload.sole
+        assert_instance_of Repository::Git, repo
+        assert_equal mirror, repo.url
+        assert repo.is_default?
+        assert_not repo.git_host_reference_only?
+        target = "/repositories/#{repo.id}"
+        issue = Issue.generate!(:project => project, :tracker_id => 1)
+        first = Changeset.generate!(:repository => repo)
+        change = Changeset.generate!(:repository => repo)
+        change.parents << first
+        change.filechanges.create!(:action => 'M', :path => 'example.txt')
+        change.issues << issue
+        fields = browser_fields("#{target}/delete", target, 'delete').merge('confirm' => '1')
+        browse(target, fields, :origin => 'https://other.example.org', :status => 403)
+        change.update_column(:comments, 'Updated')
+        browse(target, fields, :status => 409)
+        assert_equal 2, repo.changesets.count
+        fields = browser_fields("#{target}/delete", target, 'delete').merge('confirm' => '1')
+        browse(target, fields, :status => 302, :location => tab)
+        assert_not Repository.exists?(repo.id)
+        assert_not Changeset.exists?(:repository_id => repo.id)
+        assert_not Change.exists?(:changeset_id => change.id)
+        assert_empty issue.reload.changesets
+        assert_empty first.children.reload
+        assert File.directory?(mirror)
+      ensure
+        @lifecycle_root = @registry = @mirror_root = nil
+      end
+    end
+  end
+
   test 'direct repository administration updates default and committer mappings visible to Rails' do
     role = nil
     modes = {'REPOSITORY_ADMIN_MODE' => 'edit', 'MEMBERSHIP_MODE' => 'read', 'PROJECT_SETTINGS_MODE' => 'read'}
@@ -7134,6 +7191,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE'] = 'edit' if @browser_queries
       settings['REDMINE_PYTHON_CORE_FILES'] = @browser_files if @browser_files
       settings['REDMINE_PYTHON_CORE_TWOFA_KEY_FILE'] = @twofa_key if @twofa_key
+      if @lifecycle_root
+        settings['REDMINE_PYTHON_CORE_REPOSITORY_GIT_PROJECTS'] = File.join(@lifecycle_root, 'projects')
+        settings['REDMINE_PYTHON_CORE_REPOSITORY_DELETE_MODE'] = 'confirm'
+        settings['REDMINE_PYTHON_CORE_REPOSITORY_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_LIFECYCLE_WRITER')
+        settings['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] = File.join(@lifecycle_root, 'locks')
+      end
       if @fetch_root
         settings['REDMINE_PYTHON_CORE_FETCH_REGISTRY'] = File.join(@fetch_root, 'trusted')
         settings['REDMINE_PYTHON_CORE_FETCH_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_EFFECTS_WRITER')

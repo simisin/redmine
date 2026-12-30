@@ -2401,9 +2401,52 @@ For editing on PostgreSQL or MySQL, add column-level UPDATE privileges on
 to the local browser writer. The service keeps metadata and assignment
 writes in separate transactions with distinct permission lists. Paths,
 authentication material, encodings, host bindings and import checkpoints
-are outside this editor. Use the existing registration service or Rails
-for creation, and Rails for removal. The browser never runs an SCM command
-on these settings pages.
+are outside the metadata editor. Registration and removal each require
+additional configuration.
+
+#### Register or remove a repository
+
+On Linux, enable browser repository editing and configure the actions
+below independently. Restart the Python service after changing settings.
+
+For **New repository**, set `REDMINE_GIT_SYNC_MIRROR_ROOT` and one or both
+of `REDMINE_PYTHON_CORE_REPOSITORY_GIT_PROJECTS` and
+`REDMINE_PYTHON_CORE_REPOSITORY_SVN_PROJECTS`. Use separate owner-only
+registry files with the mirror registry format, keyed by numeric **project**
+ID. Each entry authorizes one local source for that project and SCM.
+Use a distinct path per project. A source listed for multiple projects
+in the same file is unavailable for registration.
+Provision a single-branch bare Git repository or a Subversion repository
+under the operator-owned root. Use an absolute directory path even for
+Subversion. The service derives the file URL. Keep these approvals separate
+from the mirror and commit effect registries.
+
+A manager can choose an enabled SCM, identifier and default status. Only
+the server reads the path and probes the source. No remote access is
+required. The first registration becomes the default. To register another
+source of the same type, replace that project's registry entry. Initial
+history import, trusted commit actions and host synchronization still
+require their own approvals. Do not reuse provider mirrors as local sources.
+
+For **Remove**, set `REDMINE_PYTHON_CORE_REPOSITORY_DELETE_MODE=confirm`
+and use the importer's `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR`. Review
+the counts and confirm removal. This permanently deletes the Redmine
+registration, changesets, file changes, parent links and issue links.
+The source, issues, time entries and operator registries remain intact.
+Remove obsolete registry entries separately. Reference-only repositories,
+host dependencies, external child changesets, unsupported repository
+or changeset references and inventories over 32,768 history rows prevent removal.
+Reload the confirmation after changes. Restore `off` to disable removal.
+
+On PostgreSQL and MySQL set `REDMINE_PYTHON_CORE_REPOSITORY_DB_WRITER`
+to a dedicated role on the same database with schema reads and UPDATE
+on `tokens.updated_on`. For creation grant INSERT on `repositories`,
+sequence access on PostgreSQL and UPDATE on `repositories.is_default`.
+For removal grant DELETE on `repositories`, `changesets`, `changes`,
+`changeset_parents` and `changesets_issues`. PostgreSQL row locks also
+require UPDATE on a repository column such as `is_default`. Keep lifecycle
+grants separate from the normal browser writer and fetch writer.
+Leave the writer setting unset on SQLite.
 
 ### Browser Git repositories
 

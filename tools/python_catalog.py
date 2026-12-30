@@ -873,6 +873,13 @@ class WriteOperation(Enum):
     BROWSER_SESSION = frozenset({
         (sqlite3.SQLITE_UPDATE, "tokens", "updated_on"),
     })
+    BROWSER_CREATE_REPOSITORY = BROWSER_SESSION | SYS_REGISTER | {
+        (sqlite3.SQLITE_UPDATE, "repositories", "is_default"),
+    }
+    BROWSER_DELETE_REPOSITORY = BROWSER_SESSION | {
+        (sqlite3.SQLITE_DELETE, table, None)
+        for table in ("changes", "changeset_parents", "changesets_issues", "changesets", "repositories")
+    }
     BROWSER_REPOSITORY = BROWSER_SESSION | {
         (sqlite3.SQLITE_UPDATE, "repositories", "identifier"),
         (sqlite3.SQLITE_UPDATE, "repositories", "is_default"),
@@ -1074,7 +1081,8 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
         raise ValueError("Repository management requires a private service")
     if not local and operation in (WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
                                    WriteOperation.BROWSER_DISABLE_TWOFA, WriteOperation.BROWSER_REPOSITORY,
-                                   WriteOperation.BROWSER_COMMITTERS):
+                                   WriteOperation.BROWSER_COMMITTERS, WriteOperation.BROWSER_CREATE_REPOSITORY,
+                                   WriteOperation.BROWSER_DELETE_REPOSITORY):
         raise ValueError("These settings require a local browser")
     if project_worker and (worker or local or anonymous or delivery or record_token_use or operation not in (
             WriteOperation.SCHEDULE_PROJECT, WriteOperation.DELETE_PROJECT, WriteOperation.DELIVER_PROJECT)):
@@ -1131,7 +1139,8 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
         db.execute("PRAGMA trusted_schema = OFF")
-        if operation in (WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH, WriteOperation.SYS_APPLY,
+        if operation in (WriteOperation.BROWSER_CREATE_REPOSITORY, WriteOperation.BROWSER_DELETE_REPOSITORY,
+                         WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH, WriteOperation.SYS_APPLY,
                          WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
                          WriteOperation.DELETE_GIT_CONNECTION, WriteOperation.SAVE_GIT_PAGE,
                          WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
@@ -1227,6 +1236,7 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                          WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_DASHBOARD,
                          WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
                          WriteOperation.BROWSER_DISABLE_TWOFA, WriteOperation.BROWSER_REPOSITORY,
+                         WriteOperation.BROWSER_CREATE_REPOSITORY, WriteOperation.BROWSER_DELETE_REPOSITORY,
                          WriteOperation.BROWSER_COMMITTERS, WriteOperation.BROWSER_ADD_EMAIL,
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")
