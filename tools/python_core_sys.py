@@ -97,6 +97,9 @@ def _selection(db, target):
     pid = _project(db, target) if target is not None else None
     where = " AND p.id=?" if pid is not None else ""
     rows = db.execute(f"""SELECT r.id,r.project_id,r.type,r.url,r.root_url,r.is_default,r.path_encoding,
+        r.identifier,r.created_on,p.identifier AS project_identifier,
+        EXISTS (SELECT 1 FROM repositories alias_repo WHERE alias_repo.url=r.url
+                AND alias_repo.git_host_reference_only=TRUE) AS reserved,
         r.extra_info,r.git_host_checkpoint_ref,r.git_host_checkpoint_sha,r.git_host_reference_only,
         EXISTS (SELECT 1 FROM git_host_connections c JOIN repositories bound ON bound.id=c.repository_id
                 WHERE bound.url=r.url) AS connected
@@ -128,17 +131,21 @@ def _selection(db, target):
 
 
 class RepositoryService:
-    def __init__(self, database, host, root, projects, locks, repositories=None):
+    def __init__(self, database, host, root, projects, locks, repositories=None, *,
+                 trusted_projects=None, trusted_repositories=None):
         if isinstance(database, ServerDatabase) and not database.writer:
             raise ValueError("A separate repository service writer is required")
         _directory(locks)
         self.database, self.host = database, host.lower().encode("ascii")
         self.root, self.projects, self.locks, self.repositories = root, projects, locks, repositories
+        self.trusted_projects = trusted_projects
+        self.trusted_repositories = trusted_repositories
         self.busy = threading.Lock()
 
     @contextmanager
     def transaction(self, key, operation=None):
-        with _snapshot(self.database, anonymous=False, record_token_use=False, operation=operation, git_worker="sys") as db:
+        scope = "sys_apply" if operation is WriteOperation.SYS_APPLY else "sys"
+        with _snapshot(self.database, anonymous=False, record_token_use=False, operation=operation, git_worker=scope) as db:
             _authorize(db, key)
             yield db
 
@@ -157,6 +164,14 @@ class RepositoryService:
         require(len({s.path for s in sources}) == len(sources), 409)
         return sources
 
+    def _trusted(self, repos, sources):
+        projects = worker.read_registry(self.trusted_projects) if self.trusted_projects else {}
+        others = worker.read_registry(self.trusted_repositories) if self.trusted_repositories else {}
+        return {r["id"] for r, source in zip(repos, sources)
+                if not r["reserved"] and r["git_host_reference_only"] == 0 and (
+                    others.get(r["id"]) == source.path or
+                    r["is_default"] and projects.get(r["project_id"]) == source.path)}
+
     def _registration(self, db, target, vendor, url):
         pid = _project(db, target)
         require(not db.execute("SELECT 1 FROM repositories WHERE project_id=? AND (is_default=TRUE OR identifier='') LIMIT 1",
@@ -169,21 +184,23 @@ class RepositoryService:
         source = Source(path, vendor)
         require(source.url == url, 422)
         require(not db.execute("SELECT 1 FROM repositories WHERE url=? LIMIT 1", (url,)).fetchone(), 409)
-        return pid, source
+        trusted = worker.read_registry(self.trusted_projects) if self.trusted_projects else {}
+        return pid, source, trusted.get(pid) == path
 
     def register(self, key, target, vendor, url):
         with self.transaction(key) as db:
-            pid, source = self._registration(db, target, vendor, url)
+            pid, source, trusted = self._registration(db, target, vendor, url)
         identity = source.validate(self.root)
         with worker.mirror_import_lock(source.path) as fd:
             require(os.path.samestat(identity, os.fstat(fd)), 409)
             source.tip(time.monotonic() + 15)
             with self.transaction(key, WriteOperation.SYS_REGISTER) as db:
-                require(self._registration(db, target, vendor, url) == (pid, source), 409)
+                require(self._registration(db, target, vendor, url) == (pid, source, trusted), 409)
                 require(os.path.samestat(source.validate(self.root), identity), 409)
+                reference_only = vendor == "Git" and not trusted
                 rid = db.execute("""INSERT INTO repositories
                     (project_id,type,url,root_url,identifier,is_default,created_on,git_host_reference_only)
-                    VALUES(?,?,?,?,'',TRUE,?,?)""", (pid, "Repository::" + vendor, url, url, stamp(), vendor == "Git")).lastrowid
+                    VALUES(?,?,?,?,'',TRUE,?,?)""", (pid, "Repository::" + vendor, url, url, stamp(), reference_only)).lastrowid
                 return json_bytes({"repository-" + vendor.lower(): {"id": rid, "url": url}})
 
     def fetch(self, key, target):
@@ -192,6 +209,7 @@ class RepositoryService:
         if not repos:
             return
         sources = self._sources(repos)
+        trusted = self._trusted(repos, sources)
         deadline = time.monotonic() + 60
         with ExitStack() as stack:
             prepared = []
@@ -208,11 +226,18 @@ class RepositoryService:
                 prepared.append((fd, check, tip, revisions))
             for source, (_, _, tip, _) in zip(sources, prepared):
                 require(source.tip(deadline) == tip, 409)
-            with self.transaction(key, WriteOperation.SYS_FETCH) as db:
+            operation = WriteOperation.SYS_APPLY if trusted else WriteOperation.SYS_FETCH
+            with self.transaction(key, operation) as db:
                 require(_selection(db, target) == repos and self._sources(repos) == sources, 409)
+                require(self._trusted(repos, sources) == trusted, 409)
                 for repo, (_, _, tip, revisions) in zip(repos, prepared):
-                    save(db, repo, tip, revisions)
-                require(self._sources(repos) == sources, 409)
+                    effects = None
+                    if repo["id"] in trusted and revisions:
+                        from python_core_commit_effects import CommitEffects
+
+                        effects = CommitEffects(db, repo)
+                    save(db, repo, tip, revisions, effects=effects)
+                require(self._sources(repos) == sources and self._trusted(repos, sources) == trusted, 409)
                 for source, (fd, check, _, _) in zip(sources, prepared):
                     check()
                     require(os.path.samestat(source.validate(self.root), os.fstat(fd)), 409)
@@ -297,8 +322,13 @@ class RepositoryService:
 
 def create_app():
     prefix = "REDMINE_PYTHON_SYS_"
-    repositories = os.getenv(prefix + "REPOSITORIES")
+
+    def registry(name):
+        value = os.getenv(prefix + name)
+        return Path(value) if value else None
+
     return RepositoryService(configured_database(prefix=prefix), os.environ[prefix + "HOST"],
                              worker.MirrorRoot(Path(os.environ[prefix + "ROOT"])),
                              Path(os.environ[prefix + "PROJECTS"]), Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
-                             Path(repositories) if repositories else None)
+                             registry("REPOSITORIES"), trusted_projects=registry("TRUSTED_PROJECTS"),
+                             trusted_repositories=registry("TRUSTED_REPOSITORIES"))

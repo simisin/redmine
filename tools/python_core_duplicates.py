@@ -37,7 +37,7 @@ def duplicate_closures(db, issue, pid, status, settings, errors):
         for child, source in _rows(db, """
             SELECT i.id,i.project_id FROM issue_relations r JOIN issues i ON i.id=r.issue_from_id
             JOIN issue_statuses s ON s.id=i.status_id
-            WHERE r.issue_to_id=? AND r.relation_type='duplicates' AND s.is_closed=0 ORDER BY r.id
+            WHERE r.issue_to_id=? AND r.relation_type='duplicates' AND s.is_closed=FALSE ORDER BY r.id
         """, (iid,)):
             visits += 1
             if visits > MAX_ROWS:
@@ -74,7 +74,7 @@ def close_duplicates(db, tree, closures, status, notes, private):
             SELECT i.parent_id,i.assigned_to_id,i.status_id,i.done_ratio,i.lock_version,
                    s.default_done_ratio,t.fields_bits
             FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN trackers t ON t.id=i.tracker_id
-            WHERE i.id=? AND s.is_closed=0
+            WHERE i.id=? AND s.is_closed=FALSE
         """, (iid,)).fetchone()
         if not issue:
             raise ValueError("Missing open duplicate")
