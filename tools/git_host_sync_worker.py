@@ -433,9 +433,12 @@ def _isolated_driver(directory: str, engine: str) -> None:
 class Bridge:
     """Validate the same request and response contracts for both storage backends."""
 
-    def __init__(self):
+    def __init__(self, *, signed_schedule=None, schedule_loader=None):
         self.native = None
-        if native_requested():
+        native = native_requested()
+        if signed_schedule is not None and not native:
+            raise SyncError("bridge_failed")
+        if native:
             sys.path[:0] = [str(p) for p in (ROOT / "tools", ROOT) if str(p) not in sys.path]
             from tools import git_host_rails_broker_client as broker
             from python_core_git_sync import NativeSync
@@ -461,7 +464,12 @@ class Bridge:
                            Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
                            Path(os.environ["REDMINE_GIT_SYNC_REGISTRY"]),
                            MirrorRoot(Path(os.environ["REDMINE_GIT_SYNC_MIRROR_ROOT"])))
-                if policy.version == 2:
+                if signed_schedule is not None:
+                    if policy.version != 2 or signed_schedule.version != 3:
+                        raise SyncError("bridge_failed")
+                    from python_core_git_scheduled_push import ScheduledPush
+                    self.native = ScheduledPush(*options, roles=policy, config=signed_schedule, loader=schedule_loader)
+                elif policy.version == 2:
                     from python_core_git_applications import NativeApplications
                     self.native = NativeApplications(*options, roles=policy)
                 else:

@@ -4526,8 +4526,9 @@ directory as the gateway. Choose exactly one backend on the worker.
   or `mysql`. With the same `REDMINE_GIT_SYNC_NATIVE_DB_` prefix, set `SOCKET`
   to the private PostgreSQL socket directory or the MySQL socket file, `NAME`
   to the gateway database, and `USER` and `WRITER` to distinct local database
-  principals. Use local socket authentication. The server importer requires
-  the version 1 policy. Keep version 2 applications on their existing backend.
+  principals. Use local socket authentication. The manual signed importer
+  requires the version 1 policy. For scheduled signed deliveries on a version 2
+  broker use the [separate signed schedule](#schedule-signed-deliveries-alongside-missed-push-checks).
 
 Both server roles need SELECT on `schema_migrations`, `enabled_modules`,
 `git_host_deliveries`, `git_host_recovery_runs`, `changesets`, `changesets_issues`
@@ -4882,6 +4883,55 @@ approval before proceeding. The scheduler cannot approve a new head.
 To roll back, disable the timer with `--now`, wait for any active worker to finish
 and stop the mirror service. Preserve the database, approval evidence and mirror.
 Use the manual importer above for an approved head already present locally.
+
+### Schedule signed deliveries alongside missed push checks
+
+On a version 2 broker, use a separate signed delivery schedule for the same
+initialized branch. Without a signed importer, pending deliveries prevent
+missed push checks from reading the provider. The signed scheduler accepts
+one due delivery per pass. The application scheduler still accepts only
+independently approved observations. Both remain opt-in.
+
+1. Use the [approved private mirror setup](#schedule-approved-private-mirror-imports)
+   with the same database, broker roles, private registry, repository locks,
+   mirror and root-owned apply policy. The policy must list the connection
+   and match the signed branch and repository. The signed worker uses its
+   remote and mirror binding only. It cannot approve a missing push.
+2. Create a second pair of worker and operator configurations with the
+   same fields, IDs, digest, remote, branch, mirror and account ownership.
+   Set both schedule files to version **3**. Keep the broker at version 2
+   and the fetch and credential files at version 1. Use a separate socket,
+   for example `/run/redmine-mirror-signed41/operator.sock`. Install the
+   worker file at `/var/lib/redmine/sync/signed41.json` and operator file
+   at `/etc/redmine/mirrors/signed41/service.json`. Override the operator's
+   `ReadWritePaths` to allow only the existing mirror directory
+   `/var/lib/redmine-mirrors/41` by resetting the list before setting it.
+3. For a server database adapt the database override for
+   `redmine-git-host-sync@signed41.service`. Use the [signed push roles](#standalone-signed-push-import)
+   with additional SELECT on `git_host_push_head_applications` columns
+   `git_host_connection_id`, `repository_id` and `status` for both accounts.
+   Omit recovery writes for this schedule. Do not grant application writes.
+4. Reload systemd and start `redmine-git-host-mirror@signed41.service`.
+   Test `redmine-git-host-sync@signed41.service` once with a disposable
+   signed push. Check the delivery, changesets and checkpoint. Enable
+   `redmine-git-host-sync@signed41.timer` and stagger it with the application
+   timer. Both must use the same single-worker lock.
+
+The operator checks the delivery ID, branch binding and mirror identity.
+It advances from the checkpoint to the signed commit only if that commit
+is on the fetched branch. A newer tip can therefore cover multiple queued
+pushes. An already imported commit satisfies the delivery without fetching
+or moving the checkpoint. The approval protocol still requires an exact tip.
+A lost response can be retried with the mirror at the signed target.
+The worker rechecks the schedule around the fetch and inside the database
+transaction. A changed binding rolls back the database write. The mirror
+can already be at the signed target when this happens.
+
+A pending or failed application blocks a competing delivery. Stop both
+timers and inspect the delivery, application and current mirror before
+manual reconciliation. Preserve both records. For rollback disable the
+signed timer with `--now`, wait for the worker to exit and stop its mirror
+service. Queued deliveries still require a signed importer.
 
 ### Process one signed pending push
 

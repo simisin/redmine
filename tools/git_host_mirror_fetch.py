@@ -450,6 +450,7 @@ def fetch_and_advance(
     config_path: Path, expected_sha: str, *, credential_config: Path | None = None,
     existing_head_required: bool = False,
     expected_checkpoint: str | None = None,
+    signed_delivery: bool = False,
     expected_mirror: tuple[Path, int, int] | None = None,
     expected_fetch_binding: tuple[Path, str, str, str] | None = None,
     public_gitlab: bool = False,
@@ -457,6 +458,8 @@ def fetch_and_advance(
     """Fetch a configured branch and advance only a safe local head."""
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise SyncError("commit_missing")
+    if signed_delivery and expected_checkpoint is None:
+        raise SyncError("request_invalid")
     if expected_checkpoint is not None and (
         not existing_head_required or not isinstance(expected_checkpoint, str)
         or not SHA.fullmatch(expected_checkpoint) or expected_checkpoint == expected_sha
@@ -513,7 +516,7 @@ def fetch_and_advance(
             raise SyncError("head_mismatch")
         address = _public_instance_ipv4(host) if public_gitlab else _public_ipv4(host)
         fetched_tip = _fetch_objects(mirror, remote, ref, host, address, credential)
-        if expected_checkpoint is not None and fetched_tip != expected_sha:
+        if expected_checkpoint is not None and not signed_delivery and fetched_tip != expected_sha:
             raise SyncError("head_mismatch")
         _require_expected_on_fetched_branch(mirror, expected_sha, fetched_tip, git)
         if credential is not None:
@@ -557,12 +560,17 @@ class AutoServiceConfig:
     version: int = 1
 
 
-def application_binding(config, remote: str, mirror: tuple[Path, int, int]) -> str:
-    """Bind the approval and operator to the same remote and local mirror without sending paths."""
+def schedule_binding(config, remote: str, mirror: tuple[Path, int, int]) -> str:
+    """Bind a scheduled request to its protocol, remote and local mirror without sending paths."""
     path, device, inode = mirror
-    fields = ("application-v2", config.connection_id, config.repository_id, config.provider,
+    domain = "signed-delivery-v3" if config.version == 3 else "application-v2"
+    fields = (domain, config.connection_id, config.repository_id, config.provider,
               config.ref, config.identity, remote, str(path), device, inode)
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+# Existing application clients use the original helper name.
+application_binding = schedule_binding
 
 
 def read_auto_service_config(path: Path) -> AutoServiceConfig:
@@ -574,7 +582,7 @@ def read_auto_service_config(path: Path) -> AutoServiceConfig:
         "peer_uid", "socket_gid", "connection_id", "repository_id",
         "provider", "ref", "remote_url", "identity",
     }
-    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] not in (1, 2):
+    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] not in (1, 2, 3):
         raise SyncError("config_unavailable")
     for key in ("peer_uid", "socket_gid", "connection_id", "repository_id"):
         value = payload[key]
@@ -671,14 +679,17 @@ def _auto_options(request: dict, config: AutoServiceConfig) -> dict:
     if (type(request.get("version")) is not int or request["version"] != config.version
             or not isinstance(request.get("after"), str) or not SHA.fullmatch(request["after"])):
         raise SyncError("request_invalid")
-    if config.version == 2:
-        if (set(request) != {"version", "application_id", "binding_sha256", "checkpoint_sha", "after"}
-                or type(request["application_id"]) is not int or not 0 < request["application_id"] <= 2**63 - 1
-                or request["binding_sha256"] != application_binding(config, config.remote_url, config.mirror_binding)
+    if config.version in (2, 3):
+        key = "delivery_id" if config.version == 3 else "application_id"
+        if (set(request) != {"version", key, "binding_sha256", "checkpoint_sha", "after"}
+                or type(request[key]) is not int or not 0 < request[key] <= 2**63 - 1
+                or request["binding_sha256"] != schedule_binding(config, config.remote_url, config.mirror_binding)
                 or not isinstance(request["checkpoint_sha"], str) or not SHA.fullmatch(request["checkpoint_sha"])
                 or request["after"] == request["checkpoint_sha"]
                 or "0" * 40 in (request["checkpoint_sha"], request["after"])):
             raise SyncError("request_invalid")
+        if config.version == 3:
+            return {"expected_checkpoint": request["checkpoint_sha"], "signed_delivery": True}
         return {"expected_checkpoint": request["checkpoint_sha"]}
     if (set(request) != {"version", "connection_id", "repository_id", "delivery_id",
                          "provider", "ref", "after", "identity"}
