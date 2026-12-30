@@ -2372,6 +2372,39 @@ Before enabling writes, prepare [content notifications](#news-and-document-notif
 as applicable. Local edits can enqueue events with REST disabled. Check
 worker requirements and verify delivery separately before relying on it.
 
+### Browser repository settings
+
+Enable browser projects and set
+`REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_ADMIN_MODE=read` or `edit`.
+Restart the Python service. The default is `off`. On an active project
+with the repository module enabled, administrators and members with
+**Manage repository** can open **Repository settings** on the overview.
+This page works with REST and the Git file browser disabled. No mirror
+registry is needed to read the database records.
+
+- Open **Committers** to see 25 committer identities per page. Keep the
+  existing assignments, clear them, or assign all matching changesets
+  in this repository to an active project member. Mixed mappings and
+  former users are preserved by default. The database collation determines
+  which names match. New commits may use the chosen account for attribution
+  and time logging. Automatic matching by login or email still applies
+  after clearing a mapping.
+- Select **Edit** to set a blank identifier once or change the project
+  default. Choosing a new default clears the previous default. Review
+  any project-based importer approvals before changing the default.
+- Reload after a stale form conflict. The list accepts up to 256 repositories.
+  Mapping forms support up to 256 active members and 256 grouped assignment
+  rows including the next committer used to detect another page.
+
+For editing on PostgreSQL or MySQL, add column-level UPDATE privileges on
+`repositories.identifier`, `repositories.is_default` and `changesets.user_id`
+to the local browser writer. The service keeps metadata and assignment
+writes in separate transactions with distinct permission lists. Paths,
+authentication material, encodings, host bindings and import checkpoints
+are outside this editor. Use the existing registration service or Rails
+for creation, and Rails for removal. The browser never runs an SCM command
+on these settings pages.
+
 ### Browser Git repositories
 
 Enable [browser projects](#browser-projects) on a plugin-free SQLite copy

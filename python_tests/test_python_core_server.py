@@ -341,6 +341,27 @@ class ServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.execute(server.SESSION_UPDATE)
 
+    def test_repository_administration_has_separate_browser_grants(self):
+        config = server.ServerDatabase("postgresql", Path("/private/db"), "redmine", "reader", "writer")
+        attrib = "UPDATE changesets SET user_id=? WHERE repository_id=? AND committer=?"
+        metadata = "UPDATE repositories SET identifier=?,is_default=? WHERE id=?"
+        for op, allowed, other in ((WriteOperation.BROWSER_REPOSITORY, metadata, attrib),
+                                   (WriteOperation.BROWSER_COMMITTERS, attrib, metadata)):
+            with patch.object(server, "_open") as connect:
+                with self.assertRaisesRegex(ValueError, "local browser"):
+                    with server.server_snapshot(config, False, op):
+                        self.fail("Unexpected REST access")
+                connect.assert_not_called()
+            db = MagicMock()
+            writer = server.Writer(db, "postgresql", False, op, browser=True)
+            writer.execute(allowed, (1, 2, 3))
+            for denied in (other, "UPDATE repositories SET url=? WHERE id=?",
+                           "UPDATE repositories SET git_host_reference_only=FALSE WHERE id=?",
+                           "UPDATE changesets SET committer=? WHERE id=?", "DELETE FROM repositories WHERE id=?"):
+                with self.assertRaises(ValueError):
+                    writer.execute(denied)
+            self.assertEqual(1, db.cursor.call_count)
+
     def test_site_admin_general_settings_grants_are_browser_only(self):
         config = server.ServerDatabase("mysql", Path("/private/mysql.sock"), "redmine", "reader", "writer")
         op = WriteOperation.BROWSER_GENERAL_SETTINGS

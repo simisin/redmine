@@ -4771,6 +4771,62 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct repository administration updates default and committer mappings visible to Rails' do
+    role = nil
+    modes = {'REPOSITORY_ADMIN_MODE' => 'edit', 'MEMBERSHIP_MODE' => 'read', 'PROJECT_SETTINGS_MODE' => 'read'}
+    with_project_browser(modes) do |user, project, base|
+      project.enable_module!(:repository)
+      tab = "#{base}/settings/repositories"
+      assert_includes browse(tab).text, 'No repositories configured'
+      other = Repository::Subversion.create!(:project => project, :identifier => 'svn', :url => 'file:///private/svn')
+      repo = Repository::Git.create!(:project => project, :identifier => '', :url => '/private/local.git')
+      path = "/repositories/#{repo.id}"
+      assert browse(base).at_css("a[href='#{tab}']")
+      listing = browse("#{base}/settings?tab=repositories")
+      assert_not_includes listing.text, '/private'
+      assert listing.at_css("a[href='#{path}/committers']")
+      edit = browser_fields("#{path}/edit", path, 'put')
+      edit['repository[is_default]'] = '1'
+      edit['repository[identifier]'] = 'svn'
+      browse(path, edit, :status => 422)
+      assert other.reload.is_default?
+      edit['repository[identifier]'] = 'primary'
+      browse(path, edit, :status => 302, :location => tab)
+      assert_not other.reload.is_default?
+      assert repo.reload.is_default?
+      assert_equal 'primary', repo.identifier
+      assert_equal '/private/local.git', repo.url
+      browse(path, edit, :status => 409)
+
+      committers = "#{path}/committers"
+      assert_includes browse(committers).text, 'No committers found'
+      author = 'Unmapped <scm@example.invalid>'
+      changes = Array.new(2) {Changeset.generate!(:repository => repo, :committer => author)}
+      separate = Changeset.generate!(:repository => other, :committer => author)
+      role = Role.generate!(:permissions => [:manage_repository])
+      User.add_to_project(user, project, role)
+      user.update_column(:admin, false)
+      field = "committers[#{changes.first.id}]"
+      data = browser_fields(committers, "#{committers}?page=1").merge(field => user.id.to_s)
+      browse(committers, data, :origin => 'https://other.example.org', :status => 403)
+      browse(committers, data, :status => 302, :location => tab)
+      assert_equal [user.id, user.id], changes.map {|change| change.reload.user_id}
+      assert_nil separate.reload.user_id
+      # Rails memoizes committer lookups on the instance used to create the fixtures.
+      assert_equal user, Repository.find(repo.id).find_committer_user(author)
+      browse(committers, data, :status => 409)
+      reset = browser_fields(committers, "#{committers}?page=1").merge(field => '')
+      browse(committers, reset, :status => 302, :location => tab)
+      assert_equal [nil, nil], changes.map {|change| change.reload.user_id}
+      assert_nil Repository.find(repo.id).find_committer_user(author)
+      role.remove_permission!(:manage_repository)
+      browse(committers, data, :status => 403)
+      browse(tab, :status => 403)
+    end
+  ensure
+    role&.destroy!
+  end
+
   test 'direct browser repository fetch imports trusted local changes under separate grants' do
     role = nil
     skip 'Requires trusted import role' unless ENV['REDMINE_SERVER_TEST_EFFECTS_WRITER']
