@@ -598,7 +598,8 @@ and footer. Save first, then confirm your password again to queue a test
 to your own primary address. A queued message does not confirm SMTP
 delivery. The worker checks the address and administrator status again.
 
-**Incoming mail** configures the Rails handler. Python checks enabled
+**Incoming mail** configures Rails and the optional
+[private Python mail handler](#private-incoming-mail). Python checks enabled
 patterns with its own regular expression syntax. Check compatibility
 with Ruby before enabling processing. For both service APIs, leave the
 key blank to keep the existing value. Replacement keys require 20 to
@@ -1027,6 +1028,58 @@ Run the server integration suite with `-i /direct_browser/` to check the
 account flow on each isolated database. To disable these pages, set both
 switches to `off` and restart the Python service. Drain pending user mail.
 Disabling the routes does not revoke existing session rows.
+
+## Private incoming mail
+
+The optional `python_core_incoming:create_app` ASGI factory serves
+`/mail_handler` separately from the core. Use a plugin-free database,
+a single worker and a private listener restricted to a trusted relay.
+**The relay must verify sender identity** before forwarding raw messages.
+The service uses the supplied From address to select an active account.
+It cannot authenticate the origin of email or detect duplicate deliveries.
+Do not expose it to the public, forward arbitrary Internet mail or retry
+ambiguous results automatically. Disable access logs and request capture
+at every layer. Require protected transport.
+
+Set `REDMINE_PYTHON_INCOMING_HOST` to the exact authority and use the
+same prefix with `SQLITE_DB` or `DB_ENGINE`, `DB_SOCKET`, `DB_NAME`,
+`DB_USER` and `DB_WRITER`. Use dedicated database roles with read access
+and grant the writer only the mutations in `MAIL_CREATE`, `MAIL_UPDATE`,
+`CREATE_MESSAGE` and `CREATE_NEWS_COMMENT` plus required sequence use.
+Initialize queues and optionally bind attachment storage and set
+`REDMINE_PYTHON_INCOMING_FILES`. Enable incoming mail with a unique key.
+Run from the repository root using the core environment.
+
+```sh
+python -m uvicorn --app-dir tools --factory python_core_incoming:create_app \
+  --host 127.0.0.1 --port 8021 --no-access-log --no-proxy-headers
+```
+
+Use the official `extra/mail_handler/rdm-mailhandler.rb` with `--key-file`
+and `--project`, a Project keyword or `--project-from-subaddress`.
+POST a URL-encoded form with the key and raw email. A trusted operator
+can use the GET form with the `X-Redmine-Mail-Handler-API-Key` header.
+The service rejects query strings. A successful submission returns 201. Invalid keys
+or disabled processing return 403. Rejected mail returns 422. Inspect
+the result before resubmitting after an outage.
+
+The service handles issue creation and replies, private journal replies
+without files or attribute changes, forum replies and news comments
+without attachments. It supports active users and aliases, eligible
+To/Cc watchers, standard defaults, selected keyword overrides, local
+version names, simple custom field values and notification suppression.
+It rejects automatic mail, ambiguous senders and unsupported Redmine
+reply targets. Preserve native issue notification rows for reply routing.
+Unmatched native references are rejected. Mail without reply headers can
+use subject-based routing, which cannot restore journal privacy. Ensure
+the relay preserves reply headers and rejects stripped private replies.
+MIME parsing and configured expressions run in a bounded
+Linux subprocess. Limits include 8 MiB of mail, 100 parts, 20 files and
+32 KiB of decoded text. Ordinary field, file and workflow limits also apply.
+Keep Rails for plugin behavior, direct mailbox polling, anonymous senders,
+account creation, permission bypass, shared version lookup, complex custom
+fields and nested messages. Check language, markup and expression behavior
+against representative messages before switching a relay.
 
 ## Direct browser projects
 

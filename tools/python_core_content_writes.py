@@ -298,7 +298,7 @@ def change_news_comment(path, route, method, credential, query, headers, body, l
     return redirect
 
 
-def save_comment(db, caller, project, rid, created_on, cid, content):
+def save_comment(db, caller, project, rid, created_on, cid, content, *, notify=True):
     if cid is not None:
         deleted = db.execute("DELETE FROM comments WHERE id=? AND commented_type='News' AND commented_id=?",
                              (cid, rid))
@@ -318,7 +318,7 @@ def save_comment(db, caller, project, rid, created_on, cid, content):
         """, (rid, uid, content, stamp, stamp)).lastrowid
         # Counter changes bypass News update callbacks in Rails.
         db.execute("UPDATE news SET comments_count=comments_count+1 WHERE id=?", (rid,))
-        if "news_comment_added" in _list_values(_content_settings(db).get("notified_events")):
+        if notify and "news_comment_added" in _list_values(_content_settings(db).get("notified_events")):
             # Queue the stored precision, which can differ from the application clock.
             saved = db.execute("SELECT created_on FROM comments WHERE id=?", (cid,)).fetchone()
             enqueue_comment(db, project, uid, rid, created_on, cid, saved[0])
