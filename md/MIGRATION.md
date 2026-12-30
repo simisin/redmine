@@ -4744,6 +4744,58 @@ Drain pending work, remove all `REDMINE_GIT_SYNC_NATIVE_*` variables and remove
 the supervised launcher option to return to Rails. Restart both services.
 Retain the original ledger and proof archive.
 
+### Schedule missed push checks
+
+Use this optional Linux timer with the [supervised approval broker](#approve-and-reopen-push-head-applications-in-python)
+and [private mirror importer](#schedule-approved-private-mirror-imports).
+It checks one branch of one connection on GitHub, GitLab.com, Bitbucket
+Cloud or Azure DevOps Services. Both timers are off by default.
+
+1. Verify the version 2 broker, launcher and audit state sockets. Use the
+   same deployment ID and generation in the audit and apply policies.
+   Enable the connection in both policies and in the database approval
+   policy. The apply policy selects the repository, remote, branch,
+   mirror and supervised provider files.
+2. Prepare a separate version 1 readback binding, read-only API token
+   and mirror configuration for the fetch UID. Use mode 0600 files in a
+   private 0700 directory. The examples use `/etc/redmine/head-sync/41`.
+   Match the approved project, provider, repository and branch. Grant
+   traversal to the mirror path. Keep the provider UID's files separate
+   and inaccessible to the fetch account. Keep database and mirror write
+   access out of the fetch account.
+3. Install the [service](../config/systemd/redmine-git-host-head-sync@.service)
+   and [timer](../config/systemd/redmine-git-host-head-sync@.timer) under
+   systemd. Adjust the fetch account and paths. Use a root-owned source
+   tree and an isolated interpreter. Run `systemctl daemon-reload`.
+4. With a disposable connection, start
+   `systemctl start redmine-git-host-head-sync@41.service` once and review
+   the journal. After checking the result, wait at least six hours before
+   starting `systemctl enable --now redmine-git-host-head-sync@41.timer`.
+   Stagger connections. The ledger allows at most four reservations per
+   connection in 24 hours and enforces a six-hour minimum interval.
+   A reboot can pause reservations for a day. Do not clear the ledger.
+
+A queued webhook or missing checkpoint skips provider reads. The first
+observation uses three API reads to check repository identity around
+the branch read. Matching heads only record the audit. A committed
+divergence requests a fresh, independent observation through the broker.
+The observations must agree within the approval window. A successful
+handoff returns an application ID. Only the separate import timer can
+advance the mirror and database automatically. It verifies the exact
+approved head and fast-forward ancestry. No webhook is generated.
+
+The journal records the run ID and request fingerprint before reservation.
+After a timeout or error, inspect that run and its application receipt
+before retrying. Resolve outstanding fences through the audit resolver.
+For an uncertain approval, use the existing apply command with the
+original audit run ID and provider configuration paths. An existing
+receipt is returned without repeating the provider observation. A
+blocked application still needs operator review and a reconciliation
+ticket. Keep the ledger and proof archive during rollback. Disable
+`redmine-git-host-head-sync@41.timer` with `--now`, wait for any active
+service to finish and inspect pending applications before stopping
+the independent importer.
+
 ### Schedule approved private mirror imports
 
 On a single Linux host, use the optional version 2 scheduler after the audit and

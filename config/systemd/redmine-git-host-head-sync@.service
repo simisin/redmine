@@ -1,0 +1,27 @@
+[Unit]
+Description=Check Redmine Git host connection %i for a missed push
+Requires=redmine-git-host-rails-broker.socket redmine-git-host-push-head-audit-state.socket
+After=network-online.target redmine-git-host-rails-broker.socket redmine-git-host-push-head-audit-state.socket
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=redmine-git-fetch
+Group=redmine-git-fetch
+SupplementaryGroups=redmine-git-ipc
+WorkingDirectory=/opt/redmine
+ExecStart=/usr/bin/python3 -I -S -B /opt/redmine/tools/git_host_push_head_sync.py --once --queue-divergence --connection-id %i --config /etc/redmine/head-sync/%i/binding.json --mirror-config /etc/redmine/head-sync/%i/mirror.json
+TimeoutStartSec=15min
+Restart=no
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0

@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically check Redmine Git host connection %i for missed pushes
+
+[Timer]
+OnActiveSec=10min
+OnUnitInactiveSec=6h10min
+RandomizedDelaySec=5min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
