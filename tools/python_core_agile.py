@@ -14,11 +14,13 @@ from python_core_auth import authenticated_snapshot
 from python_core_field_forms import StaleField, revision
 from python_core_issue_includes import _rows
 from python_core_issue_list import _select
-from python_core_issue_form import can_edit
+from python_core_issue_form import can_edit, controls
+from python_core_issue_updates import apply_update, issue_source
 from python_core_issue_moves import editable
 from python_core_issues import project_access
 from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, query_parameters
+from python_core_storage import FileChanges
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
@@ -30,6 +32,7 @@ from python_versions_route import _date
 AGILE = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/issues/"
     r"(?:(?P<board>board)(?P<limits>/limits(?:/(?P<status>[1-9][0-9]{0,18}))?)?"
+    r"|board/(?P<card>[1-9][0-9]{0,18})/status"
     r"|(?P<backlog>backlog)|(?P<issue>[1-9][0-9]{0,18})/sprint"
     r"|sprints(?:/(?:(?P<new>new)|(?P<sid>[1-9][0-9]{0,18})(?:/(?P<action>edit|start|close|reopen))?))?)"
     r"(?:\.html)?"
@@ -64,6 +67,8 @@ ul,ol{list-style:none;padding:0}.card,.panel,.entry{background:white;border-radi
 padding:1rem;border:1px solid #d3dfeb;margin-top:.8rem}
 .card>a,.entry a{display:block;color:#143a59;text-decoration:none;font-weight:650}
 .card>a:hover,.entry a:hover{text-decoration:underline}.card .row{margin-top:.55rem}
+.card:target{outline:2px solid #11665f}.card .actions{margin-top:.6rem}.card label{width:100%}
+.card select{display:block;width:100%;margin-top:.3rem}
 .card small{display:block;margin-bottom:.35rem}.card .row a{font-size:.85rem}
 .panel{margin:1rem 0;padding:1.1rem}.panel .badge{background:#eaf1f6}
 .panel h2{font-size:1.18rem}.state{padding:.1rem .62rem;border-radius:.4rem;
@@ -90,6 +95,8 @@ def agile_methods(route, writable, *, browser=False):
     patch = ("POST",) if browser else ("POST", "PATCH")
     if not writable:
         patch = ()
+    if route["card"]:
+        return ("POST",) if writable else ()
     if route["status"] or route["issue"] or route["action"] in TRANSITIONS:
         return patch
     if route["new"] or route["action"] == "edit":
@@ -140,7 +147,7 @@ def _statuses(db, pid):
                        ORDER BY s.position,s.id""", (pid,))
 
 
-def _work(db, access, pid, board, selected, page, page_size=PAGE_SIZE):
+def _work(db, access, pid, board, selected, page, page_size=PAGE_SIZE, *, ids_only=False):
     visible, args = access.visible()
     source = """ FROM issues i JOIN issue_statuses st ON i.status_id=st.id
         LEFT JOIN issue_sprint_assignments a ON a.issue_id=i.id
@@ -150,7 +157,8 @@ def _work(db, access, pid, board, selected, page, page_size=PAGE_SIZE):
     wip = {}
     if board:
         # The counts span all visible issues, even when cards are filtered by sprint.
-        wip = dict(db.execute("SELECT i.status_id,count(*)" + source + " GROUP BY i.status_id", args))
+        if not ids_only:
+            wip = dict(db.execute("SELECT i.status_id,count(*)" + source + " GROUP BY i.status_id", args))
         group = "i.status_id"
         if selected == "unassigned":
             source += " AND sp.id IS NULL"
@@ -160,12 +168,16 @@ def _work(db, access, pid, board, selected, page, page_size=PAGE_SIZE):
     else:
         source += " AND (st.is_closed=FALSE OR sp.id IS NOT NULL)"
         group = "sp.id"
+    ordered = source + " ORDER BY i.id DESC LIMIT ? OFFSET ?"
+    window = (*args, page_size, (page - 1) * page_size)
+    if ids_only:
+        return {row[0] for row in db.execute("SELECT i.id" + ordered, window)}
     totals = wip if board and not selected else dict(db.execute(
         f"SELECT {group},count(*)" + source + f" GROUP BY {group}", args))
     items = defaultdict(list)
     rows = db.execute("""SELECT i.id,i.subject,i.status_id,i.tracker_id,i.author_id,i.project_id,
         st.name AS status_name,st.is_closed,sp.id AS sprint_id,sp.name AS sprint_name,sp.state AS sprint_state"""
-                      + source + " ORDER BY i.id DESC LIMIT ? OFFSET ?", (*args, page_size, (page - 1) * page_size))
+                      + ordered, window)
     for issue in rows:
         items[issue["status_id" if board else "sprint_id"]].append(issue)
     return items, totals, wip
@@ -188,13 +200,77 @@ def _pager(path, total, page, selected, page_size=PAGE_SIZE):
             f'{"".join(links)}</nav>')
 
 
-def _board(db, project, access, base, sprints, selected, page, manage, editor, session):
+def _card_url(base, iid, page, selected, *, move=False):
+    params = {}
+    if page > 1:
+        params["page"] = page
+    if selected:
+        params["sprint"] = selected
+    if move:
+        params["move"] = iid
+    query = "?" + urlencode(params) if params else ""
+    return f"{base}/board{query}#card-{iid}"
+
+
+def _card_revision(issue, token=None):
+    return revision(token, issue["project_id"], issue["id"], issue["status_id"], issue["lock_version"])
+
+
+def _move_form(db, access, base, iid, page, selected, session):
+    _, _, issue = issue_source(db, access.caller, iid)
+    fields = controls(db, access, issue, False, False, requested={"status_id"})
+    options = {str(k): v for k, v in fields.get("status_id", {}).items() if k != issue["status_id"]}
+    cancel = escape(_card_url(base, iid, page, selected))
+    if not options:
+        return f'<p class="notice">No available transitions. <a href="{cancel}">Cancel</a></p>'
+    return (_form(f"{base}/board/{iid}/status", session, _card_revision(issue))
+            + f'<input type="hidden" name="page" value="{page}">'
+            + f'<input type="hidden" name="sprint" value="{escape(selected)}">'
+            + _select("status_id", f"Move #{iid} to", options, "")
+            + f'<button>Move</button><a href="{cancel}">Cancel</a></form>')
+
+
+def _move_card(db, storage, caller, project, base, iid, form, page, session):
+    _, access, issue = issue_source(db, caller, iid)
+    pid = project["id"]
+    if issue["project_id"] != pid or not editable(access, issue):
+        raise ProjectUnavailable
+    selected = form["sprint"]
+    if selected and selected != "unassigned":
+        identifier(selected)
+    target = identifier(form["status_id"])
+    try:
+        _card_revision(issue, form["revision"])
+        if iid not in _work(db, access, pid, True, selected, page, ids_only=True):
+            raise StaleField
+        if target == issue["status_id"]:
+            raise InvalidProjectQuery
+        attrs = {"status_id": target, "lock_version": issue["lock_version"]}
+        result = apply_update(db, storage, caller, project, access, issue, attrs, b"en", "json", editor=True)
+        if result.status == 204:
+            return WriteResponse(303, location=_card_url(base, iid, page, selected).encode("ascii"))
+        if result.status != 422:
+            return result
+        message = " ".join(json.loads(result.body)["errors"])
+        status = 422
+    except StaleField:
+        message = "The issue or board changed. Reload the board before moving this issue."
+        status = 409
+    content = (f'<h1>Cannot move #{iid}</h1><p role="alert">{escape(message)}</p>'
+               f'<div class="actions"><a href="{base}/board">Reload board</a>'
+               f'<a href="/issues/{iid}/edit">Edit issue</a></div>')
+    return _page(project, base, "Cannot move issue", content, session, status=status)
+
+
+def _board(db, project, access, base, sprints, selected, page, manage, editor, session, writable, move):
     pid = project["id"]
     options = {"": "All issues", "unassigned": "Unassigned"}
     options.update({str(sid): s["name"] for sid, s in sprints.items()})
     if selected not in options:
         raise ProjectNotFound
     groups, counts, wip = _work(db, access, pid, True, selected, page)
+    if move and not any(row["id"] == move for rows in groups.values() for row in rows):
+        raise ProjectNotFound
     total = sum(counts.values())
     parts = [f'<h1>Kanban</h1><div class="filters"><p>Issues: {total} · Newest first</p>',
              f'<form class="actions" action="{base}/board" method="get">',
@@ -220,9 +296,16 @@ def _board(db, project, access, base, sprints, selected, page, manage, editor, s
             iid = _id(issue["id"])
             sprint = _name(issue["sprint_name"]) if issue["sprint_id"] else "Unassigned"
             edit = f'<a href="/issues/{iid}/edit">Edit issue</a>' if editor and can_edit(access, issue) else ""
-            parts.append(f'<li class="card" data-issue="{iid}"><a href="/issues/{iid}">'
+            actions = ""
+            if editor and writable and editable(access, issue):
+                if move == iid:
+                    actions = _move_form(db, access, base, iid, page, selected, session)
+                else:
+                    path = _card_url(base, iid, page, selected, move=True)
+                    edit += f'<a class="action" href="{escape(path)}" aria-label="Move issue #{iid}">Move</a>'
+            parts.append(f'<li class="card" data-issue="{iid}" id="card-{iid}"><a href="/issues/{iid}">'
                          f'<small>#{iid}</small>{_name(issue["subject"])}</a>'
-                         f'<div class="row"><small>{sprint}</small>{edit}</div></li>')
+                         f'<div class="row"><small>{sprint}</small>{edit}</div>{actions}</li>')
         parts.append("</ul>" + _notice(count, groups[key]) + "</section>")
     parts.append("</div>" + _pager(base + "/board", total, page, selected))
     return _page(project, base, "Kanban", "".join(parts), session, current="/board", manage=manage)
@@ -371,19 +454,22 @@ def agile_page(path, route, method, credential, query, headers, body, *, host, w
         raise ProjectUnavailable
     operation, form = None, {}
     if method not in ("GET", "HEAD"):
-        if not writable:
+        if not writable or (route["card"] and not editor):
             raise ProjectUnavailable
         operation, form = submission(route, method, headers, body, host, session=session)
     listing = route["backlog"] or (route["board"] and not route["limits"])
     if query and not listing:
         raise InvalidProjectQuery
-    params = query_parameters(query, {"page", "sprint"} if route["board"] else {"page"})
-    page = identifier(params.get("page", "1"))
+    params = query_parameters(query, {"page", "sprint", "move"} if route["board"] else {"page"})
+    move = identifier(params["move"]) if "move" in params else None
+    if move and not (writable and editor):
+        raise ProjectUnavailable
+    page = identifier(form["page"] if route["card"] else params.get("page", "1"))
     if page > 1_000_000:
         raise InvalidProjectQuery
     try:
         source = session.snapshot(path, operation) if session else authenticated_snapshot(path, credential, operation=operation)
-        with source as (db, caller):
+        with FileChanges(path, None) as storage, source as (db, caller):
             project = project_row(db, route["key"], caller)
             pid = _id(project["id"])
             access = project_access(db, caller=caller, project_id=pid)
@@ -399,8 +485,12 @@ def agile_page(path, route, method, credential, query, headers, body, *, host, w
                 )}
                 if route["board"]:
                     return _board(db, project, access, base, sprints, params.get("sprint", ""), page,
-                                  manage, active and editor, session)
+                                  manage, active and editor, session, writable, move)
                 return _backlog(db, project, access, base, sprints, page, manage, active and writable, session)
+            if route["card"]:
+                if not operation or not active:
+                    raise ProjectUnavailable
+                return _move_card(db, storage, caller, project, base, identifier(route["card"]), form, page, session)
             if route["issue"]:
                 if not active:
                     raise ProjectUnavailable

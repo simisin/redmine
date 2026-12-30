@@ -4308,7 +4308,13 @@ With authenticated issue reads enabled, open `/projects/:project_id/issues/board
 or paging (up to 100 cards per page, fewer for large sprint menus). Filter the board by
 sprint or unassigned work. WIP counts
 span visible work across all sprints. Existing issue writes enforce limits against the
-whole project. Status changes use the issue editor with its own write switch and workflow.
+whole project. To move a card, enable both agile writes and issue updates for the same
+credential or browser session. Choose **Move** on a card, select a workflow destination
+and submit. Only the selected card loads its choices. The form posts to
+`/projects/:project_id/issues/board/:issue_id/status` and reuses the issue editor's
+validation, history and notifications. A successful move returns to the same sprint
+filter and page. Reload after a conflict (409). Use **Edit issue** to supply any
+additional fields required by the destination (422).
 
 For header credentials, set `REDMINE_PYTHON_CORE_AGILE_WRITE_MODE` to the required mode for form writes
 (default `off`). Project editors can configure WIP limits, create and edit sprints, start,

@@ -4677,6 +4677,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_includes board.at_css('.lane[data-status="2"]').text, 'Project WIP · 0 / 1'
     edit = "/issues/#{task.id}/edit"
     assert board.at_css("a[href='#{edit}']")
+    move = "#{base}/board/#{task.id}/status"
+    card = issue_page("#{base}/board?move=#{task.id}").at_css("form[action='#{move}']")
+    assert_equal ['2'], card.css('select[name=status_id] option').pluck('value')
+    change = card.css('input').to_h {|input| [input['name'], input['value']]}.merge('status_id' => '2')
+    assert_save 422, 'POST', move, change
     editor = issue_page(edit)
     assert_equal %w[1 2], editor.css('#issue_status_id option').pluck('value')
     lock = editor.at_css('#issue_lock_version')['value']
@@ -4696,7 +4701,15 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal lock.to_i + 1, task.lock_version
     assert task.journals.last.details.exists?(:property => 'attr', :prop_key => 'status_id', :value => '2')
     assert issue_page("#{base}/board").at_css(".lane[data-status='2'] li[data-issue='#{task.id}']")
+    assert_save 409, 'POST', move, change
     assert_save 302, 'PATCH', target, 'maximum_issues' => ''
+    other = Issue.generate!(:project => project, :status_id => 1, :tracker_id => 1)
+    move = "#{base}/board/#{other.id}/status"
+    card = issue_page("#{base}/board?move=#{other.id}").at_css("form[action='#{move}']")
+    change = card.css('input').to_h {|input| [input['name'], input['value']]}.merge('status_id' => '2')
+    assert_save 303, 'POST', move, change
+    assert_equal 2, other.reload.status_id
+    assert other.journals.last.details.exists?(:property => 'attr', :prop_key => 'status_id', :value => '2')
     assert_not IssueBoardLimit.exists?(limit.id)
   ensure
     https!(false)
