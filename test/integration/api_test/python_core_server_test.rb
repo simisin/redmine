@@ -6778,6 +6778,18 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       assert_equal 1, run.call('target', connection.deliveries.find_by!(:after_sha => left).id)['completed']
       assert_equal target, repo.reload.git_host_checkpoint_sha
       assert_equal 5, repo.changesets.count
+
+      latest = fixture_git(mirror, 'commit-tree', tree, '-p', target, '-m', 'Signed after recovery')
+      connection.update_column(:provider_instance, 'gitlab.com') if connection.provider == 'gitlab'
+      request = ['SCHEDULED_PUSH', @git_delivery, [SecureRandom.uuid, target, latest]]
+      assert_equal [202, 200], gateway(request, request).map(&:first)
+      completed, empty = run.call('schedule', latest)
+      assert_equal 1, completed['completed']
+      assert_equal 1, empty['empty']
+      assert_equal latest, repo.reload.git_host_checkpoint_sha
+      assert_equal 6, repo.changesets.count
+      assert_equal 'completed', connection.deliveries.find_by!(:after_sha => latest).sync_status
+      assert_empty connection.push_head_applications
     end
   end
 

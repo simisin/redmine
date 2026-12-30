@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import git_host_sync_worker as worker  # noqa: E402
-from tools.git_host_mirror_fetch import _safe_owned_file, application_binding  # noqa: E402
+from tools.git_host_mirror_fetch import _safe_owned_file, schedule_binding  # noqa: E402
 
 
 MAX_CONFIG_BYTES = 8192
@@ -52,7 +52,7 @@ def read_config(path: Path) -> AutoConfig:
         "version", "connection_id", "repository_id", "provider", "ref", "identity",
         "socket_path", "operator_uid", "socket_gid",
     }
-    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] not in (1, 2):
+    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] not in (1, 2, 3):
         raise worker.SyncError("config_unavailable")
     for key in ("connection_id", "repository_id", "operator_uid", "socket_gid"):
         if type(payload[key]) is not int or not 0 < payload[key] <= worker.MAX_ID:
@@ -116,7 +116,7 @@ def _receive_exact(connection: socket.socket, count: int, deadline: float) -> by
 
 def request_fetch(config: AutoConfig, target: dict[str, object]) -> bool:
     """Send one bounded SHA request to the pinned operator service."""
-    message = target if config.version == 2 else {
+    message = target if config.version in (2, 3) else {
         "version": 1, "connection_id": target["connection_id"],
         "repository_id": target["repository_id"], "delivery_id": target["delivery_id"],
         "provider": target["provider"], "ref": target["ref"],
@@ -174,11 +174,15 @@ def run_once(
             row = selected.row
             fetch(config, {
                 "version": 2, "application_id": row["id"],
-                "binding_sha256": application_binding(config, selected.remote, selected.mirror),
+                "binding_sha256": schedule_binding(config, selected.remote, selected.mirror),
                 "checkpoint_sha": row["checkpoint_sha"], "after": row["observed_head_sha"],
             })
             return {"empty": 0, **instance.run_application(row["id"])}
-    if config.version != 1:
+    if config.version == 3:
+        native = getattr(bridge, "native", None)
+        if getattr(native, "signed_schedule", None) != config or instance.bridge is not bridge:
+            raise worker.SyncError("binding_mismatch")
+    elif config.version != 1 or getattr(getattr(bridge, "native", None), "signed_schedule", None) is not None:
         raise worker.SyncError("config_unavailable")
     selected = bridge.call("next", config.connection_id, config.repository_id)
     if selected == {"status": "empty"}:
@@ -194,12 +198,24 @@ def run_once(
     ):
         raise worker.SyncError("binding_mismatch")
     if not selected["already_imported"]:
-        fetch(config, selected_target)
+        if config.version == 3:
+            fetch(config, {
+                "version": 3, "delivery_id": selected_target["delivery_id"],
+                "binding_sha256": schedule_binding(config, native.remote, native.mirror),
+                "checkpoint_sha": selected_target["checkpoint_sha"], "after": selected_target["after"],
+            })
+        else:
+            fetch(config, selected_target)
     fresh = bridge.call(
         "target", config.connection_id, config.repository_id, selected_target["delivery_id"]
     )
     if any(fresh[name] != selected_target[name] for name in SAME_TARGET):
         raise worker.SyncError("target_changed")
+    if config.version == 3 and selected["already_imported"]:
+        result = bridge.call("satisfy", selected_target["delivery_id"])
+        if result["status"] != "completed":
+            raise worker.SyncError("target_changed")
+        return {"empty": 0, "completed": 1, "retrying": 0, "failed": 0, "errors": 0, "reconciled": 0}
     return {"empty": 0, **instance.run_target(
         config.connection_id, config.repository_id, selected_target["delivery_id"],
         expected_target=selected_target,
@@ -208,10 +224,10 @@ def run_once(
 
 def _scheduled_fetch(path: Path, config: AutoConfig, target: dict[str, object]) -> bool:
     # The operator may have moved the mirror while the schedule was being changed.
-    if config.version == 2 and read_config(path) != config:
+    if config.version in (2, 3) and read_config(path) != config:
         raise worker.SyncError("binding_mismatch")
     updated = request_fetch(config, target)
-    if config.version == 2 and read_config(path) != config:
+    if config.version in (2, 3) and read_config(path) != config:
         raise worker.SyncError("binding_mismatch")
     return updated
 
@@ -236,7 +252,10 @@ def main() -> int:
             raise worker.SyncError("binding_mismatch")
         mirrors.validate(mapping[config.repository_id])
         with worker.single_worker_lock(registry):
-            bridge = worker.Bridge()
+            if config.version == 3:
+                bridge = worker.Bridge(signed_schedule=config, schedule_loader=lambda: read_config(args.config))
+            else:
+                bridge = worker.Bridge()
             result = run_once(
                 config, bridge, worker.Worker(mapping, mirrors, bridge, worker.LocalGit()),
                 fetch=lambda current, target: _scheduled_fetch(args.config, current, target),
@@ -246,7 +265,7 @@ def main() -> int:
         print(f"Automatic Git sync refused: {code}", file=sys.stderr)
         return 2
     print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
-    return 1 if result["errors"] or (config.version == 2 and result["failed"]) else 0
+    return 1 if result["errors"] or (config.version in (2, 3) and result["failed"]) else 0
 
 
 if __name__ == "__main__":
