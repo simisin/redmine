@@ -17,7 +17,7 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, query_parameters,
     resource_snapshot, timestamp,
 )
-from python_core_queries import saved_filters, saved_query, saved_sort
+from python_core_queries import ISSUE_TIME_FILTERS, saved_filters, saved_query, saved_sort
 from python_core_ranges import range_condition, short_filter
 from python_core_text import text_expression, text_match
 from python_tracker_xml_route import _text
@@ -28,7 +28,10 @@ TIME_PATH = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/time_entries|/time_entries(?:/(?P<id>[0-9]{1,19}))?)"
     r"\.(?P<format>json|xml)"
 )
-FILTERS = {"user_id", "author_id", "user.group", "user.role", "activity_id", "issue_id", "spent_on", "hours", "comments"}
+FILTERS = {
+    "user_id", "author_id", "user.group", "user.role", "activity_id", "issue_id",
+    "spent_on", "hours", "comments", *ISSUE_TIME_FILTERS,
+}
 DIRECT = FILTERS | {"subproject_id", "from", "to"}
 PARAMS = DIRECT | {"project_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
 DEFAULT_SORT = "spent_on:desc"
@@ -88,9 +91,9 @@ def _order(value: str, group: str | None, settings: dict) -> str:
 
 
 def _expression(field: str, raw: str) -> tuple[str, list[str]]:
-    if field == "comments":
+    if field in ("comments", "issue.subject"):
         return text_expression(raw, "text")
-    if field == "issue_id" and raw.startswith("~"):
+    if field in ("issue_id", "issue.parent_id") and raw.startswith("~"):
         return "~", [raw[1:]]
     return short_filter({"spent_on": "date_past", "hours": "hour"}.get(field, "list"), raw)
 
@@ -114,7 +117,35 @@ def _membership(field: str, op: str, values: list[str], args: list) -> str:
     return ("NOT " if op.startswith("!") else "") + f"EXISTS (SELECT 1 FROM {source} WHERE {predicate})"
 
 
-def _condition(field: str, op: str, values: list[str], args: list, uid: int | None) -> str:
+def _parent_condition(op, values, args, visibility):
+    visible, scope = visibility
+    if op == "!*" and values == [""]:
+        args.extend(scope)
+        return f"(i.parent_id IS NULL OR i.parent_id NOT IN (SELECT i.id FROM issues i WHERE {visible}))"
+    if op == "~" and len(values) == 1 and re.fullmatch(r"[1-9][0-9]{0,17}", values[0]):
+        args.extend((int(values[0]), *scope))
+        return ("i.id IN (SELECT child.id FROM issues child JOIN issues i ON child.root_id=i.root_id "
+                f"WHERE i.id=? AND {visible} AND child.lft>i.lft AND child.rgt<i.rgt)")
+    if op == "=" and len(values) == 1:
+        ids = values[0].split(",")
+        if len(ids) > 100 or not all(re.fullmatch(r"[1-9][0-9]{0,17}", v) for v in ids):
+            raise ValueError("Invalid parent IDs")
+        args.extend(map(int, ids))
+        visible = f"i.id IN ({','.join('?' for _ in ids)}) AND {visible}"
+    elif op != "*" or values != [""]:
+        raise ValueError("Invalid parent comparison")
+    args.extend(scope)
+    return f"i.parent_id IN (SELECT i.id FROM issues i WHERE {visible})"
+
+
+def _condition(field: str, op: str, values: list[str], args: list, uid: int | None,
+               visibility=("FALSE", ())) -> str:
+    if field == "issue.parent_id":
+        return _parent_condition(op, values, args, visibility)
+    if field == "issue.subject":
+        return text_match("i.subject", op, values, args)
+    if field == "issue.category_id" and op in ("*", "!*") and values == [""]:
+        return "i.category_id IS NULL" if op == "!*" else "i.category_id IS NOT NULL"
     if field in ("user.role", "user.group"):
         return _membership(field, op, values, args)
     if field == "comments":
@@ -147,12 +178,26 @@ def _condition(field: str, op: str, values: list[str], args: list, uid: int | No
         if op == "!":
             return f"(a.id NOT IN ({marks}) AND (a.parent_id IS NULL OR a.parent_id NOT IN ({marks})))"
         return f"(a.id IN ({marks}) OR a.parent_id IN ({marks}))"
+    column = "i." + field.removeprefix("issue.") if field in ISSUE_TIME_FILTERS else "t." + field
     if op == "!":
-        return f"(t.{field} IS NULL OR t.{field} NOT IN ({marks}))"
-    return f"t.{field} IN ({marks})"
+        return f"({column} IS NULL OR {column} NOT IN ({marks}))"
+    return f"{column} IN ({marks})"
 
 
-def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access) -> str:
+def _apply_filters(db, filters, project_id, clauses, args, access, time_only):
+    visibility = ("FALSE", ())
+    if filters.keys() & ISSUE_TIME_FILTERS:
+        if not project_id and "issue.category_id" in filters:
+            raise ValueError("A category requires a project")
+        issues = project_access(db, caller=access.caller) if time_only else access
+        visibility = issues.visible()
+        clauses.extend(("t.project_id=i.project_id", visibility[0]))
+        args.extend(visibility[1])
+    for field, expression in filters.items():
+        clauses.append(_condition(field, *expression, args, access.uid, visibility))
+
+
+def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access, time_only) -> str:
     projects = {}
     if "query_id" in params:
         row = saved_query(db, "TimeEntryQuery", params["query_id"], project_id, access.caller, access.roles)
@@ -160,8 +205,7 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
         projects = project_filters.extract(filters, row["project_id"])
         if filters.keys() - FILTERS:
             raise ValueError("Unsupported saved time entry filter")
-        for field, expression in filters.items():
-            clauses.append(_condition(field, *expression, args, access.uid))
+        _apply_filters(db, filters, row["project_id"], clauses, args, access, time_only)
         group = _text(row["group_by"]) or None
         try:
             order = _order(saved_sort(row["sort_criteria"], DEFAULT_SORT), group, settings)
@@ -177,8 +221,7 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
                 values = [params[key] for key in ("from", "to") if key in params]
                 op = "><" if len(values) == 2 else (">=" if "from" in params else "<=")
                 filters["spent_on"] = (op, values)
-            for field, expression in filters.items():
-                clauses.append(_condition(field, *expression, args, access.uid))
+            _apply_filters(db, filters, project_id, clauses, args, access, time_only)
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
     scope, owners = project_filters.conditions(db, access, project_id, params, settings, projects)
@@ -229,7 +272,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
                       credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None, session=None):
     detail = route["id"]
     allowed = PARAMS | {"group_by"} if render_list else PARAMS
-    params = query_parameters(query, set() if detail else allowed, max_fields=20 if render_list or report else 8)
+    params = query_parameters(query, set() if detail else allowed, max_fields=len(allowed))
     if "group_by" in params and (params["group_by"] not in GROUPS or "query_id" in params):
         raise InvalidProjectQuery
     if render_list or report:
@@ -237,7 +280,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
             raise LoginRequired
         if "nometa" in params:
             raise InvalidProjectQuery
-        for field in ("issue_id", "from", "to"):
+        for field in ("issue_id", "from", "to", *ISSUE_TIME_FILTERS):
             if params.get(field) == "":
                 del params[field]
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
@@ -255,7 +298,8 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         settings = dict(policy)
         if len(settings) != len(policy):
             raise ValueError("Ambiguous time entry settings")
-        access = project_access(db, time_only=not (render_list or report), caller=caller)
+        time_only = not (render_list or report)
+        access = project_access(db, time_only=time_only, caller=caller)
         scope, args = access.time_scope()
         clauses = [scope]
         if detail:
@@ -267,7 +311,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         else:
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access, time_entries=True)
-            order = _apply_list_query(db, project_id, params, settings, clauses, args, access)
+            order = _apply_list_query(db, project_id, params, settings, clauses, args, access, time_only)
         predicate = " WHERE " + " AND ".join(clauses)
         if report:
             return report(db, access, project_id, params, settings, predicate, args)

@@ -9242,6 +9242,30 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native time issue filters match Rails for visible release work' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    project = Project.find(1)
+    version = Version.generate!(:project => project)
+    parent = Issue.generate!(:project => project)
+    category = project.issue_categories.first
+    issue = Issue.generate!(:project => project, :parent => parent, :fixed_version => version,
+                            :subject => 'Release sample', :category => category)
+    entry = TimeEntry.generate!(:issue => issue)
+    paths = [
+      "/time_entries.json?issue.fixed_version_id=#{version.id}",
+      "/time_entries.xml?issue.parent_id=~#{parent.id}",
+      "/projects/1/time_entries.json?issue.category_id=#{category.id}&issue.subject=~Release",
+      "/time_entries.xml?issue.tracker_id=#{issue.tracker_id}&issue.status_id=#{issue.status_id}&issue.parent_id=#{parent.id}"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    entry&.destroy!
+    issue&.destroy!
+    parent&.destroy!
+    version&.destroy!
+    token&.destroy!
+  end
+
   test 'native time entries match Rails lists, projects, filters and details' do
     paths = %w[
       /time_entries.json /time_entries.xml /time_entries/1.json /time_entries/4.xml

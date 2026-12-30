@@ -13,7 +13,7 @@ from python_core_projects import global_permission
 from python_core_queries import query_page
 from python_core_query_writes import rights
 from python_core_time_form import log_projects
-from python_core_time_queries import GROUP_MENU
+from python_core_time_queries import GROUP_MENU, ISSUE_LABELS
 from python_core_time_writes import _loggable
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -44,6 +44,17 @@ td::before{content:attr(data-label);font-weight:600;color:#42566e}td:first-child
 #time-report td{column-gap:.5rem}#time-report .total{font-weight:700;background:#edf3fa}
 }
 """
+
+
+def issue_controls(pid, params):
+    fields = [key for key in ISSUE_LABELS if pid or key != "issue.category_id"]
+    opened = " open" if any(key in params for key in fields) else ""
+    controls = "".join(
+        f'<label>{ISSUE_LABELS[key]}<input type="text" name="{key}" maxlength="256" '
+        f'value="{escape(params.get(key, ""))}"></label>' for key in fields
+    )
+    return (f'<details{opened}><summary>Issue filters</summary>{controls}'
+            '<p>Use ~ for text or descendants, commas for parent IDs and | for other ID lists.</p></details>')
 
 
 def _hidden(key, value):
@@ -110,8 +121,10 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
             kind = "text" if name == "issue_id" else "date"
             parts.append(f'<label>{label}<input type="{kind}" name="{name}" '
                          f'value="{escape(params.get(name, ""))}"></label>')
+        parts.append(issue_controls(pid, params))
         parts.append(dropdown("group_by", "Group by", GROUP_MENU, params.get("group_by", "")))
-        parts.extend(_hidden(k, v) for k, v in params.items() if k not in filters and k not in ("c[]", "group_by"))
+        parts.extend(_hidden(k, v) for k, v in params.items()
+                     if k not in filters and k not in ISSUE_LABELS and k not in ("c[]", "group_by"))
         parts.append(_column_picker(available, selected, include_id=False))
         parts.append('<button type="submit">Apply</button>')
         if query_writes and rights(db, access, pid, time=True)[0]:

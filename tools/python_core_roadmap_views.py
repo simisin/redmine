@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, urlencode
 
 from python_catalog import MAX_ROWS
 from python_core_group_admin import STYLE
+from python_core_issue_columns import _tracker_choices
 from python_core_issue_list import _select
 from python_core_issue_policy import version_issue_tracker
 from python_core_issues import _marks, descendant_estimates, done_ratio, project_access, version_progress
@@ -77,7 +78,7 @@ def _issue_link(vid, label, status="*", *, pid=None, filters=None):
     if pid:
         params["subproject_id"] = "!*"
     params.update(filters or {})
-    return f'<a href="{base}?{escape(urlencode(params))}">{escape(label)}</a>'
+    return f'<a href="{base}?{escape(urlencode(params, doseq=True))}">{escape(label)}</a>'
 
 
 def _summary(version, rows, today, enabled):
@@ -258,15 +259,25 @@ def detail(db, caller, project, vid, group, today, language, *, text, manage, co
     estimate = sum(row["estimated_hours"] or 0 for row in rows)
     if estimate or pid in access.show_hours:
         remaining = sum((r["estimated_hours"] or 0) * (100 - (r["stored_ratio"] or 0)) / 100 for r in rows)
-        parts.append(f'<p>{estimate:g} h estimated · {remaining:g} h remaining</p>')
+        estimated, left = f"{estimate:g} h estimated", f"{remaining:g} h remaining"
+        if content.issues and "estimated_hours" not in _tracker_choices(db, access, None)[2]:
+            columns = ["project", "tracker", "status", "subject", "estimated_hours", "estimated_remaining_hours"]
+            estimated = _issue_link(vid, estimated, filters={"c[]": columns})
+            left = _issue_link(vid, left, filters={"c[]": columns})
+        parts.append(f'<p>{estimated} · {left}</p>')
     if pid in access.time_projects:
         condition, args = access.time_scope()
         ids = [row["id"] for row in rows]
         spent = db.execute(f"""
             SELECT coalesce(sum(t.hours),0.0) FROM time_entries t
+            JOIN users u ON u.id=t.user_id AND u.type IN ('User','AnonymousUser')
+            JOIN issues i ON i.id=t.issue_id AND i.project_id=t.project_id
             WHERE t.issue_id IN ({_marks(ids)}) AND {condition}
         """, (*ids, *args)).fetchone()[0]
-        parts.append(f'<p>{spent:g} h spent</p>')
+        label = f"{spent:g} h spent"
+        if content.time_entries:
+            label = f'<a href="/time_entries?issue.fixed_version_id={vid}">{label}</a>'
+        parts.append(f'<p>{label}</p>')
     parts.extend([f'<form class="options" action="/versions/{vid}" method="get">',
                   _select("status_by", "Group by", GROUPS, group), '<button>Group</button></form>',
                   _groups(db, rows, access, group, language, vid, content.issues), "<h2>Related issues</h2>",
