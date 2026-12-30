@@ -1591,6 +1591,34 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct incoming mail creates an issue with a file and a journal without REST' do
+    skip 'Requires dedicated mail roles and storage' unless ENV['REDMINE_SERVER_TEST_INCOMING_READER'] &&
+      ENV['REDMINE_SERVER_TEST_INCOMING_WRITER'] && ENV['REDMINE_SERVER_TEST_FILES']
+    @files = ENV.fetch('REDMINE_SERVER_TEST_FILES')
+    project = Project.generate!(:enabled_module_names => ['issue_tracking'], :tracker_ids => [1])
+    key = SecureRandom.hex(20)
+    with_browser_user do |admin, _password|
+      admin.update_column(:admin, true)
+      with_settings :mail_handler_api_enabled => '1', :mail_handler_api_key => key, :rest_api_enabled => '0',
+                    :webhooks_enabled => '0' do
+        data = [key, project.identifier, admin.mail, @files]
+        assert_equal [403, 201], native([], {}, :method => 'INCOMING', :payload => data)
+        issue = project.issues.sole
+        assert_equal [admin.id, 'Incoming', 'First'], [issue.author_id, issue.subject, issue.description]
+        attachment = issue.attachments.sole
+        assert_equal 'report.txt', attachment.filename
+        assert_equal "Report\n", File.binread(stored_path(attachment))
+        assert_equal [201], native([], {}, :method => 'INCOMING', :payload => data + [issue.id])
+        assert_equal 'Follow up', issue.reload.journals.sole.notes
+      end
+    end
+  ensure
+    project&.issues&.each do |item|
+      item.attachments.each {|file| File.delete(stored_path(file)) if File.file?(stored_path(file))}
+    end
+    project&.destroy!
+  end
+
   test 'direct repository service registers and imports a local Git repository' do
     project = Project.generate!(:enabled_module_names => ['repository'])
     key = SecureRandom.hex(20)
@@ -6961,6 +6989,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     if method.start_with?('PROJECT_') || %w[USER_MAIL USER_LOCAL_MAIL WIKI_EVENTS CONTENT_EVENTS FORUM_EVENTS].include?(method)
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_WORKER')
     end
+    if method == 'INCOMING'
+      settings['REDMINE_PYTHON_CORE_DB_USER'] = ENV.fetch('REDMINE_SERVER_TEST_INCOMING_READER')
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_INCOMING_WRITER')
+    end
     if method == 'SYS'
       settings['REDMINE_PYTHON_CORE_DB_USER'] = ENV.fetch('REDMINE_SERVER_TEST_SYS_READER')
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_SYS_WRITER')
@@ -6982,6 +7014,27 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
 
       async def run():
           paths, headers, fail_render, fail_event, method, payload = json.load(sys.stdin)
+          if method == "INCOMING":
+              from email.message import EmailMessage
+              from pathlib import Path
+              from python_core_server import configured_database
+              from python_core_incoming import Incoming
+              key, project, sender, root, *issue = payload
+              service = Incoming(configured_database(), "relay.example", Path(root))
+              async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service),
+                                           base_url="https://relay.example") as client:
+                  message = EmailMessage()
+                  message["From"] = sender
+                  message["Subject"] = "[#%s]" % issue[0] if issue else "Incoming"
+                  message.set_content("Follow up" if issue else "First")
+                  results = []
+                  if not issue:
+                      message.add_attachment("Report", filename="report.txt")
+                      results.append((await client.post("/mail_handler", data={"key": "invalid"})).status_code)
+                  data = {"key": key, "issue[project]": project, "no_notification": "1", "email": message.as_string()}
+                  results.append((await client.post("/mail_handler", data=data)).status_code)
+                  print(json.dumps(results))
+              return
           if method == "SYS":
               import os
               from pathlib import Path

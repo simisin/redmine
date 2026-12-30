@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import closing
+from contextvars import ContextVar
 from email.utils import make_msgid
 from html import escape
 from pathlib import Path
@@ -172,7 +173,13 @@ def _event(db, issue, actor, jid):
                 private=journal["private_notes"], stamp=journal["updated_on"] or journal["created_on"], status="status_id" in changes)
 
 
+# Incoming mail may suppress all update mail, including parent rollups.
+suppress_updates = ContextVar("suppress_updates", default=False)
+
+
 def enqueue_update(db, iid, actor, jid):
+    if suppress_updates.get():
+        return
     issue = db.execute("SELECT * FROM issues WHERE id=?", (iid,)).fetchone()
     event = _event(db, issue, actor, jid)
     if not event:

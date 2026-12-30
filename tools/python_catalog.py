@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
-from python_core_server import ServerDatabase, check_git_constraints, check_git_worker, server_snapshot
+from python_core_server import ServerDatabase, check_git_constraints, check_git_worker, check_incoming, server_snapshot
 from python_core_project_content import DIRECT, INDIRECT
 from python_project_route import _sqlite_file
 from python_tracker_xml_route import _escape_attribute, _escape_text, _text
@@ -555,6 +555,11 @@ class WriteOperation(Enum):
         "project_id", "tracker_id", "subject", "description", "status_id", "assigned_to_id", "category_id",
         "fixed_version_id", "estimated_hours", "is_private", "closed_on",
     )})
+    MAIL_CREATE = CREATE_ISSUE | UPLOAD
+    MAIL_UPDATE = UPLOAD | frozenset(
+        grant for grant in UPDATE_ISSUE - _REMOVE_FILES
+        if grant[1] not in ("git_host_change_request_issue_links", "time_entries", "issue_relations")
+        and grant[2] not in ("project_id", "subject", "description"))
     UPDATE_ISSUE_WITH_TIME = UPDATE_ISSUE | {(sqlite3.SQLITE_INSERT, "time_entries", None)}
     DELETE_ISSUE = frozenset(_ISSUE_TREE | _REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "time_entries", "issue_id"), (sqlite3.SQLITE_UPDATE, "time_entries", "project_id"),
@@ -1050,8 +1055,9 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use: bool,
               operation: WriteOperation | None = None, delivery: bool = False,
               local: bool = False, git_worker: str | None = None,
-              project_worker: bool = False) -> Iterator[sqlite3.Connection]:
+              project_worker: bool = False, incoming: bool = False) -> Iterator[sqlite3.Connection]:
     worker = git_worker is not None
+    check_incoming(incoming, operation, mixed=worker or local or anonymous or delivery or record_token_use or project_worker)
     if operation in (WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH) and git_worker != "sys":
         raise ValueError("Repository management requires a private service")
     if not local and operation in (WriteOperation.BROWSER_GENERAL_SETTINGS, WriteOperation.BROWSER_SECURITY_SETTINGS,
@@ -1068,9 +1074,10 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
         if delivery and (local or record_token_use or operation not in (None, WriteOperation.RECEIVE_GIT_DELIVERY)):
             raise ValueError("Unsupported server delivery operation")
         browser = local and operation not in (WriteOperation.CLEAN_ATTACHMENT, WriteOperation.DELIVER_USERS)
-        with server_snapshot(path, record_token_use, operation, browser=browser, git_worker=git_worker) as db:
+        with server_snapshot(path, record_token_use, operation, browser=browser, git_worker=git_worker,
+                             incoming=incoming) as db:
             _plugin_guard(db)
-            if not delivery and not local and not worker and not project_worker:
+            if not delivery and not local and not worker and not project_worker and not incoming:
                 _api_access(db, anonymous=anonymous)
             if (worker and operation is not None or operation in (
                     WriteOperation.CREATE_GIT_CONNECTION, WriteOperation.DELETE_GIT_CONNECTION,
@@ -1087,7 +1094,7 @@ def _snapshot(path: Path | ServerDatabase, *, anonymous: bool, record_token_use:
             raise ValueError("WAL writes require SQLite checkpoint control")
         with _transaction(path, record_token_use, wal_writer, operation) as db:
             _plugin_guard(db)
-            if not delivery and not local and not worker and not project_worker:
+            if not delivery and not local and not worker and not project_worker and not incoming:
                 _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:

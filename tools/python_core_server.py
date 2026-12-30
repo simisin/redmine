@@ -219,8 +219,20 @@ GIT_WORKERS = {
     "approval": GIT_APPROVAL_OPERATIONS, "application": GIT_IMPORT_OPERATIONS,
 }
 GIT_WORKER_OPERATIONS = frozenset().union(*GIT_WORKERS.values())
+MAIL_OPERATIONS = frozenset({"MAIL_CREATE", "MAIL_UPDATE"})
+
+
+def check_incoming(incoming, operation, *, mixed):
+    name = operation.name if operation is not None else None
+    if incoming:
+        if mixed or name not in (*MAIL_OPERATIONS, "CREATE_MESSAGE", "CREATE_NEWS_COMMENT", None):
+            raise ValueError("Unsupported mail handler operation")
+    elif name in MAIL_OPERATIONS:
+        raise ValueError("Incoming mail requires a private transaction")
+
+
 SERVER_OPERATIONS = {
-    *SERVER_BROWSER_OPERATIONS, *GIT_WORKER_OPERATIONS,
+    *MAIL_OPERATIONS, *SERVER_BROWSER_OPERATIONS, *GIT_WORKER_OPERATIONS,
     "RECEIVE_GIT_DELIVERY",
     "UPDATE_PERSONAL_ACCOUNT", "UPDATE_PERSONAL_FIELDS", "UPDATE_PERSONAL_EMAIL", "UPDATE_PERSONAL_EMAIL_FIELDS",
     "ADD_EMAIL", "TOGGLE_EMAIL", "DELETE_EMAIL",
@@ -432,7 +444,8 @@ def check_git_worker(git_worker, operation, *, mixed):
 
 
 @contextmanager
-def server_snapshot(config, token_use, operation=None, *, browser=False, git_worker=None):
+def server_snapshot(config, token_use, operation=None, *, browser=False, git_worker=None, incoming=False):
+    check_incoming(incoming, operation, mixed=token_use or browser or git_worker is not None)
     if git_worker is not None:
         check_git_worker(git_worker, operation, mixed=token_use or browser)
     elif operation is not None and operation.name in GIT_WORKER_OPERATIONS:

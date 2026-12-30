@@ -5,6 +5,7 @@ import asyncio
 import base64
 import email
 import email.policy
+from email.message import EmailMessage
 import hashlib
 import hmac
 import html
@@ -31,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import python_core_content_mail as content_mail
 import python_core_forum_mail as forum_mail
 import python_core_file_mail as file_mail
+import python_core_incoming as incoming
 import python_core_issue_mail as issue_mail
 import python_core_user_mail as user_mail
 import python_core_project_jobs as project_jobs
@@ -8983,6 +8985,173 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((3,), self.db.execute(
                 "SELECT count(*) FROM issues WHERE project_id=1 AND status_id=2").fetchone())
             self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_issue_notifications").fetchone())
+
+    def _relay(self, root=None):
+        self.handler_key = secrets.token_hex(20)
+        with self.db:
+            self.db.execute("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+            self.db.executemany("INSERT INTO settings VALUES(?,?)", [
+                ("mail_handler_api_enabled", "1"), ("mail_handler_api_key", self.handler_key),
+                ("mail_handler_body_delimiters", "Reply above"), ("mail_handler_excluded_filenames", "logo*.png"),
+            ])
+        self.incoming = incoming.Incoming(self.path, "relay.example", root)
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.incoming), base_url="https://relay.example")
+
+    def _email(self, subject="New report", body="Test", sender="test@example.test", parent=None):
+        message = EmailMessage()
+        message["From"] = sender
+        message["To"] = "Help <help+cookbook@example.test>"
+        message["Cc"] = "reader@example.test"
+        message["Subject"] = subject
+        if parent:
+            message["In-Reply-To"] = f"<redmine.{parent}.123.abcdef@example.test>"
+        message.set_content(body)
+        return message
+
+    async def _send_mail(self, client, message, **options):
+        response = await client.post("/mail_handler", data={"key": self.handler_key,
+                                     "email": message.as_string(policy=email.policy.SMTP), **options})
+        self.assertEqual(b"", response.content)
+        return response.status_code
+
+    async def test_incoming_mail_policy_and_key_rotation(self):
+        _, _, root = self._update_credentials()
+        async with self._relay(root) as client:
+            for name in ("MAIL_CREATE", "MAIL_UPDATE"):
+                with self.assertRaises(ValueError), incoming._snapshot(
+                        self.path, anonymous=False, record_token_use=False, operation=WriteOperation[name]):
+                    self.fail()
+                from python_core_server import server_snapshot
+                with self.assertRaises(ValueError), server_snapshot(None, False, WriteOperation[name]):
+                    self.fail()
+            with self.assertRaises(ValueError), self.incoming.transaction(WriteOperation.DELETE_ISSUE):
+                self.fail()
+            route = "/mail_handler"
+            self.assertEqual(403, (await client.get(route)).status_code)
+            headers = {"X-Redmine-Mail-Handler-API-Key": self.handler_key}
+            form = await client.get(route, headers=headers)
+            self.assertEqual(200, form.status_code)
+            self.assertNotIn(self.handler_key, form.text)
+            self.assertEqual(403, (await client.get(route, headers={**headers, "Origin": "https://else.example"})).status_code)
+            for bad in ("key=a&key=b", "key=%x1", "key=a&email=x&email=y"):
+                self.assertEqual(400, (await client.post(route, content=bad, headers={
+                    "Content-Type": "application/x-www-form-urlencoded"})).status_code)
+            self.assertEqual(403, (await client.post(route, data={"key": "invalid"})).status_code)
+            message = self._email(body="Project: cookbook\nTest")
+            for options in ({"no_permission_check": "1"}, {"unknown_user": "create"}):
+                self.assertEqual(422, await self._send_mail(client, message, **options))
+            for sender in ("nobody@example.test", "reader@example.test", "a@example.test, test@example.test"):
+                self.assertEqual(422, await self._send_mail(client, self._email(sender=sender, body="Project: cookbook")))
+            message["Auto-Submitted"] = "auto-replied"
+            self.assertEqual(422, await self._send_mail(client, message))
+            del message["Auto-Submitted"]
+            parse = incoming.parse
+
+            def rotate(raw, values):
+                db = sqlite3.connect(self.path)
+                try:
+                    with db:
+                        db.execute("UPDATE settings SET value='0' WHERE name='mail_handler_api_enabled'")
+                finally:
+                    db.close()
+                return parse(raw, values)
+
+            with patch.object(incoming, "parse", rotate):
+                self.assertEqual(403, await self._send_mail(client, message))
+            self.assertEqual(403, (await client.get(route, headers=headers)).status_code)
+            self.assertEqual((5,), self.db.execute("SELECT max(id) FROM issues").fetchone())
+
+    async def test_incoming_mail_issue_keywords_watchers_files_and_reply(self):
+        _, _, root = self._update_credentials()
+        async with self._relay(root) as client:
+            message = self._email(body="Tracker: Bug\nBuild: nightly\nFirst\n> Reply above\nOld text")
+            for name in ("log.txt", "logo2.PNG", "trace.txt"):
+                message.add_attachment(b"\x00\xff", maintype="application", subtype="octet-stream", filename=name)
+            self.assertEqual(201, await self._send_mail(client, message, project_from_subaddress="help@example.test",
+                                                       allow_override="tracker,build"))
+            self.assertEqual((21, "First", 1), self.db.execute(
+                "SELECT author_id,description,tracker_id FROM issues WHERE id=6").fetchone())
+            self.assertEqual(("nightly",), self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_id=6 AND custom_field_id=171").fetchone())
+            self.assertEqual((23,), self.db.execute(
+                "SELECT user_id FROM watchers WHERE watchable_type='Issue' AND watchable_id=6 AND user_id=23").fetchone())
+            self.assertEqual([("log.txt",), ("trace.txt",)], self.db.execute(
+                "SELECT filename FROM attachments WHERE container_type='Issue' AND container_id=6 ORDER BY id").fetchall())
+            self.db.executescript("UPDATE issues SET is_private=0 WHERE id=2;")
+            reply = self._email("[Cookbook #2]", "Updated", sender="other@example.test")
+            self.assertEqual(201, await self._send_mail(client, reply, no_notification="1",
+                                                       **{"issue[tracker]": "Unknown"}))
+            self.assertEqual((21, "Updated"), self.db.execute(
+                "SELECT user_id,notes FROM journals WHERE journalized_id=2 ORDER BY id DESC").fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone())
+            self.assertGreater(self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0], 0)
+            self.assertEqual(201, await self._send_mail(client, self._email(parent="issue-2", body="Notified")))
+            self.assertGreater(self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone()[0], 0)
+
+    async def test_incoming_mail_private_and_atomic_rollback(self):
+        _, _, root = self._update_credentials()
+        async with self._relay(root) as client:
+            self.assertEqual(422, await self._send_mail(client, self._email(parent="issue-2")))
+            self.db.executescript("UPDATE issues SET is_private=0 WHERE id=2;")
+            self.assertEqual(201, await self._send_mail(client, self._email(parent="issue-2")))
+            jid = self.db.execute("SELECT max(id) FROM journals WHERE journalized_id=2").fetchone()[0]
+            with self.db:
+                self.db.execute("UPDATE journals SET private_notes=1 WHERE id=?", (jid,))
+            reply = self._email(body="Sensitive", parent=f"journal-{jid}")
+            self.assertEqual(201, await self._send_mail(client, reply))
+            self.assertEqual((1,), self.db.execute("SELECT private_notes FROM journals WHERE notes='Sensitive'").fetchone())
+            reply.add_attachment(b"hidden", maintype="text", subtype="plain", filename="hidden.txt")
+            self.assertEqual(422, await self._send_mail(client, reply))
+            self.assertEqual(422, await self._send_mail(client, self._email("[#2]", parent="journal-99999")))
+            message = self._email(body="Project: cookbook\nDue date: invalid\nFail")
+            for name in ("first.txt", "second.txt"):
+                message.add_attachment(name.encode(), maintype="text", subtype="plain", filename=name)
+            before = {p for p in root.rglob("*") if p.is_file()}
+            self.assertEqual(422, await self._send_mail(client, message, allow_override="due_date"))
+            self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+            self.assertEqual((0,), self.db.execute(
+                "SELECT count(*) FROM attachments WHERE filename IN ('first.txt','second.txt','hidden.txt')").fetchone())
+
+    async def test_incoming_mail_native_notification_and_tracker_privacy(self):
+        _, _, root = self._update_credentials()
+        async with self._relay(root) as client:
+            self.db.executescript("""
+                UPDATE trackers SET private_by_default=1 WHERE id=1;
+                UPDATE issues SET is_private=0 WHERE id=2;
+            """)
+            self.assertEqual(422, await self._send_mail(client, self._email(body="Project: cookbook\nPrivate")))
+            self.assertEqual((5,), self.db.execute("SELECT max(id) FROM issues").fetchone())
+            self.assertEqual(201, await self._send_mail(client, self._email(parent="issue-2")))
+            mid, jid = self.db.execute("""
+                SELECT message_id,journal_id FROM python_issue_updates WHERE issue_id=2 AND user_id=23
+            """).fetchone()
+            with self.db:
+                self.db.execute("UPDATE users SET admin=1 WHERE id=23")
+                self.db.execute("UPDATE journals SET private_notes=1 WHERE id=?", (jid,))
+            reply = self._email("[#1]", "Confidential\n> Reply\n> above\nQuoted", sender="reader@example.test")
+            reply["In-Reply-To"] = mid
+            self.assertEqual(201, await self._send_mail(client, reply))
+            self.assertEqual((2, 1, "Confidential"), self.db.execute(
+                "SELECT journalized_id,private_notes,notes FROM journals WHERE user_id=23 ORDER BY id DESC").fetchone())
+            self.db.executescript("DELETE FROM python_issue_updates;")
+            self.assertEqual(422, await self._send_mail(client, reply))
+
+    async def test_incoming_mail_forum_and_news(self):
+        _, _, root = self._forum_credentials()
+        async with self._relay(root) as client:
+            message = self._email(parent="message-2")
+            message.add_alternative("<p>HTML answer</p><script>ignored</script>", subtype="html")
+            with self.db:
+                self.db.execute("INSERT INTO settings VALUES('mail_handler_preferred_body_part','html')")
+            self.assertEqual(201, await self._send_mail(client, message))
+            self.assertEqual((1, "HTML answer"), self.db.execute(
+                "SELECT parent_id,content FROM messages ORDER BY id DESC").fetchone())
+            self.assertEqual(422, await self._send_mail(client, self._email("[msg3]")))
+            self.assertEqual(422, await self._send_mail(client, self._email(parent="comment-3")))
+            for parent in ("news-1", "comment-2"):
+                self.assertEqual(201, await self._send_mail(client, self._email(parent=parent), no_notification="1"))
+            self.assertEqual((2,), self.db.execute(
+                "SELECT count(*) FROM comments WHERE commented_id=1 AND content='Test' AND author_id=21").fetchone())
 
     async def test_issue_create_atomic_upload_watcher_mail_and_webhook(self):
         oauth, key, root = self._creation_credentials()
