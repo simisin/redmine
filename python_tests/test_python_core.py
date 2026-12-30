@@ -23944,6 +23944,72 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    async def test_time_entry_issue_predicates_require_live_visibility_before_paging(self):
+        oauth, key = self._time_query_credentials()
+        self.db.executescript("""
+            DELETE FROM member_roles WHERE member_id=5;
+            UPDATE issues SET author_id=6,subject='Hidden issue' WHERE id=2;
+            UPDATE issues SET subject='Build 10%',category_id=1 WHERE id=1;
+            UPDATE roles SET permissions=permissions || '- :view_issues\n',issues_visibility='default' WHERE id=9;
+        """)
+        path = "/projects/1/time_entries"
+        async with self._time_query_client() as client:
+            async def ids(query, headers=key):
+                response = await client.get(path + ".json?" + query, headers=headers)
+                self.assertEqual(200, response.status_code, query)
+                return [entry["id"] for entry in response.json()["time_entries"]]
+
+            self.assertEqual([1, 2], await ids("subproject_id=!*", oauth))
+            self.assertEqual([], await ids("issue.fixed_version_id=9", oauth))
+            for condition in ("fixed_version_id=9", "fixed_version_id=!13", "tracker_id=1%7C2", "status_id=2",
+                              "category_id=*", "category_id=1", "parent_id=!*", "subject=~10%25", "subject=!~Hidden"):
+                self.assertEqual([1], await ids("subproject_id=!*&issue." + condition), condition)
+            self.assertEqual([], await ids("issue.subject=~Hidden"))
+            for condition in ("parent_id=0", "parent_id=1,,2", "parent_id=~", "status_id=*", "tracker_id=me",
+                              "fixed_version_id=1%7C", "subject=*bad", "unknown=1"):
+                response = await client.get("/time_entries.json?issue." + condition, headers=key)
+                self.assertEqual(400, response.status_code, condition)
+            self.assertEqual(400, (await client.get("/time_entries.json?issue.category_id=1", headers=key)).status_code)
+            self.db.executescript("""
+                UPDATE issues SET parent_id=2,root_id=2,lft=2,rgt=3 WHERE id=1;
+                UPDATE issues SET rgt=4 WHERE id=2;
+            """)
+            self.assertEqual([1], await ids("issue.parent_id=!*&subproject_id=!*"))
+            for condition in ("*", "2", "2,5", "~2"):
+                self.assertEqual([], await ids("issue.parent_id=" + condition))
+            self.db.executescript("UPDATE issues SET is_private=0 WHERE id=2;")
+            self.assertEqual([2], await ids("issue.parent_id=!*&subproject_id=!*"))
+            for condition in ("*", "2", "2,5", "~2"):
+                self.assertEqual([1], await ids("issue.parent_id=" + condition))
+            self.assertEqual([2], await ids("issue.fixed_version_id=9&subproject_id=!*&page=2&limit=1"))
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own' WHERE id=9;")
+            self.assertEqual([1], await ids("issue.fixed_version_id=9&subproject_id=!*"))
+
+    async def test_time_query_issue_filters_survive_edit_exports_and_scope_revocation(self):
+        oauth, _ = self._time_query_credentials()
+        self.db.executescript("""
+            UPDATE oauth_access_tokens SET scopes='view_time_entries view_issues save_queries';
+            UPDATE roles SET permissions=permissions || '- :view_issues\n' WHERE id=9;
+            UPDATE issues SET subject='Search result',category_id=1 WHERE id=1;
+        """)
+        data = {"type": "TimeEntryQuery", "query[name]": "Release work", "issue.fixed_version_id": "9",
+                "issue.subject": "~Search", "issue.category_id": "1", "from": "2025-01-02", "c[]": ["comments"]}
+        async with self._time_query_client() as client:
+            self.assertEqual(400, (await client.post("/queries", headers=oauth, data=data)).status_code)
+            result = await client.post("/projects/1/queries", headers=oauth, data=data)
+            self.assertEqual(302, result.status_code)
+            url = result.headers["location"]
+            edit = await client.get("/queries/" + url.split("=")[-1] + "/edit", headers=oauth)
+            self.assertIn('name="issue.subject" maxlength="256" value="~Search"', edit.text)
+            xml = await client.get(url.replace("?", ".xml?"), headers=oauth)
+            self.assertEqual("1", ElementTree.fromstring(xml.content).attrib["total_count"])
+            csv = await client.get(url.replace("?", ".csv?"), headers=oauth)
+            self.assertEqual("Comment\nTest & verify\n", csv.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_time_entries save_queries';")
+            result = await client.get(url.replace("?", ".json?"), headers=oauth)
+            self.assertEqual(0, result.json()["total_count"])
+            self.assertNotIn("Test &amp; verify", (await client.get(url, headers=oauth)).text)
+
     async def test_time_query_round_trip_revision_and_type_isolation(self):
         oauth, key = self._time_query_credentials()
         path = "/projects/cookbook/queries"

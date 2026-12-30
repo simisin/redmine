@@ -31,6 +31,7 @@ class ReleaseOptions:
     thumbnails: str
     wiki_downloads: bool
     create_issues: bool = False
+    time_entries: bool = False
 
 
 @dataclass

@@ -13,7 +13,13 @@ from python_core_time_columns import choices
 from python_core_time_entries import DEFAULT_SORT, DIRECT, GROUPS, SORTS, _condition, _expression, _order
 from python_tracker_xml_route import _text
 
+ISSUE_LABELS = {
+    "issue.fixed_version_id": "Target version ID", "issue.tracker_id": "Tracker ID",
+    "issue.status_id": "Status ID", "issue.parent_id": "Parent issue ID",
+    "issue.subject": "Issue subject", "issue.category_id": "Category ID",
+}
 LABELS = {
+    **ISSUE_LABELS,
     "issue_id": "Issue ID", "from": "From", "to": "To", "user_id": "User ID or me",
     "author_id": "Author ID or me", "activity_id": "Activity ID", "hours": "Hours",
     "comments": "Comment", "user.group": "User group ID", "user.role": "User role ID", "spent_on": "Date filter",
@@ -60,6 +66,8 @@ def read_definition(row, *, browser):
 
 def _filters(params, pid, uid):
     filters = {}
+    if not pid and params.get("issue.category_id"):
+        raise InvalidProjectQuery
     if params.get("spent_on") and (params.get("from") or params.get("to")):
         raise InvalidProjectQuery
     if params.get("subproject_id"):
@@ -120,10 +128,12 @@ def options(db, access, pid, params, *, projects):
     available, selected, _, defaults = choices(db, access, pid, params)
     controls = []
     for key, title in LABELS.items():
+        if key == "issue.category_id" and not pid:
+            continue
         kind = "date" if key in ("from", "to") else "text"
         controls.append(f'<label>{title}<input type="{kind}" name="{key}" maxlength="256" '
                         f'value="{escape(params.get(key, ""))}"></label>')
-    controls.append('<p>Use ~ for a comment containing text and | to separate IDs. '
+    controls.append('<p>Use ~ for text or descendants, commas for parent IDs and | for other ID lists. '
                     'Leave the date filter empty when using From or To.</p>')
     if pid and projects is None:
         controls.append(_select("subproject_id", "Subprojects", {"": "Site default", "*": "Include", "!*": "Exclude"},

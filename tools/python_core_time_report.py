@@ -11,7 +11,8 @@ from python_core_locale import anonymous_locale, caller_language, label
 from python_core_projects import InvalidProjectQuery
 from python_core_time_columns import ENCODINGS, csv_document, custom_fields, detail_rows, field_values
 from python_core_time_entries import read_time_entries
-from python_core_time_html import _hidden, _home, _select, page
+from python_core_time_html import _hidden, _home, _select, issue_controls, page
+from python_core_time_queries import ISSUE_LABELS
 from python_core_time_policy import _format, local_day
 from python_core_wiki_render import MAX_OUTPUT
 from python_core_writes import unique_fields
@@ -140,7 +141,8 @@ def _report(db, access, pid, params, settings, where, args, *, requested, column
     if "query_id" not in filters:
         for key in ("from", "to"):
             parts.append(f'<label>{key.title()}<input type="date" name="{key}" value="{escape(filters.get(key, ""))}"></label>')
-    parts.extend(_hidden(k, v) for k, v in filters.items() if k not in ("from", "to"))
+        parts.append(issue_controls(pid, filters))
+    parts.extend(_hidden(k, v) for k, v in filters.items() if k not in ("from", "to") and k not in ISSUE_LABELS)
     parts.append(_select("columns", "Period", PERIODS, columns, blank="Default"))
     for index in range(3):
         selected = criteria[index] if index < len(criteria) else ""

@@ -83,6 +83,12 @@ def _scalar(raw: str) -> str:
     raise ValueError("Unsupported saved filter scalar")
 
 
+ISSUE_TIME_FILTERS = frozenset({
+    "issue.fixed_version_id", "issue.status_id", "issue.tracker_id",
+    "issue.category_id", "issue.parent_id", "issue.subject",
+})
+
+
 def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[str, list[str]]]:
     """Decode a limited set of literal YAML values without constructing Ruby objects."""
     if value == "--- {}\n":
@@ -92,8 +98,8 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
     line = next(lines, None)
     while line is not None:
         field = line.removesuffix(":")
-        membership = time_entries and field in ("user.group", "user.role")
-        if line != field + ":" or field in filters or not (membership or re.fullmatch(r"[a-z_][a-z0-9_]*", field)):
+        related = time_entries and (field in ("user.group", "user.role") or field in ISSUE_TIME_FILTERS)
+        if line != field + ":" or field in filters or not (related or re.fullmatch(r"[a-z_][a-z0-9_]*", field)):
             raise ValueError("Malformed or duplicate saved filter")
         line = next(lines, None)
         operator, values = None, None

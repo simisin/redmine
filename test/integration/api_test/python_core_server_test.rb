@@ -6030,6 +6030,30 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser release time links retain issue filters across reports and exports' do
+    with_project_browser('ROADMAP_MODE' => 'read', 'ISSUE_MODE' => 'read', 'TIME_MODE' => 'read') do |user, project|
+      release = Version.generate!(:project => project)
+      parent = Issue.generate!(:project => project)
+      issue = Issue.generate!(:project => project, :fixed_version => release, :estimated_hours => 3, :parent => parent)
+      entry = TimeEntry.generate!(:user => user, :issue => issue, :hours => 1.75)
+      TimeEntry.generate!(:user => user, :issue => parent, :hours => 2)
+      page = browse("/versions/#{release.id}")
+      link = page.at_css("a[href^='/time_entries?']")
+      assert_equal '1.75 h spent', link.text
+      listing = browse(link['href'])
+      assert_equal ["time-entry-#{entry.id}"], listing.css('tr.time-entry').pluck('id')
+      assert_equal [release.id.to_s], listing.css('input[name="issue.fixed_version_id"]').pluck('value')
+      filter = "issue.fixed_version_id=#{release.id}&issue.parent_id=~#{parent.id}"
+      report = browse("/time_entries/report?criteria[]=issue&#{filter}")
+      assert_equal [release.id.to_s], report.css('input[name="issue.fixed_version_id"]').pluck('value')
+      assert_includes browse("/time_entries/report.csv?criteria[]=issue&#{filter}&encoding=UTF-8").text, '1.75'
+      assert_equal 2, browse("/time_entries.csv?#{filter}&encoding=UTF-8").text.lines.size
+      assert_equal 1, browse("/time_entries.atom?#{filter}").css('entry').size
+      estimate = page.at_css("a[href*='estimated_remaining_hours']")
+      assert_equal ["/issues/#{issue.id}"], browse(estimate['href']).css('a.subject').pluck('href')
+    end
+  end
+
   test 'direct browser roadmap matches Rails release progress and creates a version issue' do
     modes = {'ROADMAP_MODE' => 'read', 'ISSUE_MODE' => 'read', 'ISSUE_WRITE_MODE' => 'create'}
     with_project_browser(modes) do |user, project, base|
@@ -7635,7 +7659,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       if route == "/admin/projects" or route.endswith(("/settings/activities", "/copy")):
                           results[-1]["listing"] = response.text
                       if "/roadmap" in route or route.startswith("/versions/"):
-                          spent = re.search(r"<p>([0-9.]+) h spent</p>", response.text)
+                          spent = re.search(r'<p>(?:<a href="[^"]+">)?([0-9.]+) h spent(?:</a>)?</p>', response.text)
                           results[-1].update(public_task="Public task" in response.text,
                                              private_task="Private task" in response.text,
                                              wiki_link="Wiki · CookBook documentation" in response.text,
