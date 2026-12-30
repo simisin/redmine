@@ -72,6 +72,14 @@ class Snapshot:
             _require(self.query("SELECT @@auto_increment_increment,@@auto_increment_offset") == [(1, 1)],
                      "Expected unit-step MySQL sequences.")
             schema = "DATABASE()"
+            # Fresh InnoDB tables can report NULL until their counters have been opened.
+            for table, column in self.query("""
+                SELECT c.table_name,c.column_name FROM information_schema.columns c
+                JOIN information_schema.tables t USING (table_schema,table_name)
+                WHERE c.table_schema=DATABASE() AND t.engine='InnoDB' AND c.extra='auto_increment'
+            """):
+                _require(column == "id", "Expected an auto-increment ID column.")
+                self.query(f"SELECT 1 FROM `{_identifier(table)}` LIMIT 1")
             tables = self.query("""
                 SELECT table_name,engine,auto_increment FROM information_schema.tables
                 WHERE table_schema=DATABASE()
@@ -115,6 +123,7 @@ class Snapshot:
         return columns, keys, counters
 
     def _sequences(self):
+        self.sequence_names = {}
         result = {}
         sequences = self.query("""
             SELECT t.relname,a.attname,s.relname,q.seqincrement,q.seqcycle,q.seqcache
@@ -129,6 +138,7 @@ class Snapshot:
             _require(column == "id" and step == cache == 1 and not cycle and table not in result,
                      "Unsupported PostgreSQL sequence.")
             [(last, called)] = self.query(f'SELECT last_value,is_called FROM public."{_identifier(name)}"')
+            self.sequence_names[table] = name
             result[table] = last if called else last - 1
         return result
 
@@ -163,7 +173,7 @@ def _socket(path, postgres):
 
 
 @contextmanager
-def _connect(args, password):
+def _connection(args, password):
     sock = args.socket
     _socket(sock, args.engine == "postgresql")
     if args.engine == "postgresql":
@@ -176,10 +186,18 @@ def _connect(args, password):
         db = pymysql.connect(unix_socket=str(sock), database=args.database, user=args.user, password=password,
                              charset="utf8mb4", local_infile=False, connect_timeout=10)
     with closing(db):
+        if args.engine == "mysql":
+            with db.cursor() as cursor:
+                cursor.execute("SET SESSION time_zone='+00:00', information_schema_stats_expiry=0")
+        yield db
+
+
+@contextmanager
+def _connect(args, password):
+    with _connection(args, password) as db:
         snapshot = Snapshot(db, args.engine)
         with db.cursor() as cursor:
             if snapshot.mysql:
-                cursor.execute("SET SESSION time_zone='+00:00', information_schema_stats_expiry=0")
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
             else:
