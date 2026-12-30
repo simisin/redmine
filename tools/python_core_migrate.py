@@ -12,11 +12,13 @@ import sqlite3
 import stat
 import sys
 from contextlib import ExitStack, closing, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import python_core_storage as storage
 from python_catalog import _plugin_guard
 from python_core_queue_schema import QUEUE_GROUPS
+from python_core_twofa import CHALLENGE_LIFETIME, ENROLL_ACTION, SIGN_IN_ACTION
 from python_project_route import _sqlite_file
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "db" / "migrate"
@@ -177,6 +179,9 @@ def _compare_rows(source, target, tables, *, exporting=False):
         if exporting and name == "sqlite_sequence":
             # Dropping the AUTOINCREMENT removal queue also removes its counter.
             condition = " WHERE name IS NOT 'python_attachment_removals'"
+        if exporting and name == "tokens":
+            # Every standalone action has already been checked against the browser lifetime.
+            condition = " WHERE action IS NULL OR action NOT GLOB 'python_*'"
         before = source.execute(f"{query}{condition} ORDER BY {order}")
         after = target.execute(f"{query} ORDER BY {order}")
         for a, b in zip(before, after, strict=True):
@@ -270,6 +275,26 @@ def _walk_error(error):
     raise error
 
 
+def _expired_challenges(source, now):
+    """Count only the standalone proofs that are no longer usable by the browser."""
+    cutoff = now - CHALLENGE_LIFETIME
+    count = 0
+    rows = source.execute("""
+        SELECT action,created_on,user_id,value FROM tokens
+        WHERE action GLOB 'python_*' OR typeof(action) NOT IN ('text','null')
+    """)
+    for action, stamp, uid, verifier in rows:
+        _require(action in (SIGN_IN_ACTION, ENROLL_ACTION), "Unknown standalone authentication action.")
+        _require(type(uid) is int and uid > 0 and isinstance(verifier, str) and re.fullmatch(r"[0-9a-f]{40}", verifier),
+                 "Invalid standalone authentication record.")
+        _require(isinstance(stamp, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", stamp),
+                 "Invalid standalone authentication timestamp.")
+        _require(datetime.fromisoformat(stamp).replace(tzinfo=UTC) <= cutoff,
+                 "Resolve standalone authentication challenges before export.")
+        count += 1
+    return count
+
+
 def _export_schema(source, template):
     """Only remove known runtime tables from a copy of a matching Rails schema."""
     _baseline(template)
@@ -299,8 +324,6 @@ def _export_schema(source, template):
             invalid = "state NOT IN ('sent','skipped') OR (state='sent' AND sent_on IS NULL)"
         _require(not source.execute(f"SELECT 1 FROM {_quote(table)} WHERE {invalid} LIMIT 1").fetchone(),
                  "Resolve outstanding or unsuccessful standalone jobs before export.")
-    _require(not source.execute("SELECT 1 FROM tokens WHERE action GLOB 'python_*' LIMIT 1").fetchone(),
-             "Resolve standalone authentication challenges before export.")
     return runtime
 
 
@@ -328,7 +351,7 @@ def _verify(source, files, output, tables, migrations):
     return dict(tables=len(tables), rows=rows, migrations=migrations, **stats)
 
 
-def _copy(source, files, output, created, runtime=frozenset()):
+def _copy(source, files, output, created, runtime=frozenset(), expired=0):
     path, copied = output / DATABASE, output / "files"
     created.mkdir(copied)
     path.touch(mode=0o600, exist_ok=False)
@@ -341,6 +364,9 @@ def _copy(source, files, output, created, runtime=frozenset()):
             if runtime:
                 target.execute("PRAGMA secure_delete=ON")
                 target.execute("BEGIN IMMEDIATE")
+                if expired:
+                    result = target.execute("DELETE FROM tokens WHERE action GLOB 'python_*'")
+                    _require(result.rowcount == expired, "Standalone challenge count changed.")
                 for table in sorted(runtime):
                     target.execute(f"DROP TABLE {_quote(table)}")
             _attachments(source, target, files, copied, created=created, allow_legacy=not runtime)
@@ -362,11 +388,13 @@ def migrate(database, files, output, *, verify=False, rails_template=None):
         with ExitStack() as stack:
             source = stack.enter_context(_offline(database))
             runtime = frozenset()
+            expired = 0
             if rails_template is not None:
                 _require(rails_template != database and not rails_template.is_relative_to(output)
                          and not rails_template.is_relative_to(files), "Keep the Rails template separate.")
                 template = stack.enter_context(_offline(rails_template))
                 runtime = _export_schema(source, template)
+                expired = _expired_challenges(source, datetime.now(UTC))
                 storage._check_binding(source, database, files)
             tables, migrations = _baseline(source, runtime)
             if verify:
@@ -374,11 +402,13 @@ def migrate(database, files, output, *, verify=False, rails_template=None):
                 _require(_private(files) != _private(output / "files"), "Use a separate storage copy.")
             else:
                 created.mkdir(output)
-                _copy(source, files, output, created, runtime)
+                _copy(source, files, output, created, runtime, expired)
             expected = {DATABASE, "files", READY} if verify else {DATABASE, "files"}
             _require({p.name for p in output.iterdir()} == expected, "Unexpected output directory contents.")
             if runtime:
                 stats = _verify_export(source, files, output, tables, migrations, template)
+                if expired:
+                    stats["expired_challenges"] = expired
                 storage._check_binding(source, database, files)
             else:
                 stats = _verify(source, files, output, tables, migrations)

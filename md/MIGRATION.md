@@ -66,7 +66,8 @@ workers. Do not merge independent edits or run this against a live database.
    schema for comparison. All exported rows come from the trial.
 2. Finish attachment cleanup, project deletions, mail and webhooks before
    stopping workers. Investigate failed, uncertain and in-flight work.
-   Complete or expire outstanding Python authentication challenges. Never
+   Complete outstanding Python authentication challenges or let their
+   two-minute lifetime elapse. Check the system clock before export. Never
    edit queue states to force an export. Stop writers and checkpoint SQLite.
 3. Keep the private paths and ownership described above. Use the trial's
    bound database and attachment directory at their original paths.
@@ -86,7 +87,11 @@ Both passes check the retained schema, typed rows, row IDs, sequence
 counters, integrity, foreign keys and every referenced file against its
 SHA-256 digest. The export omits the Python storage marker and known
 standalone tables including completed queue records. The Python source
-retains these records. Unexpected schema objects or unsupported queue
+retains these records. The export also omits expired Python sign-in and
+enrollment proofs. The result and `READY` include `expired_challenges`
+when any are omitted. Live, future-dated, malformed or unrecognized
+standalone proofs block the export. Other tokens, including API keys
+and backup codes, must match exactly. Unexpected schema objects or unsupported queue
 definitions stop the export. Investigate any unreferenced files in the
 trial store before retrying. A rejected export must not be used.
 
@@ -97,6 +102,16 @@ before switching writers. The verification compares snapshots and must
 run before opening the export for writes. To abandon the return, keep
 Rails stopped and resume the unchanged Python trial. Server database
 restoration and plugin data require separate procedures.
+
+Run the following regression test on a disposable SQLite test environment
+with the matching migrations. It boots a fresh Rails process on a second
+copy, checks private issue access, history and attachment downloads,
+updates the issue through the Rails API and reads the changes back through
+Python. It also rechecks the original export after the rehearsal.
+
+```sh
+RAILS_ENV=test bundle exec rails test test/integration/api_test/python_core_test.rb -i /offline_data_copy/
+```
 
 ## Import PostgreSQL and MySQL backups
 
