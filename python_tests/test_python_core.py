@@ -7369,6 +7369,95 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             fields.update(_method="patch", revision=form.split('name="revision" value="')[1].split('"')[0])
         return fields
 
+    async def test_browser_agile_card_move_with_sprint_and_atomic_notifications(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("""
+            INSERT INTO issue_sprint_assignments(issue_id,project_sprint_id) VALUES(1,1);
+            INSERT INTO issue_board_limits(project_id,issue_status_id,maximum_issues) VALUES(1,1,1);
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+        """)
+        board = "/projects/1/issues/board"
+        path = board + "/1/status"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read", browser_agile_mode="edit",
+                                 browser_issue_write_mode="update") as client:
+            await self._sign_in(client, password)
+            listing = await client.get(board + "?sprint=1")
+            self.assertIn('?sprint=1&amp;move=1#card-1', listing.text)
+            self.assertNotIn(path, listing.text)
+            self.assertEqual(404, (await client.get(board + "?move=2")).status_code)
+            self.assertEqual(404, (await client.get(board + "?sprint=unassigned&move=1")).status_code)
+            page = await client.get(board + "?sprint=1&move=1")
+            fields = self._agile_form(page, path) | {"page": "1", "sprint": "1", "status_id": "1"}
+            form = page.text.split(f'action="{path}"')[1].split("</form>")[0]
+            self.assertIn('name="sprint" value="1"', form)
+            self.assertIn('<option value="1">', form)
+            self.assertNotIn('<option value="2">', form)
+            self.assertEqual(403, (await client.post(path, data=fields)).status_code)
+            for change, expected in (({"authenticity_token": ""}, 403), ({"subject": "Other"}, 400),
+                                     ({"sprint": "unassigned"}, 409), ({"status_id": "5"}, 403)):
+                response = await client.post(path, data=fields | change, headers=origin)
+                self.assertEqual(expected, response.status_code, change)
+            full = await client.post(path, data=fields, headers=origin)
+            self.assertEqual(422, full.status_code)
+            self.assertIn('role="alert"', full.text)
+            self.assertNotIn("Hidden", full.text)
+            self.db.executescript("""
+                DELETE FROM issue_board_limits;
+                CREATE TRIGGER reject_notice BEFORE INSERT ON python_webhook_deliveries
+                    BEGIN SELECT RAISE(ABORT, 'Queue unavailable'); END;
+            """)
+            self.assertEqual(503, (await client.post(path, data=fields, headers=origin)).status_code)
+            state = "SELECT status_id,lock_version FROM issues WHERE id=1"
+            self.assertEqual((2, 0), self.db.execute(state).fetchone())
+            self.db.executescript("DROP TRIGGER reject_notice;")
+            moved = await client.post(path, data=fields, headers=origin)
+            self.assertEqual(303, moved.status_code)
+            self.assertEqual(board + "?sprint=1#card-1", moved.headers["location"])
+            self.assertEqual(409, (await client.post(path, data=fields, headers=origin)).status_code)
+            self.assertEqual((1, 1), self.db.execute(state).fetchone())
+            self.assertEqual((1,), self.db.execute(
+                "SELECT count(*) FROM python_webhook_deliveries WHERE event='issue.updated'").fetchone())
+
+    async def test_agile_card_move_preserves_second_page_and_rechecks_membership(self):
+        _, (_, key) = self._browser_editor_login()
+        with self.db:
+            self.db.executemany("INSERT INTO issues(id,project_id,is_private,root_id) VALUES(?,1,0,?)",
+                                [(i, i) for i in range(100, 200)])
+        board = "/projects/1/issues/board"
+        path = board + "/1/status"
+        headers = key | {"Origin": "https://redmine.example"}
+        async with self._agile_client() as client:
+            page = await client.get(board + "?page=2&sprint=unassigned&move=1", headers=key)
+            self.assertEqual(200, page.status_code)
+            token = page.text.split('name="revision" value="')[1].split('"')[0]
+            fields = {"_method": "patch", "revision": token, "status_id": "1", "page": "2", "sprint": "unassigned"}
+            self.assertEqual(409, (await client.post(path, headers=headers, data=fields | {"page": "1"})).status_code)
+            moved = await client.post(path, headers=headers, data=fields)
+            self.assertEqual(303, moved.status_code)
+            self.assertEqual(board + "?page=2&sprint=unassigned#card-1", moved.headers["location"])
+            self.assertIn('id="card-1"', (await client.get(moved.headers["location"], headers=key)).text)
+
+    async def test_agile_card_move_requires_both_switches_and_current_edit_grant(self):
+        _, (oauth, key) = self._browser_editor_login()
+        board = "/projects/1/issues/board"
+        path = board + "/1/status"
+        headers = key | {"Origin": "https://redmine.example"}
+        for option in ("issue_update_mode", "agile_write_mode"):
+            async with self._account_client(issue_mode="oauth+api-key", **{option: "oauth+api-key"}) as client:
+                self.assertNotIn("?move=", (await client.get(board, headers=key)).text)
+                self.assertEqual(403, (await client.get(board + "?move=1", headers=key)).status_code)
+                self.assertIn((await client.post(path, headers=headers, data={})).status_code, (403, 404))
+        async with self._agile_client() as client:
+            page = await client.get(board + "?move=1", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            token = page.text.split('name="revision" value="')[1].split('"')[0]
+            fields = {"_method": "patch", "revision": token, "status_id": "1", "page": "1", "sprint": ""}
+            self.assertEqual(405, (await client.patch(path, headers=headers, data=fields)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :add_issue_notes\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(path, headers=headers, data=fields)).status_code)
+            self.assertEqual((2, 0), self.db.execute("SELECT status_id,lock_version FROM issues WHERE id=1").fetchone())
+
     async def test_browser_agile_modes_and_visibility(self):
         password, (oauth, key) = self._browser_agile_login()
         base = "/projects/1/issues"

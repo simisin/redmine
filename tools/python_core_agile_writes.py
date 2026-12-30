@@ -29,7 +29,11 @@ def submission(route, method, headers, body, host, *, session=None):
         if method != "POST":
             raise ProjectUnavailable
         session.check_form_token(route.string, fields.pop("authenticity_token", ""))
-    if route["status"]:
+    if route["card"]:
+        if method != "POST":
+            raise InvalidProjectQuery
+        operation, allowed = WriteOperation.UPDATE_ISSUE, {"status_id", "page", "sprint"}
+    elif route["status"]:
         operation, allowed = WriteOperation.SET_BOARD_LIMIT, {"maximum_issues"}
     elif route["issue"]:
         operation, allowed = WriteOperation.ASSIGN_SPRINT, {"project_sprint_id"}
