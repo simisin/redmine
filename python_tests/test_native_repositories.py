@@ -197,6 +197,145 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Initial", (await client.get(self.base)).text)
             self.assertEqual(403, (await client.get(self.detail + "/raw/original")).status_code)
 
+    def svn_fixture(self):
+        import time
+        from python_core_sys_sources import Source, save
+
+        repo = self.mirror.parent / "svn project"
+        subprocess.run(["/usr/bin/svnadmin", "create", repo], check=True, timeout=10, capture_output=True)
+        wc = self.work / "checkout"
+
+        def svn(*args):
+            subprocess.run(["/usr/bin/svn", *args, "--non-interactive", "--no-auth-cache",
+                            "--config-dir", "/nonexistent"], cwd=self.work, check=True, timeout=10, capture_output=True)
+
+        svn("checkout", repo.as_uri(), wc)
+        folder = wc / "src"
+        folder.mkdir()
+        file = folder / "名前 @ #1.txt"
+        self.svn_path = quote("src/" + file.name)
+        file.write_text("first\n")
+        (folder / "gone").write_text("removed\n")
+        svn("add", folder)
+        svn("commit", wc, "-m", "Initial import")
+        file.write_text("first\n<second>\n")
+        svn("delete", folder / "gone")
+        svn("commit", wc, "-m", "Revised <unsafe>")
+        self.db.executescript(DELIVERY_SCHEMA + """
+            ALTER TABLE repositories ADD COLUMN root_url TEXT;
+            ALTER TABLE changes ADD COLUMN from_path TEXT;
+            ALTER TABLE changes ADD COLUMN from_revision TEXT;
+            DELETE FROM changeset_parents;
+            DELETE FROM changesets;
+        """)
+        source = Source(repo, "Subversion")
+        with self.db:
+            self.db.execute("""UPDATE repositories SET type='Repository::Subversion',url=?,root_url=?,
+                git_host_checkpoint_ref=NULL,git_host_checkpoint_sha=NULL,git_host_reference_only=0""",
+                (source.url, source.url))
+            revisions = source.read({"last": 0}, 2, time.monotonic() + 10)
+            save(self.db, {"id": 1, "type": "Repository::Subversion"}, 2, revisions)
+        file.write_text("not yet imported\n")
+        (folder / "newfile").write_text("private\n")
+        svn("add", folder / "newfile")
+        svn("commit", wc, "-m", "Ahead")
+        self.registry.write_text(json.dumps({"version": 1, "repositories": {"1": str(repo)}}))
+        return repo
+
+    async def test_subversion_imported_tree_revisions_annotation_and_diffs(self):
+        repo = self.svn_fixture()
+        path = self.svn_path
+        self.assertIn("Subversion · 2", (await self.get()).text)
+        tree = await self.get("/main/browse/src")
+        self.assertIn(path, tree.text)
+        self.assertNotIn("newfile", tree.text)
+        self.assertNotIn("gone", tree.text)
+        self.assertIn("&lt;second&gt;", (await self.get("/1/entry/" + path)).text)
+        self.assertEqual(b"first\n", (await self.get("/main/revisions/1/raw/" + path)).content)
+        self.assertEqual(b"first\n<second>\n", (await self.get("/1/raw/" + path)).content)
+        blame = await self.get("/1/annotate/" + path)
+        self.assertIn("&lt;second&gt;", blame.text)
+        for revision in ("1", "2"):
+            self.assertIn(f'/revisions/{revision}"', blame.text)
+        for page in ("revisions", "changes/" + path):
+            listing = await self.get("/1/" + page)
+            self.assertIn("Initial import", listing.text)
+            self.assertIn("Revised &lt;unsafe&gt;", listing.text)
+            self.assertNotIn("Ahead", listing.text)
+        detail = await self.get("/main/revisions/2")
+        self.assertIn("Previous", detail.text)
+        self.assertNotIn(">Next<", detail.text)
+        self.assertIn("Next", (await self.get("/1/revisions/1")).text)
+        self.assertIn("commits_per_author", (await self.get("/1/statistics")).text)
+        graph = (await self.get("/1/graph.json?graph=commits_per_author")).json()
+        self.assertEqual(2, sum(graph["commits"]))
+        for diff, expected in (("/1/diff.diff", "+<second>"), ("/1/diff.diff/" + path + "?rev_to=1", "+<second>"),
+                               ("/1/diff.diff/src/gone", "-removed"), ("/1/revisions/1/diff.diff/" + path, "+first")):
+            patch_data = (await self.get(diff)).text
+            self.assertIn(expected, patch_data)
+            self.assertNotIn(str(repo), patch_data)
+            self.assertNotIn(repo.as_uri(), patch_data)
+            self.assertNotIn("not yet imported", patch_data)
+        for target in ("/1/revisions/3", "/1/raw/src/newfile", "/1/revisions/" + self.head, "/1/diff?rev_to=3"):
+            await self.get(target, expected=404)
+        for target in (f"/1/revisions/{self.head}/diff", f"/1/diff?rev={self.head}", f"/1/diff?rev_to={self.head}"):
+            await self.get(target, expected=404)
+        await self.get("/1/browse?rev=02", expected=400)
+        await self.get("/1/browse/" + path, expected=404)
+        reverse = await self.get("/1/revisions/1/diff.diff/" + path + "?rev_to=2")
+        self.assertIn("-<second>", reverse.text)
+        self.db.executescript("DELETE FROM changesets WHERE revision='1'")
+        await self.get("/1/diff.diff", expected=404)
+        await self.get("/1/diff.diff?rev_to=1", expected=404)
+        self.assertIn("Subversion · 2", (await self.get()).text)
+
+    async def test_subversion_browser_switches_to_and_from_git(self):
+        repo = self.svn_fixture()
+        with self.db:
+            self.db.execute("""INSERT INTO repositories
+                (id,project_id,type,identifier,url,is_default,git_host_checkpoint_sha)
+                VALUES(2,1,'Repository::Git','git',?,0,?)""", (str(self.mirror), self.head))
+            self.db.execute("INSERT INTO changesets(repository_id,scmid) VALUES(2,?)", (self.head,))
+        self.registry.write_text(json.dumps({"version": 1, "repositories": {"1": str(repo), "2": str(self.mirror)}}))
+        async with self.browser() as client:
+            await self.core._sign_in(client, self.browser_password())
+            self.assertIn(f'href="{self.base}/2">git</a>', (await client.get(self.base)).text)
+            self.assertIn(f'href="{self.base}/1">main</a>', (await client.get(self.base + "/2")).text)
+            self.assertEqual(404, (await client.get(self.base + "/2/revisions/1")).status_code)
+            self.assertEqual(404, (await client.get(self.base + "/1/revisions/" + self.head)).status_code)
+
+    async def test_subversion_browser_search_related_issues_and_grants(self):
+        self.svn_fixture()
+        password = self.browser_password()
+        detail = self.base + "/1/revisions/2"
+        async with self.browser("read+links", browser_search_mode="read") as client:
+            await self.core._sign_in(client, password)
+            self.assertIn(f'href="{detail}"', (await client.get("/search?q=Revised&changesets=1")).text)
+            form = self.core._project_form_fields(await client.get(detail)) | {"issue_id": "#1"}
+            result = await client.post(detail + "/issues", data=form, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(302, result.status_code)
+            self.assertEqual([(2, 1)], self.linked())
+            self.assertIn('href="/projects/1/repository/1/revisions/2"', (await client.get("/issues/1")).text)
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,':browse_repository',':other')")
+            self.assertEqual(403, (await client.get(detail + "/raw/" + self.svn_path)).status_code)
+            self.assertEqual(200, (await client.get(detail)).status_code)
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,':view_changesets',':other')")
+            self.assertEqual(403, (await client.get(detail)).status_code)
+
+    async def test_subversion_rechecks_binding_and_imported_revision(self):
+        from python_core_repository_svn import Subversion
+
+        self.svn_fixture()
+        self.db.executescript("INSERT INTO git_host_connections(id,repository_id) VALUES(99,1)")
+        await self.get(expected=404)
+        self.db.executescript("DELETE FROM git_host_connections")
+        with patch.object(Subversion, "tree", side_effect=lambda _: self.db.executescript(
+                "DELETE FROM changesets WHERE revision='2'")):
+            await self.get(expected=403)
+        with patch.object(Subversion, "tree", side_effect=lambda _: self.registry.write_text(
+                json.dumps({"version": 1, "repositories": {}}))):
+            await self.get(expected=404)
+
     def add_repository(self):
         other = self.mirror.parent / "other.git"
         git("clone", "--bare", str(self.mirror), str(other), cwd=self.work)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Authenticated views of Git repositories imported by the signed push worker."""
+"""Authenticated browsing of registered Git and Subversion history."""
 
 import json
 import re
@@ -25,19 +25,21 @@ from python_trackers_route import _id
 from python_core_wiki_render import MAX_OUTPUT, _start
 
 SHA = r"[0-9a-f]{40}"
+NUMBER = r"[1-9][0-9]{0,18}"
+REVISION = rf"(?:{SHA}|{NUMBER})"
 LAST_PAGE = 9999
 MAX_EDGES = 8
 ROUTE = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository"
     r"(?:/(?P<repo>[a-zA-Z0-9_-]{1,255})"
-    rf"(?:/(?P<log>revisions)(?:/(?P<rev>{SHA}))?|/(?P<single>revision))?"
+    rf"(?:/(?P<log>revisions)(?:/(?P<rev>{REVISION}))?|/(?P<single>revision))?"
     r"(?:/(?P<action>browse|show|entry|raw|changes|annotate|diff|statistics|graph)"
     r"(?P<extension>\.diff|\.json)?(?:/(?P<path>.+))?)?)?"
 )
 FETCH = re.compile(r"/projects/[a-zA-Z0-9_-]{1,100}/repository/[a-zA-Z0-9_-]{1,255}/fetch_changesets")
 LINK = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository/(?P<repo>[a-zA-Z0-9_-]{1,255})"
-    rf"/revisions/(?P<rev>{SHA})/issues(?:/(?P<iid>[1-9][0-9]{{0,18}}))?(?:\.(?P<format>json|xml))?"
+    rf"/revisions/(?P<rev>{REVISION})/issues(?:/(?P<iid>[1-9][0-9]{{0,18}}))?(?:\.(?P<format>json|xml))?"
 )
 IMPORTED = """r.type='Repository::Git'
     AND r.git_host_checkpoint_ref IS NOT NULL AND EXISTS (
@@ -45,7 +47,15 @@ IMPORTED = """r.type='Repository::Git'
     AND EXISTS (SELECT 1 FROM enabled_modules e WHERE e.project_id=r.project_id AND e.name='repository')"""
 
 
-ELIGIBLE = IMPORTED + " AND r.git_host_reference_only=TRUE"
+SUBVERSION = """r.type='Repository::Subversion' AND r.git_host_reference_only=FALSE
+    AND r.git_host_checkpoint_ref IS NULL AND r.git_host_checkpoint_sha IS NULL
+    AND EXISTS (SELECT 1 FROM changesets c WHERE c.repository_id=r.id)
+    AND EXISTS (SELECT 1 FROM enabled_modules e WHERE e.project_id=r.project_id AND e.name='repository')"""
+ELIGIBLE = f"(({IMPORTED} AND r.git_host_reference_only=TRUE) OR ({SUBVERSION}))"
+
+
+def registered(path, url, kind):
+    return path is not None and (path.as_uri() if kind == "Repository::Subversion" else str(path)) == url
 
 
 def _lookup(db, pid, repo, browser, fetch=None):
@@ -66,13 +76,19 @@ def _lookup(db, pid, repo, browser, fetch=None):
         column = "id"
     else:
         column, value = "identifier", repo
-    eligible = IMPORTED if fetch else ELIGIBLE
-    rows = db.execute(f"""SELECT id,identifier,url,git_host_checkpoint_ref,git_host_checkpoint_sha,git_host_reference_only
+    eligible = f"(({IMPORTED}) OR ({SUBVERSION}))" if fetch else ELIGIBLE
+    rows = db.execute(f"""SELECT id,identifier,url,git_host_checkpoint_ref,git_host_checkpoint_sha,git_host_reference_only,type
         FROM repositories r WHERE r.project_id=? AND r.{column}=? AND {eligible} LIMIT 2""",
                       (pid, value)).fetchall()
     if len(rows) != 1:
         return None
     row = rows[0]
+    if row["type"] == "Repository::Subversion":
+        if not db.execute("""SELECT 1 FROM repositories r WHERE r.id=? AND r.root_url=r.url
+                AND NOT EXISTS (SELECT 1 FROM git_host_connections h WHERE h.repository_id=r.id)""",
+                (row["id"],)).fetchone():
+            return None
+        return row
     if row["git_host_reference_only"] != 1 and not (
             fetch and row["git_host_reference_only"] == 0 and fetch.available(db, row)):
         return None
@@ -105,6 +121,11 @@ class Selection:
     manage: bool
     action: str
     local: bool
+    svn: bool
+
+    @property
+    def column(self):
+        return "revision" if self.svn else "scmid"
 
 
 @dataclass(frozen=True)
@@ -144,23 +165,38 @@ def _select(db, caller, route, request, *, browser=False, fetch=None):
     row = _lookup(db, pid, route["repo"], browser, fetch)
     if row is None:
         raise ProjectNotFound
-    rid, identifier, url, ref, head, protected = row
+    rid, identifier, url, ref, head, protected, kind = row
+    svn = kind == "Repository::Subversion"
+    if svn:
+        latest = db.execute("""SELECT revision FROM changesets WHERE repository_id=?
+            ORDER BY length(revision) DESC,revision DESC LIMIT 1""", (rid,)).fetchone()
+        if not latest or not re.fullmatch(NUMBER, latest[0] or ""):
+            raise ProjectNotFound
+        ref, head = "Subversion", latest[0]
     if not protected and project["status"] != 1:
         raise ProjectUnavailable
-    for sha in (request.rev, request.rev_to):
-        if sha and sha != head and not db.execute(
-                "SELECT 1 FROM changesets WHERE repository_id=? AND scmid=?", (rid, sha)).fetchone():
+    column = "revision" if svn else "scmid"
+    for revision in (request.rev, request.rev_to):
+        if revision and not re.fullmatch(NUMBER if svn else SHA, revision):
+            raise ProjectNotFound
+    base_revision = request.rev_to
+    if svn and action == "diff" and not base_revision:
+        previous = int(request.rev or head) - 1
+        base_revision = str(previous) if previous else None
+    for revision in (request.rev, base_revision):
+        if revision and revision != head and not db.execute(
+                f"SELECT 1 FROM changesets WHERE repository_id=? AND {column}=?", (rid, revision)).fetchone():
             raise ProjectNotFound
     return Selection(caller.uid, pid, project["name"], rid, identifier or str(rid), url, ref, head,
-                     request.rev or head, browse, history, manage, action, not protected)
+                     request.rev or head, browse, history, manage, action, not protected and not svn, svn)
 
 
-def _messages(db, rid, ids):
+def _messages(db, repo, ids):
     if not ids:
         return {}
-    rows = db.execute(f"""SELECT scmid,committed_on,substr(comments,1,61440)
-        FROM changesets WHERE repository_id=? AND scmid IN ({','.join('?' for _ in ids)}) LIMIT ?""",
-                      (rid, *ids, len(ids) + 1)).fetchall()
+    rows = db.execute(f"""SELECT {repo.column},committed_on,substr(comments,1,61440)
+        FROM changesets WHERE repository_id=? AND {repo.column} IN ({','.join('?' for _ in ids)}) LIMIT ?""",
+                      (repo.id, *ids, len(ids) + 1)).fetchall()
     result = {sha: (date, message or "") for sha, date, message in rows}
     if len(rows) != len(ids) or len(result) != len(ids):
         raise ProjectNotFound
@@ -196,15 +232,15 @@ def _fragments(messages, detail, formatting):
     return {sha: f"<p>{escape(text)}</p>" for sha, text in blocks.items()}
 
 
-def _check_annotations(db, rid, lines):
+def _check_annotations(db, repo, lines):
     # Git follows renames into older commits. Link only to imported changesets.
     ids = {sha for sha, _, _, _ in lines}
     ids.update(previous[0] for _, _, previous, _ in lines if previous)
     ordered = sorted(ids)
     for start in range(0, len(ordered), MAX_ROWS):
         batch = ordered[start:start + MAX_ROWS]
-        rows = db.execute(f"""SELECT scmid FROM changesets WHERE repository_id=?
-            AND scmid IN ({','.join('?' for _ in batch)})""", (rid, *batch))
+        rows = db.execute(f"""SELECT {repo.column} FROM changesets WHERE repository_id=?
+            AND {repo.column} IN ({','.join('?' for _ in batch)})""", (repo.id, *batch))
         if {row[0] for row in rows} != set(batch):
             raise ProjectNotFound
 
@@ -239,7 +275,7 @@ def _request(route, query):
     if route["rev"] and "rev" in params:
         raise InvalidProjectQuery
     for sha in (rev, params.get("rev_to")):
-        if sha is not None and not re.fullmatch(SHA, sha):
+        if sha is not None and not re.fullmatch(REVISION, sha):
             raise InvalidProjectQuery
     page = params.get("page", "1")
     if not re.fullmatch("[1-9][0-9]{0,3}", page) or int(page) > LAST_PAGE:
@@ -255,9 +291,28 @@ def _recheck(database, credential, session):
     return authenticated_snapshot(database, credential, record_usage=False)
 
 
+def _binding(mapping, root, repo):
+    if repo.svn:
+        from python_core_repository_svn import binding
+        return binding(mapping.get(repo.id), root, repo)
+    from python_core_repository_git import mirror
+    return mirror(mapping, root, repo)
+
+
+def _reader(binding, repo):
+    if repo.svn:
+        from python_core_repository_svn import Subversion
+        return Subversion(binding[0], repo.revision, repo.checkpoint)
+    from python_core_repository_git import Git
+    git = Git(binding[0], repo.revision, repo.checkpoint)
+    if repo.action in ("revision", "link"):
+        git.run("cat-file", "-e", repo.revision + "^{commit}")
+    return git
+
+
 def change_repository(database, credential, route, method, query, headers, body, host, language, registry, root,
                       *, session=None):
-    from python_core_repository_git import Git, mirror, worker
+    from python_core_repository_git import worker
 
     if query:
         raise InvalidProjectQuery
@@ -268,12 +323,11 @@ def change_repository(database, credential, route, method, query, headers, body,
         repo = _select(db, caller, route, request, fetch=fetch)
         change = _id(links.changeset(db, repo)["id"])
     try:
-        binding = mirror(worker.read_registry(registry), root, repo)
-        git = Git(binding[0], repo.revision, repo.checkpoint)
-        git.run("cat-file", "-e", repo.revision + "^{commit}")
+        binding = _binding(worker.read_registry(registry), root, repo)
+        _reader(binding, repo)
         with editor_snapshot(database, credential, session, submitted[0]) as (db, caller):
             if (repo != _select(db, caller, route, request, fetch=fetch) or change != links.changeset(db, repo)["id"]
-                    or binding != mirror(worker.read_registry(registry), root, repo)):
+                    or binding != _binding(worker.read_registry(registry), root, repo)):
                 raise ProjectUnavailable
             return links.update(db, caller, repo, change, route, submitted, language)
     except worker.SyncError as error:
@@ -282,12 +336,12 @@ def change_repository(database, credential, route, method, query, headers, body,
 
 def _switcher(db, repo, mapping, key):
     """List only other imported, registered repositories in the authorized project."""
-    rows = db.execute(f"""SELECT id,substr(identifier,1,255),url FROM repositories r
+    rows = db.execute(f"""SELECT id,substr(identifier,1,255),url,type FROM repositories r
         WHERE project_id=? AND id<>? AND {ELIGIBLE} ORDER BY CASE WHEN is_default THEN 0 ELSE 1 END,id LIMIT ?""",
                       (repo.project, repo.id, MAX_ROWS))
     items = []
-    for rid, name, url in rows:
-        if rid in mapping and str(mapping[rid]) == url:
+    for rid, name, url, kind in rows:
+        if registered(mapping.get(rid), url, kind):
             items.append(f'<a href="/projects/{key}/repository/{_id(rid)}">{escape(name or str(rid))}</a>')
     if not items:
         return ""
@@ -298,7 +352,7 @@ def _switcher(db, repo, mapping, key):
 def read_repository(database, credential, route, query, registry, root, overview, *, issues=False, writable=False,
                     session=None, method="GET"):
     # Only this opt-in backend requires the Linux worker's mirror and process primitives.
-    from python_core_repository_git import Git, mirror, worker
+    from python_core_repository_git import worker
 
     request = _request(route, query)
     path = request.path
@@ -325,34 +379,33 @@ def read_repository(database, credential, route, query, registry, root, overview
             repo = updated
     ids, more, content = [], False, None
     try:
-        binding = mirror(worker.read_registry(registry), root, repo)
-        git = Git(binding[0], repo.revision, repo.checkpoint)
+        binding = _binding(worker.read_registry(registry), root, repo)
+        source = _reader(binding, repo)
         if repo.action in ("browse", "show"):
-            content = git.tree(path)
+            content = source.tree(path)
         elif repo.action in ("entry", "raw"):
-            content = git.blob(path)
+            content = source.blob(path)
         elif repo.action == "annotate":
-            content = git.annotate(path, initial)
+            content = source.annotate(path, initial)
         elif repo.action in ("statistics", "graph"):
-            content = git.history_ids()
+            content = source.history_ids()
         elif repo.action in ("changes", "revisions"):
-            ids, more = git.revisions(path, request.page or 1)
+            ids, more = source.revisions(path, request.page or 1)
         elif repo.action == "revision":
             ids = [repo.revision]
-            git.run("cat-file", "-e", repo.revision + "^{commit}")
             content = set()
             for sha in dict.fromkeys(sha for _, sha in candidates):
                 try:
-                    git.verify(sha)
+                    source.verify(sha)
                 except ProjectNotFound:
                     continue
                 content.add(sha)
         elif repo.action == "diff":
-            content = git.diff(path, request.rev_to)
+            content = source.diff(path, request.rev_to)
         else:
             raise ProjectNotFound
         mapping = worker.read_registry(registry)
-        if binding != mirror(mapping, root, repo):
+        if binding != _binding(mapping, root, repo):
             raise ProjectUnavailable
     except worker.SyncError as error:
         raise ValueError("Mirror read failed") from error
@@ -369,13 +422,13 @@ def read_repository(database, credential, route, query, registry, root, overview
         formatting = ""
         if repo.action in ("revision", "revisions", "changes"):
             ids, more, formatting = _history(db, repo, request, ids, more)
-        messages = _messages(db, repo.id, ids)
+        messages = _messages(db, repo, ids)
         if repo.action == "revision":
             content = _detail(db, caller, repo, route["key"], content, issues, writable, session)
         elif repo.action == "annotate":
             if policy != initial:
                 raise ProjectUnavailable
-            _check_annotations(db, repo.id, content)
+            _check_annotations(db, repo, content)
         elif repo.action in ("statistics", "graph"):
             content = statistics(db, repo, content)
     if repo.action == "raw" or request.patch:
@@ -517,7 +570,13 @@ def _render(route, repo, request, content, messages, ids, more, overview, naviga
 
 
 def _neighbors(db, repo, row):
-    """Bound the number of candidates needing a Git ancestry check."""
+    """Return adjacent revisions or bounded candidates for a Git ancestry check."""
+    if repo.svn:
+        number = int(repo.revision)
+        return [(label, str(n)) for label, n in (("Previous", number - 1), ("Next", number + 1))
+                if 1 <= n <= int(repo.checkpoint) and db.execute(
+                    "SELECT 1 FROM changesets WHERE repository_id=? AND revision=? LIMIT 1",
+                    (repo.id, str(n))).fetchone()]
     change = _id(row["id"])
     candidates = []
     for title, op, order in (("Previous", "<", "DESC"), ("Next", ">", "ASC")):
@@ -558,9 +617,11 @@ def _detail(db, caller, repo, key, reachable, issues, writable, session):
             parts.append('<div class="files"><h2 class="row">Changed files</h2>')
             labels = {"A": "Added", "M": "Modified", "D": "Deleted", "T": "Type changed"}
             for action, path in files[:MAX_ROWS]:
+                if repo.svn:
+                    path = path.removeprefix("/")
                 name = escape(path[:1024]) + ("…" if len(path) > 1024 else "")
                 if valid_path(path):
-                    target = "diff" if action == "D" else "entry"
+                    target = "diff" if action == "D" or repo.svn else "entry"
                     name = f'<a href="{url}/{target}/{quote(path)}">{name}</a>'
                 parts.append(f'<div class="row"><strong>{labels.get(action, "Changed")}</strong>{name}</div>')
             if len(files) > MAX_ROWS:
@@ -576,11 +637,15 @@ def issue_revisions(db, caller, iid):
     owners = changeset_projects(db, caller, iid, preview=True)
     if not owners:
         return []
-    rows = db.execute(f"""SELECT r.project_id,r.id,c.scmid,substr(c.comments,1,240)
+    rows = db.execute(f"""SELECT r.project_id,r.id,r.type,c.revision,c.scmid,substr(c.comments,1,240)
         FROM changesets_issues ci JOIN changesets c ON c.id=ci.changeset_id
         JOIN repositories r ON r.id=c.repository_id WHERE ci.issue_id=? AND {ELIGIBLE}
         AND r.project_id IN ({','.join('?' for _ in owners)}) ORDER BY c.committed_on DESC,c.id DESC LIMIT ?""",
                       (iid, *owners, MAX_ROWS + 1))
-    return [(f"/projects/{_id(pid)}/repository/{_id(rid)}/revisions/{sha}", sha[:12],
-             (message or "").partition("\n")[0]) for pid, rid, sha, message in rows
-            if sha and re.fullmatch(SHA, sha)]
+    result = []
+    for pid, rid, kind, revision, scmid, message in rows:
+        ref, pattern = (revision, NUMBER) if kind == "Repository::Subversion" else (scmid, SHA)
+        if ref and re.fullmatch(pattern, ref):
+            url = f"/projects/{_id(pid)}/repository/{_id(rid)}/revisions/{ref}"
+            result.append((url, ref[:12], (message or "").partition("\n")[0]))
+    return result

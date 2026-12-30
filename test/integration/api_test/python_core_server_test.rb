@@ -4884,6 +4884,47 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser Subversion reads stop at the imported revision' do
+    with_project_browser({}) do |_user, project, base|
+      Dir.mktmpdir('server-svn-') do |directory|
+        @mirror_root = File.join(directory, 'mirrors')
+        @registry = File.join(directory, 'registry')
+        Dir.mkdir(@mirror_root, 0o700)
+        source = File.join(@mirror_root, 'sample')
+        url = "file://#{source}"
+        input = File.join(directory, 'plan.txt')
+        File.write(input, "Approved\n")
+        [
+          ['/usr/bin/svnadmin', 'create', source],
+          ['/usr/bin/svn', 'import', input, "#{url}/plan.txt", '-m', 'Approved'],
+          ['/usr/bin/svn', 'mkdir', "#{url}/future", '-m', 'Future']
+        ].each do |command|
+          _, error, status = Open3.capture3({'HOME' => directory, 'PATH' => '/usr/bin:/bin'}, *command, :unsetenv_others => true)
+          assert status.success?, error
+        end
+        project.enable_module!(:repository)
+        repo = Repository::Subversion.create!(:project => project, :identifier => 'sample', :url => url, :root_url => url)
+        change = Changeset.generate!(:repository => repo, :revision => '1', :scmid => nil, :comments => 'Approved')
+        change.filechanges.create!(:action => 'A', :path => '/plan.txt')
+        File.write(@registry, JSON.generate(:version => 1, :repositories => {repo.id => source}), :perm => 0o600)
+        @browser_modes['REPOSITORY_MODE'] = 'read'
+        path = "#{base}/repository"
+        target = "#{path}/#{repo.id}/revisions/1"
+        tree = browse(path)
+        assert tree.at_css("a[href='#{target}/entry/plan.txt']")
+        assert_not_includes tree.text, 'future'
+        assert_includes browse(target).text, 'Approved'
+        assert_equal "Approved\n", browse("#{target}/raw/plan.txt", :raw => true)
+        assert_includes browse("#{target}/annotate/plan.txt").text, 'Approved'
+        assert_includes browse("#{target}/diff.diff", :raw => true), '+Approved'
+        browse("#{path}/sample/revisions/2", :status => 404)
+        assert_equal ['1'], repo.changesets.reload.pluck(:revision)
+      ensure
+        @registry = @mirror_root = nil
+      end
+    end
+  end
+
   test 'direct browser repository fetch imports trusted local changes under separate grants' do
     role = nil
     skip 'Requires trusted import role' unless ENV['REDMINE_SERVER_TEST_EFFECTS_WRITER']

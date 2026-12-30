@@ -12,7 +12,7 @@ from python_core_activity import base
 from python_core_issue_bulk_form import page
 from python_core_issues import _marks, project_access
 from python_core_projects import InvalidProjectQuery, global_permission, query_parameters, visible_project
-from python_core_repositories import ELIGIBLE, SHA
+from python_core_repositories import ELIGIBLE, NUMBER, SHA, registered
 from python_core_search import PROJECT_KEY, SOURCES, _access, _results, hit_query, selected_types
 from python_core_search_filters import issue_link
 from python_core_text import search_tokens
@@ -106,10 +106,10 @@ def _registered(db, repos, registry):
         mapping = worker.read_registry(registry)
     except worker.SyncError:
         return set()
-    rows = db.execute(f"""SELECT r.id,r.url,r.git_host_checkpoint_sha FROM repositories r
+    rows = db.execute(f"""SELECT r.id,r.url,r.git_host_checkpoint_sha,r.type FROM repositories r
         WHERE r.id IN ({_marks(repos)}) AND {ELIGIBLE}""", tuple(repos))
-    return {rid for rid, url, head in rows
-            if rid in mapping and str(mapping[rid]) == url and isinstance(head, str) and re.fullmatch(SHA, head)}
+    return {rid for rid, url, head, kind in rows if registered(mapping.get(rid), url, kind)
+            and (kind == "Repository::Subversion" or re.fullmatch(SHA, head or ""))}
 
 
 def _events(db, caller, hits, language, enabled, registry):
@@ -125,7 +125,9 @@ def _events(db, caller, hits, language, enabled, registry):
             event["url"] = None
         elif kind == "changesets":
             event["repo"] = _id(row["repo_id"])
-            event["sha"] = row["scmid"]
+            svn = row["type"] == "Repository::Subversion"
+            ref = row["revision"] if svn else row["scmid"]
+            event["ref"] = ref if re.fullmatch(NUMBER if svn else SHA, ref or "") else None
         elif kind == "wiki_pages":
             match = WIKI_VIEW_PATH.fullmatch(f'/projects/{event["project_id"]}/wiki/{row["title"]}')
             if not match or match["title"] != row["title"]:
@@ -142,9 +144,9 @@ def _events(db, caller, hits, language, enabled, registry):
         event["project"] = _text(project["name"], required=True)
         if "repo" in event:
             prefix = base(project)
-            repo, sha = event["repo"], event["sha"]
-            event["url"] = (f"{prefix}/repository/{repo}/revisions/{sha}"
-                            if repo in eligible and re.fullmatch(SHA, sha or "") else None)
+            repo, ref = event["repo"], event["ref"]
+            event["url"] = (f"{prefix}/repository/{repo}/revisions/{ref}"
+                            if repo in eligible and ref else None)
     return events
 
 

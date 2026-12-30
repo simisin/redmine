@@ -26,7 +26,7 @@ def _series(items):
 
 
 def statistics(db, repo, pending):
-    """Consume the request's set of reachable SHAs once, counting each at most once."""
+    """Consume the request's set of reachable revisions once, counting each at most once."""
     today = local_day(db, repo.uid, datetime.now(UTC))
     cutoff = today.isoformat()
     months = {}
@@ -34,7 +34,7 @@ def statistics(db, repo, pending):
         year, month = divmod(today.year * 12 + today.month - 1 - offset, 12)
         months[f"{year:04d}-{month+1:02d}"] = [0, 0]
     authors = defaultdict(lambda: [0, 0])
-    rows = db.execute("""SELECT c.scmid,c.commit_date,c.user_id,c.committer,
+    rows = db.execute(f"""SELECT c.{repo.column},c.commit_date,c.user_id,c.committer,
         (SELECT count(*) FROM changes f WHERE f.changeset_id=c.id)
         FROM changesets c WHERE c.repository_id=? ORDER BY c.id""", (repo.id,))
     for sha, day, uid, committer, count in rows:
