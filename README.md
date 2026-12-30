@@ -8,7 +8,7 @@ This GPL-2.0-or-later derivative uses [official Redmine 7.0.4](https://www.redmi
 - [PostgreSQL and MySQL](md/MIGRATION.md#direct-postgresql-and-mysql-reads) support REST reads and selected writes, including project administration and CSV imports. Optional [local sign-in](md/MIGRATION.md#direct-browser-accounts) enables dashboards, [projects](md/MIGRATION.md#direct-browser-projects), [issues](md/MIGRATION.md#direct-browser-issues), [time tracking](md/MIGRATION.md#direct-browser-time-tracking), [project files](md/MIGRATION.md#direct-project-and-release-files), [Wiki](md/MIGRATION.md#direct-wiki), [news, documents and forums](md/MIGRATION.md#direct-news-documents-and-forums), [search and Git history](md/MIGRATION.md#direct-search-and-git-history).
 - Full data compatibility and support for 30 unchanged Ruby plugins remain unverified.
 - [Scrum and Kanban](md/MIGRATION.md#direct-kanban-and-scrum), WIP limits on ordinary issue saves, Gantt improvements and selected [RedMica](https://github.com/redmica/redmica) features are available. UI modernization is in progress.
-- Webhooks cover GitHub, GitLab, Bitbucket Cloud and Azure DevOps. [Scheduled Git sync](md/MIGRATION.md#schedule-approved-private-mirror-imports) needs a single-branch mirror, an existing checkpoint and a separate operator service. Missed pushes still require approval.
+- Webhooks cover GitHub, GitLab, Bitbucket Cloud and Azure DevOps. Optional [missed push checks](md/MIGRATION.md#schedule-missed-push-checks) can request independent approval for [scheduled imports](md/MIGRATION.md#schedule-approved-private-mirror-imports) on a single branch with an existing checkpoint.
 
 ## Development
 

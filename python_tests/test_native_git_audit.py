@@ -19,9 +19,11 @@ from tools import git_host_push_head_audit_state as state
 from tools import git_host_rails_launcher as launcher
 import python_core_git_audit as audit
 
-SCHEMA = """
+FENCE_SCHEMA = """
 CREATE TABLE git_host_push_head_audit_fences(run_id PRIMARY KEY,request_fingerprint,
     deployment_id,policy_generation,status,created_at,updated_at);
+"""
+SCHEMA = FENCE_SCHEMA + """
 CREATE TABLE git_host_push_head_audit_runs(run_id PRIMARY KEY,git_host_connection_id,repository_id,
     authoritative,work_present,classification,ref,checkpoint_sha,provider_head_sha,request_fingerprint,
     binding_digest,binding_config_sha256,mirror_config_sha256,binding_file_identity_sha256,
