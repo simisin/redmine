@@ -1690,7 +1690,8 @@ class PythonCore:
                             uploads = self.browser_project_file_mode == "edit"
                             options = ReleaseOptions(wiki=use_wiki, issues=self.browser_issues, files=use_files,
                                                      upload=uploads, downloads=use_files, thumbnails=self.thumbnails,
-                                                     wiki_downloads=self.browser_wiki_files)
+                                                     wiki_downloads=self.browser_wiki_files,
+                                                     create_issues="create" in self.browser_writes)
                             handler = partial(roadmap_admin, content=options, writable=self.browser_roadmap_mode == "edit",
                                               files=self.files if uploads else None)
                         elif browser_settings:
@@ -1921,6 +1922,7 @@ class PythonCore:
                                 files=_accepts(self.file_mode, header), upload=file_writes,
                                 thumbnails=self.thumbnails,
                                 downloads=downloads, wiki_downloads=downloads,
+                                create_issues=_accepts(self.issue_write_mode, header),
                             )
                             handler = partial(roadmap_admin, self.database, roadmap, language=language, files=storage,
                                               writable=_accepts(self.roadmap_write_mode, header), content=content)

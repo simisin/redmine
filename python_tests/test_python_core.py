@@ -13721,6 +13721,100 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_members';")
             self.assertEqual(403, (await client.get(base + "/roadmap", headers=oauth)).status_code)
 
+    async def test_roadmap_visible_counts_and_group_links_open_matching_issue_lists(self):
+        oauth, key = self._roadmap_credentials()
+        self.db.executescript("""
+            DELETE FROM member_roles WHERE member_id=5;
+            UPDATE issues SET status_id=1,estimated_hours=3 WHERE id=4;
+            UPDATE issues SET estimated_hours=1 WHERE id=1;
+            UPDATE versions SET sharing='system' WHERE id=9;
+            INSERT INTO projects_trackers VALUES(6,1);
+        """)
+        async with self._roadmap_client(issue_mode="off") as client:
+            page = await client.get("/versions/9", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn('href="/issues', page.text)
+            self.assertNotIn("/issues?", page.text)
+        async with self._roadmap_client() as client:
+            for url in ("/projects/1/roadmap", "/versions/9"):
+                page = await client.get(url, headers=oauth)
+                self.assertEqual(200, page.status_code)
+                self.assertIn("85% complete", page.text)
+                self.assertIn("75% closed by weight", page.text)
+                for value, title, expected in (("%2A", "2 total", (1, 4)), ("open", "1 open", (1,)),
+                                               ("closed", "1 closed", (4,))):
+                    link = f"/issues?fixed_version_id=9&status_id={value}"
+                    self.assertIn(f'href="{html.escape(link)}">{title}</a>', page.text)
+                    result = await client.get(link, headers=oauth)
+                    self.assertEqual(200, result.status_code)
+                    for iid in (1, 2, 3, 4, 5):
+                        self.assertEqual(iid in expected, f'href="/issues/{iid}"' in result.text, iid)
+            admin = await client.get("/versions/9", headers=key)
+            self.assertIn(">4 total</a>", admin.text)
+            self.assertIn("Hidden issue", admin.text)
+            for group in ("author", "assigned_to", "category", "tracker", "priority", "status"):
+                page = await client.get("/versions/9?status_by=" + group, headers=oauth)
+                self.assertEqual(200, page.status_code)
+                links = [html.unescape(s.split('"')[0]) for s in page.text.split('href="')[1:]
+                         if "/issues?" in s.split('"')[0] and "subproject_id=" in s.split('"')[0]]
+                self.assertEqual(2, len(links), group)
+                for url in links:
+                    self.assertIn(group + "_id=", url)
+                    result = await client.get(url, headers=oauth)
+                    self.assertEqual(200, result.status_code, url)
+                    for pid, iid in ((1, 1), (6, 4)):
+                        self.assertEqual(f"/projects/{pid}/" in url, f'href="/issues/{iid}"' in result.text, url)
+                    self.assertNotIn("Hidden issue", result.text)
+            for query in ("fixed_version_id=!*", "category_id=1", "subproject_id=!*",
+                          "fixed_version_id=9&author_id=21", "fixed_version_id=9&category_id=1"):
+                self.assertEqual(400, (await client.get("/issues?" + query, headers=key)).status_code)
+
+    async def test_browser_roadmap_new_issue_uses_editable_version_and_live_workflow(self):
+        password, _ = self._browser_editor_login()
+        modes = dict(browser_project_mode="read", browser_roadmap_mode="read", browser_issue_mode="read")
+        async with self._browser(**modes) as client:
+            await self._sign_in(client, password)
+            page = await client.get("/versions/9")
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("New issue", page.text)
+        async with self._browser(**modes, browser_issue_write_mode="create") as client:
+            await self._sign_in(client, password)
+            base = "/projects/1/issues"
+            page = await client.get("/versions/9")
+            self.assertEqual(200, page.status_code)
+            link = base + "/new?issue%5Btracker_id%5D=1&issue%5Bfixed_version_id%5D=9"
+            self.assertIn(f'href="{html.escape(link)}">New issue</a>', page.text)
+            editor = await client.get(link)
+            self.assertEqual(200, editor.status_code)
+            versions = editor.text.split('id="issue_fixed_version_id"')[1].split("</select>")[0]
+            self.assertIn('<option value="9" selected>Next</option>', versions)
+            selection = json.loads(html.unescape(editor.text.split('data-selection="')[1].split('"')[0]))
+            self.assertEqual(9, selection["fixed_version_id"])
+            created = await client.post(base, headers=self._editor_headers(editor),
+                                        json={"issue": selection | {"subject": "Release task"}})
+            self.assertEqual(201, created.status_code)
+            self.assertEqual((9,), self.db.execute("SELECT fixed_version_id FROM issues WHERE subject='Release task'").fetchone())
+            self.assertEqual(403, (await client.get(base + "/new?issue[fixed_version_id]=11")).status_code)
+            for extra in ("&copy_from=1", "&issue[parent_issue_id]=1", "&issue[fixed_version_id]=10"):
+                self.assertEqual(400, (await client.get(link + extra)).status_code)
+            self.db.executescript("""
+                INSERT INTO projects_trackers VALUES(1,2);
+                UPDATE trackers SET default_status_id=2 WHERE id=2;
+                UPDATE trackers SET fields_bits=4 WHERE id=1;
+            """)
+            self.assertIn("issue%5Btracker_id%5D=2", (await client.get("/versions/9")).text)
+            self.assertEqual(403, (await client.get(link)).status_code)
+            self.db.executescript("""
+                UPDATE trackers SET fields_bits=0;
+                INSERT INTO workflows VALUES('WorkflowPermission',9,1,2,0,0,0,'fixed_version_id','readonly');
+                DELETE FROM projects_trackers WHERE tracker_id=2;
+            """)
+            self.assertNotIn("New issue", (await client.get("/versions/9")).text)
+            self.assertEqual(403, (await client.get(link)).status_code)
+            self.db.executescript("DELETE FROM workflows WHERE type='WorkflowPermission'; UPDATE versions SET status='locked' WHERE id=9;")
+            self.assertNotIn("New issue", (await client.get("/versions/9")).text)
+            self.assertEqual(403, (await client.get(link)).status_code)
+
     async def test_roadmap_progress_uses_visible_subtasks_and_status_ratios(self):
         oauth, key = self._roadmap_credentials()
         self.db.executescript("""

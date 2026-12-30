@@ -30,6 +30,7 @@ class ReleaseOptions:
     downloads: bool
     thumbnails: str
     wiki_downloads: bool
+    create_issues: bool = False
 
 
 @dataclass
