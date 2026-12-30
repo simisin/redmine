@@ -5532,12 +5532,18 @@ The standard Python front currently disables private Python owner promotion for 
 Run the optional Linux service separately from public routes. Use a
 private TLS proxy with request and query logging disabled. Route only
 `/sys/` to this listener. Keep the Rails service for other SCM vendors,
-remote URLs, plugin installations or workflows requiring commit-driven
-status and time changes. Stop competing repository writers during cutover.
+remote URLs and plugin installations. Local Git and Subversion imports
+link issues by default. To also apply status, progress and time rules,
+follow [Trusted local commit effects](#trusted-local-commit-effects).
+Stop competing repository writers during cutover.
 
 Use a dedicated account with a private directory for the registry and
 a 0700 repository lock directory shared with the existing import worker.
 Set `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the canonical lock directory.
+The service account must own the lock directory. Its parent must have
+no group or other write permissions. In an ordinary installation the
+service account also owns the parent. When the recovery verifier pins
+the lock directory, use that exact path with a separately owned parent.
 Configure these variables under the `REDMINE_PYTHON_SYS_` prefix.
 
 | Suffix | Value |
@@ -5548,12 +5554,14 @@ Configure these variables under the `REDMINE_PYTHON_SYS_` prefix.
 | `ROOT` | Absolute local repository root owned by a separate trusted operator |
 | `PROJECTS` | Absolute path to the project registry |
 | `REPOSITORIES` | Optional separate registry keyed by repository ID for existing additional sources |
+| `TRUSTED_PROJECTS` | Optional approval registry keyed by project ID for default sources |
+| `TRUSTED_REPOSITORIES` | Optional approval registry keyed by repository ID for individual sources |
 
 Use the existing version 1 registry format. For example,
 `{"version":1,"repositories":{"5":"/srv/scm/project.git"}}` in
-`PROJECTS` approves one default source for project 5. Both files must
-be private 0600 files under directories accessible only to the service
-account. Do not reuse a file for both ID spaces. Validate every path
+`PROJECTS` selects a default source for project 5. Use separate 0600
+files in a directory accessible only to the service account. Keep
+project IDs, repository IDs and effect approvals in distinct files. Validate every path
 against your Rails path policy before adding it. Provision only trusted
 operator-controlled bare single-branch Git mirrors or complete local
 Subversion repositories directly under the root. Keep the root and
@@ -5567,8 +5575,9 @@ IDs, changesets, issue links, users, email addresses and issues. Give
 only the service writer inserts on repositories, changesets, changes,
 changeset_parents and changesets_issues, plus updates of extra_info,
 git_host_checkpoint_ref and git_host_checkpoint_sha on repositories.
-Grant usage on the corresponding PostgreSQL ID sequences. Keep token,
-credential, delivery and issue writes out of this service.
+Grant usage on the corresponding PostgreSQL ID sequences. The default
+writer needs no issue mutations. Neither mode needs permission to
+change credentials, tokens or Git host deliveries.
 
 Start from the repository root with the Python server dependencies.
 
@@ -5624,11 +5633,34 @@ reference-only. Trust never clears an existing reference-only flag,
 including one on another row with the same URL. Do not repurpose a
 former host mirror. Use the same lock directory as Rails.
 
-Run a dedicated service with a writer authorized for `SYS_APPLY` in
-addition to ordinary registration and fetch. Grant the corresponding
-issue, journal, role, activity, time, custom field and queue reads,
-column updates, inserts and sequence usage. Initialize notification
-and webhook queues. No extra grants belong on the Git host workers.
+For example, to authorize the default source for project 5, put the
+project 5 mapping shown above in both files below. Keep other projects
+out of the approval file unless they are independently trusted.
+
+```sh
+export REDMINE_PYTHON_SYS_PROJECTS=/srv/redmine/registry/projects.json
+export REDMINE_PYTHON_SYS_TRUSTED_PROJECTS=/srv/redmine/registry/approved-projects.json
+```
+
+Initialize the notification and webhook queues. For PostgreSQL or
+MySQL use a dedicated service writer with the ordinary grants plus
+the following additional mutations from `SYS_APPLY`. Grant the reads
+needed for issue, role, workflow, time, custom field and notification
+policies, and usage on the corresponding PostgreSQL ID sequences.
+Keep these grants off the Git host workers.
+
+| Operation | Additional access |
+| --- | --- |
+| Insert | `journals`, `journal_details`, `watchers`, `custom_values`, `time_entries`, `python_issue_updates`, `python_webhook_deliveries` |
+| Update on `issues` | `priority_id`, `start_date`, `due_date`, `status_id`, `done_ratio`, `closed_on`, `updated_on`, `lock_version` |
+
+Rehearse on a disposable project before cutover. Configure a matching
+`Fixes` rule, enable commit time logging, and map the author to an
+active member with permission to log time. After registration, create
+a commit such as `Fixes #42 @1h15min` for an open test issue. Fetch the
+project twice. Verify one issue link, one status journal and one
+75-minute entry. Repeat on a fresh unapproved source and verify only
+the link. Discard the rehearsal database and mirror.
 
 The first matching keyword and tracker rule controls status and progress
 for open issues. WIP limits apply. Time tokens such as `@1h15min` use
