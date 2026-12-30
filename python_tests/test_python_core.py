@@ -3938,6 +3938,213 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((1,), self.db.execute("SELECT lock_version FROM issues WHERE id=1").fetchone())
             self.assertEqual([(5,)], self.db.execute("SELECT id FROM journals WHERE id>=5").fetchall())
 
+    async def _commit_service(self, *, trusted=True, svn=False):
+        from python_tests.test_native_git_push import fixture, git
+        from python_core_sys import RepositoryService, worker
+
+        self._issue_log_credentials()
+        self.db.executescript("""
+            ALTER TABLE repositories ADD COLUMN type TEXT;
+            ALTER TABLE repositories ADD COLUMN identifier TEXT;
+            ALTER TABLE repositories ADD COLUMN is_default INTEGER;
+            ALTER TABLE repositories ADD COLUMN url TEXT;
+            ALTER TABLE repositories ADD COLUMN root_url TEXT;
+            ALTER TABLE repositories ADD COLUMN path_encoding TEXT;
+            ALTER TABLE repositories ADD COLUMN extra_info TEXT;
+            ALTER TABLE repositories ADD COLUMN created_on TEXT;
+            ALTER TABLE repositories ADD COLUMN git_host_reference_only INTEGER;
+            ALTER TABLE repositories ADD COLUMN git_host_checkpoint_ref TEXT;
+            ALTER TABLE repositories ADD COLUMN git_host_checkpoint_sha TEXT;
+            ALTER TABLE changesets ADD COLUMN scmid TEXT;
+            ALTER TABLE changesets ADD COLUMN committer TEXT;
+            ALTER TABLE changesets ADD COLUMN commit_date TEXT;
+            CREATE TABLE changeset_parents(changeset_id,parent_id);
+            CREATE TABLE changes(changeset_id,action,path,from_path,from_revision);
+            CREATE TABLE git_host_connections(repository_id);
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'repository');
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            INSERT INTO settings VALUES('sys_api_enabled','1'),('commit_logtime_enabled','1'),
+                ('commit_logtime_activity_id','1'),('commit_update_keywords','---
+- keywords: Fixes
+  if_tracker_id: ''2''
+  done_ratio: ''10''
+- keywords: fixes, closes
+  if_tracker_id: ''1''
+  status_id: ''1''
+  done_ratio: ''90''
+- keywords: review
+  done_ratio: ''50''
+');
+            UPDATE enumerations SET project_id=1,parent_id=1 WHERE id=2;
+        """)
+        key = secrets.token_hex(20)
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES('sys_api_key',?)", (key,))
+        base = self.path.parent
+        self.work, mirror, _ = fixture(base)
+        git("config", "user.name", "test", cwd=self.work)
+        repo = mirror
+        if svn:
+            import subprocess
+            repo = mirror.parent / "svn"
+            subprocess.run(["/usr/bin/svnadmin", "create", repo], timeout=10, capture_output=True, check=True)
+        self.repo_path = repo
+        locks = base / "locks"
+        locks.mkdir(mode=0o700)
+        registry = base / "projects"
+        self.approval = base / "trusted"
+        for path in (registry, self.approval):
+            path.write_text(json.dumps({"version": 1, "repositories": {"1": str(repo)}}))
+            path.chmod(0o600)
+        root = worker.MirrorRoot(mirror.parent, worker_uid=os.geteuid() + 1)
+        self.service = RepositoryService(self.path, "sys.example", root, registry, locks,
+                                         trusted_projects=self.approval if trusted else None)
+        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.service), base_url="https://sys.example",
+                                   headers={"X-Redmine-Sys-API-Key": key})
+        self.addAsyncCleanup(client.aclose)
+        data = {"vendor": "Subversion" if svn else "Git", "repository[url]": repo.as_uri() if svn else str(repo)}
+        result = await client.post("/sys/projects/1/repository.json", data=data)
+        self.assertEqual(201, result.status_code)
+        self.db.executescript("UPDATE repositories SET created_on='2001-01-01';")
+        return client
+
+    def _push_commit(self, message):
+        from python_tests.test_native_git_push import git
+
+        git("commit", "--allow-empty", "-m", message, cwd=self.work)
+        git("push", "origin", "main", cwd=self.work)
+        return git("rev-parse", "HEAD", cwd=self.work)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Local Git requires Linux")
+    async def test_commit_effects_rules_time_links_and_replay(self):
+        client = await self._commit_service()
+        sha = self._push_commit("Fixes: #2 @1h15min, #2 @15m; #3 @1h\nReview #1\nCloses #5 @1h")
+        for _ in range(2):
+            self.assertEqual(200, (await client.post("/sys/fetch_changesets")).status_code)
+        self.assertEqual([(1, 2, 50), (2, 1, 90), (3, 2, 0), (5, 1, 0)], self.db.execute(
+            "SELECT id,status_id,done_ratio FROM issues WHERE id IN (1,2,3,5) ORDER BY id").fetchall())
+        self.assertEqual([(1,), (2,), (5,)], self.db.execute("""
+            SELECT issue_id FROM changesets_issues ci JOIN changesets c ON c.id=ci.changeset_id
+            WHERE c.scmid=? ORDER BY issue_id
+        """, (sha,)).fetchall())
+        note = f"Applied in changeset commit:{sha}."
+        self.assertEqual([(2, 21), (1, 21)], self.db.execute(
+            "SELECT journalized_id,user_id FROM journals WHERE notes=? ORDER BY id", (note,)).fetchall())
+        self.assertEqual([(2, 21, 6, 2, 1.25), (2, 21, 6, 2, 0.25)], self.db.execute(
+            "SELECT issue_id,user_id,author_id,activity_id,hours FROM time_entries WHERE comments=? ORDER BY id",
+            (note,)).fetchall())
+        self.assertGreater(self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0], 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Local Git requires Linux")
+    async def test_commit_effects_rollback_and_old_revisions(self):
+        client = await self._commit_service()
+        self._push_commit("Fixes #2 @0.5h")
+        self.db.executescript("""
+            CREATE TRIGGER reject_link BEFORE INSERT ON changesets_issues WHEN NEW.changeset_id=2
+            BEGIN SELECT RAISE(ABORT, 'reject'); END;
+        """)
+        self.assertEqual(503, (await client.get("/sys/fetch_changesets")).status_code)
+        self.assertEqual((0,), self.db.execute("SELECT count(*) FROM changesets").fetchone())
+        self.assertEqual((2,), self.db.execute("SELECT status_id FROM issues WHERE id=2").fetchone())
+        self.assertEqual((6,), self.db.execute("SELECT count(*) FROM time_entries").fetchone())
+        self.db.executescript("DROP TRIGGER reject_link; UPDATE repositories SET created_on='2099-01-01';")
+        self.assertEqual(200, (await client.get("/sys/fetch_changesets")).status_code)
+        self.assertEqual((1,), self.db.execute(
+            "SELECT count(*) FROM changesets_issues WHERE changeset_id=2 AND issue_id=2").fetchone())
+        self.assertEqual((2,), self.db.execute("SELECT status_id FROM issues WHERE id=2").fetchone())
+        self.assertEqual((6,), self.db.execute("SELECT count(*) FROM time_entries").fetchone())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Local Git requires Linux")
+    async def test_commit_effects_wip_and_withdrawn_trust(self):
+        from python_core_sys import Source
+
+        client = await self._commit_service()
+        self.db.executescript("INSERT INTO issue_board_limits VALUES(1,1,1);")
+        self._push_commit("Fixes #2 @1:30")
+        original = Source.read
+
+        def revoke(source, *args):
+            rows = original(source, *args)
+            self.approval.write_text(json.dumps({"version": 1, "repositories": {"2": str(self.repo_path)}}))
+            return rows
+
+        initial = self.approval.read_bytes()
+        with patch.object(Source, "read", revoke):
+            self.assertEqual(409, (await client.get("/sys/fetch_changesets")).status_code)
+        self.assertEqual((0,), self.db.execute("SELECT count(*) FROM changesets").fetchone())
+        self.approval.write_bytes(initial)
+        self.assertEqual(200, (await client.get("/sys/fetch_changesets")).status_code)
+        self.assertEqual((2,), self.db.execute("SELECT status_id FROM issues WHERE id=2").fetchone())
+        self.assertEqual((1.5,), self.db.execute("SELECT hours FROM time_entries WHERE id=7").fetchone())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Local Git requires Linux")
+    async def test_commit_effects_persistent_reference_only_flag(self):
+        client = await self._commit_service(trusted=False)
+        self.service.trusted_projects = self.approval
+        self._push_commit("Fixes #2 @30min")
+        self.assertEqual(200, (await client.post("/sys/fetch_changesets")).status_code)
+        self.assertEqual((1,), self.db.execute("SELECT git_host_reference_only FROM repositories").fetchone())
+        self.assertEqual((2,), self.db.execute("SELECT status_id FROM issues WHERE id=2").fetchone())
+        self.assertEqual((6,), self.db.execute("SELECT count(*) FROM time_entries").fetchone())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Local Git requires Linux")
+    async def test_commit_effects_ambiguous_scope_and_reserved_alias(self):
+        client = await self._commit_service()
+        self._push_commit("Fixes #2 @30min, #3")
+        self.db.executescript("""
+            INSERT INTO settings VALUES('commit_cross_project_ref','1'),('commit_cross_project_ref','0');
+        """)
+        self.assertEqual(503, (await client.post("/sys/fetch_changesets")).status_code)
+        self.assertEqual((0,), self.db.execute("SELECT count(*) FROM changesets").fetchone())
+        self.db.executescript("""
+            DELETE FROM settings WHERE name='commit_cross_project_ref';
+            INSERT INTO repositories(id,project_id,type,url,git_host_reference_only)
+                SELECT 9,2,type,url,1 FROM repositories WHERE id=1;
+        """)
+        result = await client.post("/sys/fetch_changesets", data={"id": "cookbook"})
+        self.assertEqual(200, result.status_code)
+        self.assertEqual((2,), self.db.execute("SELECT status_id FROM issues WHERE id=2").fetchone())
+        self.assertEqual((6,), self.db.execute("SELECT count(*) FROM time_entries").fetchone())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Local Git requires Linux")
+    async def test_commit_effects_wildcard_and_no_change_rule(self):
+        client = await self._commit_service()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('commit_ref_keywords','*'),('issue_done_ratio','issue_status');
+            UPDATE issue_statuses SET default_done_ratio=40 WHERE id=2;
+            UPDATE settings SET value='---
+- keywords: check
+  status_id: ''2''
+' WHERE name='commit_update_keywords';
+        """)
+        sha = self._push_commit("Check #2\nWorked on [#1 @0,25h, #2 @15min]")
+        self.assertEqual(200, (await client.post("/sys/fetch_changesets")).status_code)
+        self.assertEqual((0,), self.db.execute("SELECT done_ratio FROM issues WHERE id=2").fetchone())
+        self.assertEqual((0,), self.db.execute(
+            "SELECT count(*) FROM journals WHERE notes LIKE ?", ("%" + sha + "%",)).fetchone())
+        self.assertEqual([(1, 0.25), (2, 0.25)], self.db.execute(
+            "SELECT issue_id,hours FROM time_entries WHERE id>6 ORDER BY id").fetchall())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Local Subversion requires Linux")
+    async def test_commit_effects_subversion_anonymous_cross_project(self):
+        import subprocess
+
+        client = await self._commit_service(svn=True)
+        url = self.repo_path.as_uri()
+        self.db.executescript("""
+            UPDATE repositories SET identifier='secondary', is_default=0;
+            INSERT INTO settings VALUES('commit_cross_project_ref','1');
+        """)
+        self.service.repositories = self.approval
+        self.service.trusted_repositories = self.approval
+        subprocess.run(["/usr/bin/svn", "mkdir", url + "/one", "--non-interactive", "--username", "unmapped",
+                        "-m", "Fixes #3 @1h"], timeout=10, capture_output=True, check=True)
+        self.assertEqual(200, (await client.get("/sys/fetch_changesets")).status_code)
+        self.assertEqual((1,), self.db.execute("SELECT status_id FROM issues WHERE id=3").fetchone())
+        self.assertEqual((6, "Applied in changeset cookbook:secondary|r1."), self.db.execute(
+            "SELECT user_id,notes FROM journals WHERE journalized_id=3 ORDER BY id DESC").fetchone())
+        self.assertEqual((6,), self.db.execute("SELECT count(*) FROM time_entries").fetchone())
+
     def _issue_log_credentials(self):
         credentials = self._update_credentials()
         self.db.executescript(TIME_ENTRIES + """

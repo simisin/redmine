@@ -27,7 +27,7 @@ MAX_RULES = 32
 FLAGS = {"autofetch_changesets": "Fetch changes automatically in Rails",
          "sys_api_enabled": "Enable repository management service",
          "commit_logs_formatting": "Format commit messages", "commit_cross_project_ref": "Allow cross-project references",
-         "commit_logtime_enabled": "Log time from commits in Rails"}
+         "commit_logtime_enabled": "Log time from trusted commits"}
 DEFAULTS = {SCM: ("Subversion", "Mercurial", "Cvs", "Bazaar", "Git"), KEY: "", RULES: (), LIMIT: "100",
             REF: "refs,references,IssueID", ACTIVITY: "0", "autofetch_changesets": "1", "sys_api_enabled": "0",
             "commit_logs_formatting": "1", "commit_cross_project_ref": "0", "commit_logtime_enabled": "0"}

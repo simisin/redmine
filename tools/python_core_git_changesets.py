@@ -13,7 +13,7 @@ MAX_PATHS = 100_000
 HASH = re.compile(rb"[0-9a-f]{40}")
 TIME = r"(?:\d+(?:hours?|h)(?:\d+(?:min|m)?)?|\d+(?:min|m)|\d+:\d+|\d+(?:[.,]\d+)?h?)"
 SEPARATOR = re.compile(r"[\s,;&]+")
-REFERENCE = re.compile(r"#([0-9]+)(?:\s+@" + TIME + r")?(?=[^\w]|_|$)", re.I)
+REFERENCE = re.compile(r"#([0-9]+)(?:\s+@(" + TIME + r"))?(?=[^\w]|_|$)", re.I)
 
 
 @dataclass(frozen=True)
@@ -108,10 +108,18 @@ def _heads(value, sha, existing):
     return "\n".join([*output, "heads:", f"- '{sha}'", ""])
 
 
+def commit_settings(db, names):
+    marks = ",".join("?" for _ in names)
+    settings = {}
+    for name, value in db.execute(f"SELECT name,value FROM settings WHERE name IN ({marks})", names):
+        require(name in names and name not in settings)
+        settings[name] = value
+    return settings
+
+
 def _keywords(db):
-    settings = dict(db.execute("""SELECT name,value FROM settings
-        WHERE name IN ('commit_ref_keywords','commit_cross_project_ref','commit_update_keywords')"""))
-    words = settings.get("commit_ref_keywords", "refs,references,IssueID").split(",")
+    settings = commit_settings(db, ("commit_ref_keywords", "commit_cross_project_ref", "commit_update_keywords"))
+    words = (settings.get("commit_ref_keywords", "refs,references,IssueID") or "").split(",")
     wildcard = "*" in (word.strip() for word in words)
     raw = settings.get("commit_update_keywords")
     if raw not in (None, "", "--- []\n"):
@@ -124,7 +132,7 @@ def _keywords(db):
     words = [re.escape(word.strip()) for word in words if word.strip() and word.strip() != "*"]
     require(len(words) <= 256)
     prefix = "|".join(words) or r"(?!)"
-    keyword = r"(?:" + prefix + r")[\s:]+"
+    keyword = r"(" + prefix + r")[\s:]+"
     if wildcard:
         keyword = "(?:" + keyword + ")?"
     start = re.compile(r"(?:^|(?<=[\s(\[,-]))" + keyword + r"(?=#)", re.I)
@@ -132,21 +140,20 @@ def _keywords(db):
 
 
 def _references(message, keywords):
-    numbers = set()
     consumed = 0
     for match in keywords[0].finditer(message):
         position = match.end()
+        action = (match[1] or "").lower()
         if position < consumed:
             continue
         while match := REFERENCE.match(message, position):
             if len(match[1]) <= 19 and 0 < int(match[1]) < 2**63:
-                numbers.add(int(match[1]))
+                yield int(match[1]), action, match[2]
             consumed = match.end()
             separator = SEPARATOR.match(message, consumed)
             if not separator:
                 break
             position = separator.end()
-    return numbers
 
 
 def _author(db, rid, author):
@@ -167,10 +174,16 @@ def _author(db, rid, author):
     return user[0] if user else None
 
 
-def _link(db, repo, revision, change_id, keywords, *, subversion=False):
+def _link(db, repo, revision, change_id, keywords, *, subversion=False, effects=None, uid=None):
     identity = "cs.revision" if subversion else "cs.scmid"
     vendor = "Repository::Subversion" if subversion else "Repository::Git"
-    for number in _references(revision.message, keywords):
+    # One link per issue. Distinct time annotations still run in message order.
+    seen = {}
+    for number, action, hours in _references(revision.message, keywords):
+        if number in seen:
+            if effects and seen[number]:
+                effects(revision, uid, number, action, hours)
+            continue
         # MySQL cannot read the insert target in this nested duplicate check.
         # The caller holds the writer lock throughout both statements.
         eligible = db.execute(f"""SELECT i.id FROM issues i
@@ -183,12 +196,15 @@ def _link(db, repo, revision, change_id, keywords, *, subversion=False):
                 AND r.type=?)""",
             (repo["project_id"], number, keywords[1], revision.sha, repo["url"],
              repo["root_url"], repo["root_url"], vendor)).fetchone()
+        seen[number] = bool(eligible)
         if eligible:
+            if effects:
+                effects(revision, uid, number, action, hours)
             db.execute("INSERT INTO changesets_issues(changeset_id,issue_id) VALUES(?,?)", (change_id, number))
 
 
-def save(db, repo, revisions, ref, head):
-    """Save only references. Issue workflow fields and time entries are outside this writer's permissions."""
+def save(db, repo, revisions, ref, head, *, effects=None):
+    """Host workers always use the reference-only default and corresponding grants."""
     rid = repo["id"]
     existing = db.execute("SELECT 1 FROM changesets WHERE repository_id=? LIMIT 1", (rid,)).fetchone()
     extra = _heads(repo["extra_info"], head, bool(existing))
@@ -213,6 +229,6 @@ def save(db, repo, revisions, ref, head):
             db.execute("INSERT INTO changeset_parents(changeset_id,parent_id) VALUES(?,?)", (change_id, row[0]))
         db.executemany("INSERT INTO changes(changeset_id,action,path) VALUES(?,?,?)",
                        [(change_id, action, path.decode(encoding, errors="replace")) for action, path in revision.paths])
-        _link(db, repo, revision, change_id, keywords)
+        _link(db, repo, revision, change_id, keywords, effects=effects, uid=authors[revision.author])
     db.execute("""UPDATE repositories SET extra_info=?,git_host_checkpoint_ref=?,git_host_checkpoint_sha=?
         WHERE id=?""", (extra, ref, head, rid))

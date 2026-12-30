@@ -114,11 +114,11 @@ def _svn_log(url, previous, youngest, deadline):
     return revisions
 
 
-def save(db, repo, tip, revisions):
+def save(db, repo, tip, revisions, *, effects=None):
     if not revisions:
         return
     if repo["type"] == "Repository::Git":
-        changesets.save(db, repo, revisions, *tip)
+        changesets.save(db, repo, revisions, *tip, effects=effects)
         return
     keywords = changesets._keywords(db)
     for number, author, date, message, paths in revisions:
@@ -130,4 +130,4 @@ def save(db, repo, tip, revisions):
         db.executemany("INSERT INTO changes(changeset_id,action,path,from_path,from_revision) VALUES(?,?,?,?,?)",
                        [(cid, *path) for path in paths])
         revision = changesets.Revision(number, (), author, date, message, ())
-        changesets._link(db, repo, revision, cid, keywords, subversion=True)
+        changesets._link(db, repo, revision, cid, keywords, subversion=True, effects=effects, uid=uid)

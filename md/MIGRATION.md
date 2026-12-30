@@ -609,8 +609,9 @@ key blank to keep the existing value. Replacement keys require 20 to
 the Python Git browser. Formatted messages use the isolated renderer
 without Wiki or attachment context. Unavailable formatters fall back to
 escaped text. The editor supports up to 32 commit rules and 256 keywords.
-Python imports use keywords for references only. Rails still provides
-automatic fetching, status changes and time logging from commits.
+Python can update status, progress and time from explicitly trusted
+local imports. Host sync stays reference-only. Rails still handles
+automatic fetching on repository page visits.
 For local registration and explicit imports see
 [Repository web services](#repository-web-services).
 
@@ -5598,7 +5599,45 @@ credentials and browser-originated requests are rejected.
   existing Git worker limits. A connected repository or another row with the same URL as a connected
   repository blocks the batch.
   Use the verified host sync and approval flow for those repositories.
-  A successful import records references without updating issues or time.
+  Imports record references only unless the operator has explicitly
+  authorized local commit effects as described below.
 
 All paths accept the optional `.json` suffix. Disable routing to this
 listener to roll back. Existing imported history remains in Redmine.
+
+### Trusted local commit effects
+
+Enable only for repositories where the operator verifies author identity
+and authorizes **every** commit to change in-scope issues. Git author
+fields alone do not establish identity. As in the Rails Changeset model,
+configured rules run outside interactive issue workflow permissions.
+This includes anonymous status updates for unmatched authors. Review
+parent and child project access and the cross-project setting first.
+
+Set `REDMINE_PYTHON_SYS_TRUSTED_PROJECTS` for default sources or
+`REDMINE_PYTHON_SYS_TRUSTED_REPOSITORIES` for individual repository IDs.
+Each optional registry uses the same version 1 owner-only format as the
+source registries. The ID and exact local path must match. Use separate
+approval files. For a new Git default, approve its project and path
+**before** registration. Otherwise it is registered as permanently
+reference-only. Trust never clears an existing reference-only flag,
+including one on another row with the same URL. Do not repurpose a
+former host mirror. Use the same lock directory as Rails.
+
+Run a dedicated service with a writer authorized for `SYS_APPLY` in
+addition to ordinary registration and fetch. Grant the corresponding
+issue, journal, role, activity, time, custom field and queue reads,
+column updates, inserts and sequence usage. Initialize notification
+and webhook queues. No extra grants belong on the Git host workers.
+
+The first matching keyword and tracker rule controls status and progress
+for open issues. WIP limits apply. Time tokens such as `@1h15min` use
+the commit date, project activity and mapped active member with log-time
+permission. The anonymous service account is the time entry author.
+Old history predating registration creates links only. Re-fetching a
+recorded revision does not replay callbacks. Repeated time annotations
+in a single message are separate entries. Unsupported rule structures
+or transaction failures abort the import. Ordinary validation failures
+such as full boards and daily hour limits skip the affected change.
+Remove trust to stop subsequent effects. Previously recorded changes
+remain. Keep plugin callbacks on Rails.

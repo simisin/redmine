@@ -240,7 +240,11 @@ class RepositoryServiceTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"REDMINE_PYTHON_CORE_SQLITE_DB": str(self.path)}, clear=True):
             with self.assertRaises(KeyError):
                 create_app()
-        for operation in (WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH):
+        for scope in ("sys", "push", "application"):
+            with self.assertRaises(ValueError), _snapshot(self.path, anonymous=False, record_token_use=False,
+                                                         operation=WriteOperation.SYS_APPLY, git_worker=scope):
+                self.fail("Commit effects accepted outside the trusted service")
+        for operation in (WriteOperation.SYS_REGISTER, WriteOperation.SYS_FETCH, WriteOperation.SYS_APPLY):
             with self.assertRaises(ValueError), _snapshot(self.path, anonymous=False, record_token_use=False, operation=operation):
                 self.fail("Service operation accepted by REST")
             with self.assertRaises(sqlite3.DatabaseError), self.app.transaction(self.key, operation) as db:

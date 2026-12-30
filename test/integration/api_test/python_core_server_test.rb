@@ -1619,6 +1619,64 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     project&.destroy!
   end
 
+  test 'direct commit effects match Rails issue rules and time attribution' do
+    skip 'Requires trusted import roles' unless ENV['REDMINE_SERVER_TEST_EFFECTS_READER'] &&
+      ENV['REDMINE_SERVER_TEST_EFFECTS_WRITER']
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking repository], :tracker_ids => [1])
+    user = User.generate!(:login => 'Fixture')
+    role = Role.generate!(:permissions => [:view_issues, :log_time])
+    User.add_to_project(user, project, role)
+    issues = Array.new(2) {Issue.generate!(:project => project, :tracker_id => 1, :status_id => 1, :done_ratio => 0)}
+    duplicates = issues.map do |issue|
+      duplicate = Issue.generate!(:project => project, :tracker_id => 1, :status_id => 1)
+      IssueRelation.create!(:issue_from => duplicate, :issue_to => issue, :relation_type => 'duplicates')
+      duplicate
+    end
+    key = SecureRandom.hex(20)
+    rules = [{'keywords' => 'fixes, closes', 'status_id' => '5', 'done_ratio' => '90', 'if_tracker_id' => '1'}]
+    with_settings :sys_api_enabled => '1', :sys_api_key => key, :rest_api_enabled => '0', :default_language => 'en',
+                  :notified_events => [], :webhooks_enabled => '0', :commit_logtime_enabled => '1',
+                  :commit_logtime_activity_id => '9', :issue_done_ratio => 'issue_field',
+                  :close_duplicate_issues => '1', :commit_update_keywords => rules do
+      Dir.mktmpdir('effects-') do |directory|
+        root = File.join(directory, 'mirrors')
+        Dir.mkdir(root, 0o700)
+        Dir.mkdir(File.join(directory, 'locks'), 0o700)
+        mirror = File.join(root, 'sample.git')
+        fixture_git(directory, 'init', '--bare', '--initial-branch=main', mirror)
+        repo = Repository::Git.create!(:project => project, :identifier => 'sample', :url => mirror)
+        repo.update_columns(:root_url => mirror, :created_on => 1.day.ago)
+        tree = fixture_git(mirror, 'mktree')
+        head = fixture_git(mirror, 'commit-tree', tree, '-m', "Fixes ##{issues.first.id} @1h15min")
+        fixture_git(mirror, 'update-ref', 'refs/heads/main', head)
+        File.write(File.join(directory, 'registry'), JSON.generate(:version => 1, :repositories => {repo.id => mirror}),
+                   :perm => 0o600)
+        data = [directory, project.id, key]
+        assert_equal [200, 200], native([], {}, :method => 'EFFECTS', :payload => data)
+        change = repo.changesets.sole
+        assert_equal [head, user.id, [issues.first.id]], [change.scmid, change.user_id, change.issue_ids]
+        Changeset.create!(:repository => repo, :revision => 'b' * 40, :scmid => 'b' * 40,
+                          :committed_on => change.committed_on, :committer => change.committer,
+                          :comments => "Fixes ##{issues.last.id} @1h15min")
+        assert_equal [5, 5], duplicates.map {|item| item.reload.status_id}
+        actual, expected = issues.zip([head, 'b' * 40]).map do |issue, sha|
+          issue.reload
+          entry = issue.time_entries.sole
+          journal = issue.journals.where.not(:notes => [nil, '']).sole
+          assert_equal [5, 90, 1.25, user.id], [issue.status_id, issue.done_ratio, entry.hours, journal.user_id]
+          assert_not_nil issue.closed_on
+          [entry.user_id, entry.author_id, entry.activity_id, entry.spent_on, entry.comments.sub(sha, 'SHA'),
+           journal.notes.sub(sha, 'SHA'), journal.details.map {|d| [d.prop_key, d.old_value, d.value]}.sort]
+        end
+        assert_equal expected, actual
+      end
+    end
+  ensure
+    project&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'direct repository service registers and imports a local Git repository' do
     project = Project.generate!(:enabled_module_names => ['repository'])
     key = SecureRandom.hex(20)
@@ -6993,6 +7051,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       settings['REDMINE_PYTHON_CORE_DB_USER'] = ENV.fetch('REDMINE_SERVER_TEST_INCOMING_READER')
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_INCOMING_WRITER')
     end
+    if method == 'EFFECTS'
+      settings['REDMINE_PYTHON_CORE_DB_USER'] = ENV.fetch('REDMINE_SERVER_TEST_EFFECTS_READER')
+      settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_EFFECTS_WRITER')
+    end
     if method == 'SYS'
       settings['REDMINE_PYTHON_CORE_DB_USER'] = ENV.fetch('REDMINE_SERVER_TEST_SYS_READER')
       settings['REDMINE_PYTHON_CORE_DB_WRITER'] = ENV.fetch('REDMINE_SERVER_TEST_SYS_WRITER')
@@ -7035,18 +7097,25 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   results.append((await client.post("/mail_handler", data=data)).status_code)
                   print(json.dumps(results))
               return
-          if method == "SYS":
+          if method in ("SYS", "EFFECTS"):
               import os
               from pathlib import Path
               sys.path.insert(0, str(Path(sys.argv[1]).parent))
               from python_core_server import configured_database
               from python_core_sys import RepositoryService, worker
-              directory, pid, identifier, key = payload
+              directory, pid, *target, key = payload
               base = Path(directory)
               root = worker.MirrorRoot(base / "mirrors", worker_uid=os.geteuid() + 1)
-              service = RepositoryService(configured_database(), "sys.example", root, base / "registry", base / "locks")
+              registry = base / "registry"
+              options = {"repositories": registry, "trusted_repositories": registry} if method == "EFFECTS" else {}
+              service = RepositoryService(configured_database(), "sys.example", root, registry, base / "locks", **options)
               async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service), base_url="https://sys.example",
                                            headers={"X-Redmine-Sys-API-Key": key}) as client:
+                  if method == "EFFECTS":
+                      results = [(await client.post("/sys/fetch_changesets", data={"id": pid})).status_code for _ in range(2)]
+                      print(json.dumps(results))
+                      return
+                  identifier, = target
                   url = f"/sys/projects/{pid}/repository.json"
                   data = {"vendor": "Git", "repository": {"url": str(base / "mirrors/sample.git")}}
                   results = [(await client.post(url, json=data)).status_code for _ in range(2)]

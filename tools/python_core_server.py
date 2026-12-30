@@ -215,6 +215,7 @@ GIT_APPROVAL_OPERATIONS = frozenset({"QUEUE_GIT_APPLICATION", "REOPEN_GIT_APPLIC
 GIT_IMPORT_OPERATIONS = frozenset({"UPDATE_GIT_APPLICATION", "IMPORT_GIT_APPLICATION"})
 GIT_WORKERS = {
     "sys": frozenset({"SYS_REGISTER", "SYS_FETCH"}),
+    "sys_apply": frozenset({"SYS_APPLY"}),
     "refresh": GIT_REFRESH_OPERATIONS, "push": GIT_PUSH_OPERATIONS, "audit": GIT_AUDIT_OPERATIONS,
     "approval": GIT_APPROVAL_OPERATIONS, "application": GIT_IMPORT_OPERATIONS,
 }
@@ -251,7 +252,7 @@ class Writer(Reader):
         super().__init__(connection, engine, token_use and not browser)
         self.browser = browser
         self.savepoint = {"DELETE_PROJECT": "project_removal", "RUN_ISSUE_IMPORT": "issue_row"}.get(operation.name)
-        if operation.name in ("IMPORT_GIT_PUSH", "RECOVER_GIT_PUSH", "SYS_FETCH"):
+        if operation.name in ("IMPORT_GIT_PUSH", "RECOVER_GIT_PUSH", "SYS_FETCH", "SYS_APPLY"):
             # Match the bounded SQLite batch budget without extending the per-statement limits.
             self.deadline = time.monotonic() + 30
         self.permissions = operation.value
