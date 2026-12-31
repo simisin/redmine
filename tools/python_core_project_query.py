@@ -2,7 +2,6 @@
 """ProjectQuery selection, saved definitions and visible directory rows."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
 import re
 from urllib.parse import parse_qsl
 
@@ -11,13 +10,13 @@ from python_core_issue_columns import _preferences
 from python_core_issues import _list_sizes, _marks
 from python_core_membership_writes import bounded_rows
 from python_core_projects import (
-    ALL_PROJECTS, SELECT, SORT_COLUMNS, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_visibility,
+    ALL_PROJECTS, PROJECT_FIELD, PROJECT_FIELDS, SELECT, SORT_COLUMNS,
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_visibility,
 )
 from python_core_queries import custom_condition, saved_filters, saved_query, saved_sort
-from python_core_ranges import range_condition, short_filter
+from python_core_ranges import QueryDates, range_condition, short_filter
 from python_core_search import _bookmarks
 from python_core_text import text_expression, text_match
-from python_core_time_policy import local_day
 from python_core_user_preferences import stored_option
 from python_core_wiki_render import MAX_OUTPUT
 from python_core_writes import identifier
@@ -28,7 +27,7 @@ COLUMNS = {
     "created_on": "Created", "updated_on": "Updated", "last_activity_date": "Last activity",
 }
 DEFAULT_COLUMNS = ["name", "identifier", "short_description"]
-FIELDS = {"id", "status", "is_public", "parent_id", "name", "description", "created_on", "updated_on"}
+FIELDS = PROJECT_FIELDS | {"id", "status", "is_public"}
 PARAMS = {"name_match", "jump", "page", "per_page", "sort", "query_id", "without_default", "set_filter", "display_type", "group_by"}
 MULTI = re.compile(r"(?:v|op)\[([a-z_0-9]+)\](?:\[\])?")
 
@@ -208,13 +207,59 @@ class Directory:
     saved: object
 
 
-def directory(db, caller, params, fmt, settings, *, admin=False):
+def _fields(db):
+    return {f'cf_{row["id"]}': row for row in bounded_rows(db, """
+        SELECT id,name,field_format,is_filter FROM custom_fields
+        WHERE type='ProjectCustomField' AND visible=TRUE ORDER BY position,id""", (), MAX_ROWS)}
+
+
+def _memberships(db, caller):
+    return {row[0] for row in bounded_rows(db, "SELECT project_id FROM members WHERE user_id=?", (caller.uid,))}
+
+
+def api_conditions(db, caller, query, language):
+    """Evaluate explicit project searches without consulting browser defaults."""
+    order = query.order
+    if query.query_id is None:
+        filters = dict(query.expressions)
+    else:
+        saved = saved_query(db, "ProjectQuery", query.query_id, None, caller, {})
+        filters = saved_filters(saved["filters"])
+        group = saved["group_by"] or ""
+        if group not in ("", "is_public"):
+            raise ValueError("Unsupported saved project group")
+        if order is None:
+            order = _order(saved_sort(saved["sort_criteria"], ""), group, False)
+        elif group:
+            order = "p.is_public," + order
+    dynamic = {key for key in filters if PROJECT_FIELD.fullmatch(key)}
+    fields = _fields(db) if dynamic else {}
+    if len(dynamic) > 16 or filters.keys() - (FIELDS | fields.keys()):
+        if query.query_id is not None:
+            raise ValueError("Unsupported saved project filters")
+        raise InvalidProjectQuery
+    scopes = filters.keys() & {"id", "parent_id"}
+    mine = _memberships(db, caller) if caller and scopes else set()
+    bookmarks = _bookmarks(db, caller) if caller and scopes else ()
+    dates = QueryDates(db, caller.uid if caller else None, language)
+    args = []
+    try:
+        clauses = [_condition(key, expr, args, dates, fields, mine, bookmarks, ("1", "5"))
+                   for key, expr in filters.items()]
+    except (ValueError, OverflowError, InvalidProjectQuery) as error:
+        if query.query_id is not None:
+            raise ValueError("Unsupported saved project comparison") from error
+        raise InvalidProjectQuery from error
+    if len(args) > MAX_VALUES:
+        raise InvalidProjectQuery
+    return clauses, args, order
+
+
+def directory(db, caller, params, fmt, settings, language, *, admin=False):
     if admin and (not caller.admin or fmt):
         raise ProjectUnavailable
     queries, saved = _queries(db, caller, params, settings, admin)
-    fields = {f'cf_{row["id"]}': row for row in bounded_rows(db, """
-        SELECT id,name,field_format,is_filter FROM custom_fields
-        WHERE type='ProjectCustomField' AND visible=TRUE ORDER BY position,id""", (), MAX_ROWS)}
+    fields = _fields(db)
     available, selected = _columns(settings, params, saved, fields)
     display = settings.get("project_list_display_type", "board")
     if saved:
@@ -226,14 +271,14 @@ def directory(db, caller, params, fmt, settings, *, admin=False):
     sort = params.get("sort", saved_sort(saved["sort_criteria"], "") if saved else "")
     if display not in ("list", "board") or group not in ("", "is_public"):
         raise InvalidProjectQuery
-    mine = {row[0] for row in bounded_rows(db, "SELECT project_id FROM members WHERE user_id=?", (caller.uid,))}
+    mine = _memberships(db, caller)
     bookmarks = set(_bookmarks(db, caller))
     parent, parent_args = project_visibility("parent", caller)
     visible, bindings = project_visibility("p", caller)
     args = [*parent_args, *bindings]
     statuses = ("1", "5", "9", "10") if admin else ("1", "5")
     conditions = [visible] if admin else [visible, "p.status IN (1,5)"]
-    today = local_day(db, caller.uid, datetime.now(UTC))
+    today = QueryDates(db, caller.uid, language)
     try:
         for key, expr in _filters(params, saved, fields, admin).items():
             conditions.append(_condition(key, expr, args, today, fields, mine, bookmarks, statuses))

@@ -48,12 +48,12 @@ def _actions(row, caller, snapshot, enabled, session):
     return "".join(parts)
 
 
-def _index(db, caller, query, enabled, session):
+def _index(db, caller, query, enabled, session, language):
     params = parameters(query, False)
     if "jump" in params:
         raise InvalidProjectQuery
     settings = dict(db.execute("SELECT name,value FROM settings WHERE name='project_list_defaults'"))
-    result = directory(db, caller, params, None, settings, admin=True)
+    result = directory(db, caller, params, None, settings, language, admin=True)
     title = result.saved["name"] if result.saved else "Manage projects"
     parts = [_start(title, STYLE), session.workspace_nav() if session else "",
              f'<header><h1>{escape(title)}</h1><span class="count">{result.total} projects</span>']
@@ -114,7 +114,7 @@ def project_management(path, credential, route, method, query, language, headers
     with editor_snapshot(path, credential, session, operation) as (db, caller):
         if caller.admin:
             if not action:
-                return _index(db, caller, query, enabled, session)
+                return _index(db, caller, query, enabled, session, language)
             project = project_row(db, route["key"], caller)
             pid = project["id"]
             url = base(project) if session and action in ("close", "reopen") else INDEX + "?set_filter=1&f%5B%5D="

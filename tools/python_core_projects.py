@@ -27,7 +27,10 @@ SORT_COLUMNS = {
     "homepage": "homepage", "identifier": "identifier", "is_public": "is_public",
     "created_on": "created_on", "updated_on": "updated_on",
 }
-INDEX_PARAMETERS = {"page", "offset", "limit", "sort", "nometa", "status", "include", "id", "is_public"}
+PROJECT_FIELDS = {"name", "description", "parent_id", "created_on", "updated_on"}
+INDEX_PARAMETERS = PROJECT_FIELDS | {"page", "offset", "limit", "sort", "nometa", "status", "include", "id",
+                                     "is_public", "query_id"}
+PROJECT_FIELD = re.compile(r"cf_[1-9][0-9]{0,17}")
 ALL_PROJECTS = """
     SELECT p.id, p.name, p.identifier, p.description, p.homepage, p.status, p.is_public,
            p.inherit_members, p.created_on, p.updated_on, p.default_version_id,
@@ -105,18 +108,26 @@ class ProjectQuery:
     limit: int
     nometa: bool
     statuses: tuple[int, ...]
-    order: str
+    order: str | None
     filters: tuple[tuple[str, str, tuple[int, ...]], ...]
+    expressions: tuple[tuple[str, str], ...]
+    query_id: str | None
 
     @classmethod
     def parse(cls, route: re.Match[str], query: bytes, nometa: bool) -> ProjectQuery:
         key, fmt = route.groups()
-        params = query_parameters(query, INDEX_PARAMETERS if key is None else {"include"})
+        params = query_parameters(query, INDEX_PARAMETERS if key is None else {"include"},
+                                  extra=PROJECT_FIELD if key is None else None, max_fields=len(INDEX_PARAMETERS) + 16)
+        expressions = tuple((k, v) for k, v in params.items() if k in PROJECT_FIELDS or PROJECT_FIELD.fullmatch(k))
+        if sum(k.startswith("cf_") for k, _ in expressions) > 16 or any(not value for _, value in expressions):
+            raise InvalidProjectQuery
+        if "query_id" in params and (expressions or params.keys() & {"status", "id", "is_public"}):
+            raise InvalidProjectQuery
         includes = frozenset(v.strip() for v in params.get("include", "").split(",") if v.strip())
         if includes - PROJECT_ASSOCIATIONS.keys():
             raise InvalidProjectQuery
         # Redmine's list filter treats '*' as a literal. Multiple values use '|'.
-        status = params.get("status", "1")
+        status = params.get("status", "1|5" if "query_id" in params else "1")
         if not re.fullmatch(r"[!=]?(?:[15]|\*)(?:\|(?:[15]|\*))*", status):
             raise InvalidProjectQuery
         values = status.lstrip("!=").split("|")
@@ -132,7 +143,8 @@ class ProjectQuery:
                 filters.append((name, "NOT IN" if raw.startswith("!") else "IN", tuple(map(int, parts))))
         offset, limit = pagination(params)
         return cls(key, fmt, includes, offset, limit, nometa or bool(params.get("nometa", "").strip()),
-                   statuses, _order(params.get("sort", "")), tuple(filters))
+                   statuses, _order(params["sort"]) if "sort" in params else None, tuple(filters),
+                   expressions, params.get("query_id"))
 
 
 def project_visibility(alias: str, caller: Caller | None, permission: str | None = "view_project") -> tuple[str, tuple[int, ...]]:
@@ -191,7 +203,7 @@ def require_visible(db: sqlite3.Connection, row: sqlite3.Row, caller: Caller | N
             raise ProjectUnavailable
 
 
-def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) -> tuple[list[sqlite3.Row], dict]:
+def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None, language: bytes) -> tuple[list[sqlite3.Row], dict]:
     if query.key is not None:
         return [visible_project(db, query.key, caller)], {}
 
@@ -203,13 +215,24 @@ def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) 
         marks = ",".join("?" for _ in values)
         where += f" AND p.{name} {operator} ({marks})"
         args += tuple(map(bool, values)) if name == "is_public" else values
+    order = query.order
+    if query.expressions or query.query_id is not None:
+        from python_core_project_query import api_conditions
+
+        conditions, bindings, order = api_conditions(db, caller, query, language)
+        for clause in conditions:
+            where += f" AND ({clause})"
+        args += tuple(bindings)
+    # Parent filters must use the same visibility join for counts and rows.
+    parent, parent_args = project_visibility("parent", caller)
+    source = SELECT.format(parent_visible=parent) + where
+    args = (*parent_args, *args)
     metadata = {}
     if not query.nometa:
-        total = db.execute("SELECT count(*) FROM projects p" + where, args).fetchone()[0]
+        total = db.execute(f"SELECT count(*) FROM ({source}) matching_projects", args).fetchone()[0]
         metadata = {"total_count": total, "offset": query.offset, "limit": query.limit}
-    parent, parent_args = project_visibility("parent", caller)
-    rows = db.execute(SELECT.format(parent_visible=parent) + where + " ORDER BY " + query.order + " LIMIT ? OFFSET ?",
-                      (*parent_args, *args, query.limit, query.offset)).fetchall()
+    rows = db.execute(source + " ORDER BY " + (order or "p.lft ASC") + " LIMIT ? OFFSET ?",
+                      (*args, query.limit, query.offset)).fetchall()
     return rows, metadata
 
 
@@ -575,10 +598,6 @@ def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: froze
             items[pid][name].append({"id": _id(identifier), "name": _text(label, required=True)})
 
 
-def _projects(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None = None) -> bytes:
-    return render_projects(db, query, caller, *_select(db, query, caller))
-
-
 def render_projects(db, query, caller, rows, metadata) -> bytes:
     if not rows:
         return document("projects", [], query.format_name, **metadata)
@@ -630,6 +649,7 @@ def resource_snapshot(path: Path, credential: tuple[bytes, bytes] | None) -> Ite
         yield db, None
 
 
-def read_projects(path: Path, query: ProjectQuery, credential: tuple[bytes, bytes] | None = None) -> bytes:
+def read_projects(path: Path, query: ProjectQuery, credential: tuple[bytes, bytes] | None = None,
+                  language: bytes = b"") -> bytes:
     with resource_snapshot(path, credential) as (db, caller):
-        return _projects(db, query, caller)
+        return render_projects(db, query, caller, *_select(db, query, caller, language))

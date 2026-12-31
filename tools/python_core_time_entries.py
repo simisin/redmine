@@ -6,7 +6,6 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
@@ -20,7 +19,7 @@ from python_core_projects import (
     resource_snapshot, timestamp,
 )
 from python_core_queries import ISSUE_TIME_FILTERS, TIME_CUSTOM_FIELD, saved_filters, saved_query, saved_sort
-from python_core_ranges import range_condition, short_filter
+from python_core_ranges import QueryDates, range_condition, short_filter
 from python_core_text import text_expression, text_match
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -119,7 +118,7 @@ def _membership(field: str, op: str, values: list[str], args: list) -> str:
     return ("NOT " if op.startswith("!") else "") + f"EXISTS (SELECT 1 FROM {source} WHERE {predicate})"
 
 
-def _condition(field: str, op: str, values: list[str], args: list, uid: int | None,
+def _condition(field: str, op: str, values: list[str], args: list, dates: QueryDates,
                visibility=("FALSE", ())) -> str:
     if field == "project.status":
         if op not in ("=", "!") or not values or set(values) - {"1", "5"}:
@@ -140,7 +139,7 @@ def _condition(field: str, op: str, values: list[str], args: list, uid: int | No
         return text_match("t.comments", op, values, args)
     if field in ("spent_on", "hours"):
         kind = "date_past" if field == "spent_on" else "hour"
-        return range_condition(kind, "t." + field, op, values, args, date.today())
+        return range_condition(kind, "t." + field, op, values, args, dates)
     if field == "issue_id" and op == "~":
         if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,17}", values[0]):
             raise ValueError("Invalid issue subtree")
@@ -154,7 +153,7 @@ def _condition(field: str, op: str, values: list[str], args: list, uid: int | No
     ids = []
     for value in values:
         if field in ("user_id", "author_id") and value == "me":
-            ids.append(uid or 0)
+            ids.append(dates.uid or 0)
         elif re.fullmatch(r"[1-9][0-9]{0,17}", value):
             ids.append(int(value))
         else:
@@ -172,7 +171,7 @@ def _condition(field: str, op: str, values: list[str], args: list, uid: int | No
     return f"{column} IN ({marks})"
 
 
-def _apply_filters(db, filters, project_id, clauses, args, access, time_only):
+def _apply_filters(db, filters, project_id, clauses, args, access, time_only, dates):
     visibility = ("FALSE", ())
     dynamic = {key: filters.pop(key) for key in custom.names(filters)}
     if "project.status" in filters and not custom.project_status_available(db, project_id):
@@ -188,18 +187,19 @@ def _apply_filters(db, filters, project_id, clauses, args, access, time_only):
         clauses.extend(("t.project_id=i.project_id", visibility[0]))
         args.extend(visibility[1])
     if dynamic:
-        custom.apply(db, access, custom.available(db, access, project_id, dynamic), dynamic, clauses, args)
+        custom.apply(db, access, custom.available(db, access, project_id, dynamic), dynamic, clauses, args, today=dates)
     for field, expression in filters.items():
-        clauses.append(_condition(field, *expression, args, access.uid, visibility))
+        clauses.append(_condition(field, *expression, args, dates, visibility))
 
 
-def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access, time_only) -> str:
+def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access, time_only, language) -> str:
+    dates = QueryDates(db, access.uid, language)
     projects = {}
     if "query_id" in params:
         row = saved_query(db, "TimeEntryQuery", params["query_id"], project_id, access.caller, access.roles)
         filters = saved_filters(row["filters"], time_entries=True)
         projects = project_filters.extract(filters, row["project_id"])
-        _apply_filters(db, filters, row["project_id"], clauses, args, access, time_only)
+        _apply_filters(db, filters, row["project_id"], clauses, args, access, time_only, dates)
         group = _text(row["group_by"]) or None
         try:
             order = _order(saved_sort(row["sort_criteria"], DEFAULT_SORT), group, settings)
@@ -216,7 +216,7 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
                 values = [params[key] for key in ("from", "to") if key in params]
                 op = "><" if len(values) == 2 else (">=" if "from" in params else "<=")
                 filters["spent_on"] = (op, values)
-            _apply_filters(db, filters, project_id, clauses, args, access, time_only)
+            _apply_filters(db, filters, project_id, clauses, args, access, time_only, dates)
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
     scope, owners = project_filters.conditions(db, access, project_id, params, settings, projects)
@@ -276,9 +276,11 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
             raise LoginRequired
         if "nometa" in params:
             raise InvalidProjectQuery
-        for field in ("issue_id", "from", "to", "project.status", *ISSUE_TIME_FILTERS):
+        for field in ("issue_id", "from", "to", "spent_on", "project.status", *ISSUE_TIME_FILTERS):
             if params.get(field) == "":
                 del params[field]
+        if "spent_on" in params and ("from" in params or "to" in params):
+            raise InvalidProjectQuery
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
@@ -307,7 +309,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         else:
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access, time_entries=True)
-            order = _apply_list_query(db, project_id, params, settings, clauses, args, access, time_only)
+            order = _apply_list_query(db, project_id, params, settings, clauses, args, access, time_only, language)
         predicate = " WHERE " + " AND ".join(clauses)
         if report:
             return report(db, access, project_id, params, settings, predicate, args)

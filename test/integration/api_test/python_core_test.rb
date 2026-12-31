@@ -9617,6 +9617,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     query&.destroy!
   end
 
+  test 'native weekly project and spent time searches match Rails' do
+    User.current = User.find(1)
+    token = Token.create!(:user => User.current, :action => 'api')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    entry = TimeEntry.generate!(:project => project, :user => User.current, :hours => 1.5, :spent_on => User.current.today - 10)
+    project.update_columns(:created_on => 10.days.ago, :updated_on => Time.current)
+    period = {:operator => 'l2w', :values => ['']}
+    projects = ProjectQuery.generate!(
+      :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {'created_on' => period, 'id' => {:operator => '=', :values => [project.id.to_s]}}
+    )
+    times = TimeEntryQuery.generate!(:visibility => Query::VISIBILITY_PUBLIC, :filters => {'spent_on' => period})
+    assert_equal [project.id], projects.results_scope.map(&:id)
+    User.current = nil
+    paths = [
+      "/projects.json?query_id=#{projects.id}", "/projects.xml?updated_on=w&id=#{project.id}",
+      "/projects.json?created_on=l2w&id=#{project.id}", "/projects/#{project.id}/time_entries.json?spent_on=l2w",
+      "/projects/#{project.id}/time_entries.xml?query_id=#{times.id}"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    times&.destroy!
+    projects&.destroy!
+    entry&.destroy!
+    project&.reload&.destroy!
+    token&.destroy!
+  end
+
   test 'native time entry date shortcuts and user order match Rails' do
     paths = %w[
       /time_entries.json?from=2007-03-23 /time_entries.xml?to=2007-03-23
@@ -10549,7 +10578,6 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_gantt
       import python_core_my_blocks
       import python_core_ranges
-      import python_core_time_entries
       import python_core_time_menu
       import python_core_time_new
       import python_core_time_report
@@ -10565,11 +10593,6 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           @classmethod
           def now(cls, tz=None):
               return datetime.fromtimestamp(rails_time, tz)
-
-      class QueryDate(python_core_time_entries.date):
-          @classmethod
-          def today(cls):
-              return cls.fromtimestamp(rails_time)
 
       # Rails freezes time before loading fixtures. Share that instant with
       # form defaults, calendars and query filters even if CI crosses midnight.
@@ -10590,7 +10613,6 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_gantt.datetime = QueryClock
       python_core_my_blocks.datetime = QueryClock
       python_core_ranges.datetime = QueryClock
-      python_core_time_entries.date = QueryDate
       python_core_time_menu.datetime = QueryClock
       python_core_time_new.datetime = QueryClock
       python_core_time_report.datetime = QueryClock

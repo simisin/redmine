@@ -1795,6 +1795,10 @@ wait "$core_pid"
 
 The project index defaults to active projects visible to the caller in tree order. Filter by numeric IDs with `id=1%7C5` or exclude IDs with `id=!1%7C5`. Use `is_public=0` for private projects or `is_public=1` for public projects. For example, `/projects.json?status=1%7C5&limit=10&page=2` returns the second page of active and closed projects. Use `status=5` for closed projects. Redmine treats `status=*` as a literal and returns an empty list. The default page size is 25 and the maximum is 100. An explicit `offset` takes precedence over `page`. Use `nometa=1` or the `X-Redmine-Nometa` header to omit pagination metadata. The `sort` parameter accepts up to three comma-separated fields with optional `:asc` or `:desc` suffixes. Supported fields are `name`, `status`, `short_description`, `homepage`, `identifier`, `is_public`, `created_on` and `updated_on`.
 
+The REST project list also accepts `name`, `description`, `parent_id`, `created_on`, `updated_on` and up to 16 visible filterable project fields such as `cf_12`. For example, `/projects.json?created_on=lw&name=~Release` finds active projects created last week with Release in their name. Parent comparisons use only parents visible to the caller, including when computing totals.
+
+Use `/projects.xml?query_id=12` to run an accessible global `ProjectQuery`. The API checks access on every request and ignores browser default searches. Saved filters can include closed projects. A missing or wrong-type ID returns 404. Combining a saved ID with direct filters returns 400. Sorting, includes and pagination remain available.
+
 Both project routes accept a comma-separated `include` list of `trackers`, `issue_categories`, `time_entry_activities`, `enabled_modules` and `issue_custom_fields`. Python resolves the caller's roles, visible project fields and enabled modules for each project in the same snapshot. Detail responses include the default assignee and version when configured. A default version must belong to a visible project and be shared with the requested project if owned elsewhere. Unsupported tracker permission settings or unresolved default versions return 503. Timestamps without a time zone are interpreted as UTC.
 
 Public project memberships follow the built-in `view_members` read permission for active and closed projects. Lists include locked accounts and groups in membership ID order. Use `offset` or `page` with `limit` (25 by default, up to 100). Suppress pagination metadata with `nometa=1` or `X-Redmine-Nometa`. Group labels use the bundled translations and membership responses vary by `Accept-Language`. Each page preserves separate direct and inherited grants, up to 2,048 assignments.
@@ -1839,7 +1843,9 @@ Use `/time_entries?issue.fixed_version_id=9` to see work on visible issues in a 
 
 These filters require current access to both the time entry and its linked issue, including for exclusions and missing values. The project must match. A parent or subtree lookup also requires access to that parent or root. Use `issue.parent_id=*` for a visible parent or `issue.parent_id=!*` for no visible parent. This is stricter than Rails when the viewer can read time but cannot read the issue. Entries without an issue remain available on unfiltered time lists.
 
-Filter by `spent_on`, `hours` and `comments` with the date, duration and text operators below. For example, `/projects/1/time_entries.xml?hours=%3E%3D1:30` returns entries of at least 90 minutes. Use `from` and `to` for inclusive spent date bounds, such as `/time_entries.json?from=2026-01-01&to=2026-01-31`. Sort by up to three keys from `project`, `spent_on`, `created_on`, `activity`, `user`, `author` and `hours`. Both user and author sorting follow the joined user and the site name format, matching Redmine. The default order is descending spent date, descending creation time and ascending ID. Returned hours are rounded to two decimal places. Keep time reports and writes on Rails.
+Filter by `spent_on`, `hours` and `comments` with the date, duration and text operators below. For example, `/projects/1/time_entries.xml?hours=%3E%3D1:30` returns entries of at least 90 minutes. Use `from` and `to` for inclusive spent date bounds, such as `/time_entries.json?from=2026-01-01&to=2026-01-31`. Sort by up to three keys from `project`, `spent_on`, `created_on`, `activity`, `user`, `author` and `hours`. Both user and author sorting follow the joined user and the site name format, matching Redmine. The default order is descending spent date, descending creation time and ascending ID. Returned hours are rounded to two decimal places. Reports and writes require their respective opt-in modes.
+
+For spent dates and project creation or update dates, use `w` for this week, `lw` for last week or `l2w` for the two complete weeks before this one. Eligible custom dates also accept `nw` for next week. Relative dates use the viewer's time zone or server local time when unset. Weeks follow the effective language, including any enforced site language, independently of the calendar display preference. On REST requests, `from` and `to` take precedence over `spent_on`.
 
 Use `/queries.json` or `/queries.xml` to list public saved issue queries by name. Set `type=TimeEntryQuery` to list saved time entry queries. The list includes global queries and queries from public projects where the anonymous viewer has access to the relevant module. Pagination and metadata suppression work as on issue lists.
 
@@ -2316,7 +2322,8 @@ restart the standalone Python service. The default is `off`.
 Open **Projects** from **My account** or **My page**. Filter by name,
 membership or bookmarks, open saved project queries, switch between
 board and list views, or export CSV or Atom. Select a project for its
-overview and activity. The overview links to enabled issue, schedule,
+overview and activity. Both project directories let you enter dates or
+choose relative periods for creation and update dates. The overview links to enabled issue, schedule,
 agile and time pages when project access allows them.
 
 Use **New project** or **New subproject** to review the parent, visibility,
@@ -3775,6 +3782,8 @@ Use repeated `c[]` fields to select ordered columns or `c[]=all_inline` to show 
 Enable `REDMINE_PYTHON_CORE_QUERY_MODE` for the saved time query menu. Also enable `REDMINE_PYTHON_CORE_QUERY_WRITE_MODE` for the same credential to manage queries. Entry write mode is independent. Select **Save query** or open `/queries/new?type=TimeEntryQuery` with an optional project prefix. Submit URL-encoded forms with `type=TimeEntryQuery` to the corresponding queries collection. Edit at `/queries/{id}/edit`. Save or confirm deletion at `/queries/{id}` with the current revision. A stale revision returns 409.
 
 On global queries and projects with children, use `project.status=1` for active projects and `project.status=5` for closed projects. A leading `!` excludes a status. This filter cannot include archived projects.
+
+In the spent time list, report and query editor, choose a relative period or enter a date in the spent date field. Clear the separate From and To bounds before using this field. A saved relative period is recalculated each time you open the query. The week column in reports still uses ISO weeks.
 
 The spent time list, report and query editor show filterable custom fields. The same conditions apply to JSON, XML, Atom and CSV. Use `cf_12` for time entries, `issue.cf_13` for linked issues, `project.cf_14` for projects and `user.cf_15` for workers. Replace the example IDs with field IDs from the current installation. For example, `/time_entries.json?cf_12=%3E%3D5&issue.cf_13=~review` selects entries with at least five units and a matching issue field.
 

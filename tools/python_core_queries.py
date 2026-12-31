@@ -12,7 +12,7 @@ from python_core_auth import Caller
 from python_core_issue_links import HISTORY, RELATION_LABELS, validate_history
 import python_core_project_filters as project_filters
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination
-from python_core_ranges import IssueDates, RANGE_FIELDS, range_condition, short_filter
+from python_core_ranges import QueryDates, RANGE_FIELDS, range_condition, short_filter
 from python_core_search_filters import searchable
 from python_core_text import JOURNAL_USERS, MATCH, TEXT_FIELDS, issue_text, text_expression, text_match
 from python_tracker_xml_route import _text
@@ -338,7 +338,7 @@ def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int |
                      clauses: list, args: list, *, language: bytes, projects=None) -> None:
     from python_core_time_filters import issue_references
 
-    today = IssueDates(db, access.uid, language)
+    today = QueryDates(db, access.uid, language)
     linked = issue_references(db, access, project_id, conditions, clauses, args, today)
     for name, expression in conditions.items():
         if name in linked:

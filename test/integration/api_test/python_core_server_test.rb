@@ -794,6 +794,21 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser weekly filters select recent projects and spent time' do
+    with_project_browser('TIME_MODE' => 'read') do |user, project|
+      recent = TimeEntry.generate!(:project => project, :user => user, :spent_on => user.today - 10)
+      TimeEntry.generate!(:project => project, :user => user, :spent_on => user.today)
+      project.update_columns(:created_on => 10.days.ago)
+      assert_includes browse('/projects.csv?created_on=l2w&encoding=UTF-8', :raw => true), project.name
+      assert_not_includes browse('/projects.csv?created_on=w&encoding=UTF-8', :raw => true), project.name
+      path = "/projects/#{project.id}/time_entries"
+      listing = browse("#{path}?spent_on=l2w")
+      assert_equal ["time-entry-#{recent.id}"], listing.css('tr.time-entry').pluck('id')
+      assert_equal 'l2w', listing.at_css('input[name=spent_on]')['value']
+      assert_equal 1, browse("#{path}.atom?spent_on=w").css('entry').size
+    end
+  end
+
   test 'direct browser time queries retain their type and filter lists, reports and exports' do
     with_time_browser do |user, project|
       @browser_queries = true

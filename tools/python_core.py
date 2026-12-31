@@ -2132,7 +2132,7 @@ class PythonCore:
                     if project:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
-                        body = await asyncio.to_thread(read_projects, self.database, query, credential)
+                        body = await asyncio.to_thread(read_projects, self.database, query, credential, language)
                     elif fields:
                         extension = fields["format"]
                         body = await asyncio.to_thread(read_custom_fields, self.database, extension, credential, language)
@@ -2254,7 +2254,7 @@ class PythonCore:
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
         cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
-        if linked or time_entry or membership or category or (role and role["id"]):
+        if linked or time_entry or membership or category or (role and role["id"]) or (project and not project["key"]):
             cache_headers += ((b"vary", b"Accept-Language"),)
         if any(
             validator.strip() in (b"*", tag, b"W/" + tag)
