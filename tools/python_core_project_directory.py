@@ -94,7 +94,7 @@ def _filters(result, params, *, admin=False):
         for item in value if isinstance(value, list) else [value]:
             parts.append(_hidden(key, item))
     fields = set(params.get("f[]", []))
-    if admin and not fields:
+    if not fields and (admin or "f[]" in params):
         parts.append(_hidden("f[]", ""))
     if "name" not in fields:
         value = escape(params.get("name", ""))
@@ -103,7 +103,7 @@ def _filters(result, params, *, admin=False):
     for name, title in (("created_on", "Created"), ("updated_on", "Updated")):
         if name not in fields:
             parts.append(past_date_input(name, title, params))
-    default_status = "" if result.saved or "set_filter" in params or params.get("without_default") else "1"
+    default_status = "" if result.saved or "f[]" in params or "set_filter" in params or params.get("without_default") else "1"
     if admin and not result.saved:
         default_status = "" if "f[]" in params else "1"
     blank = "All statuses" if admin and not result.saved else "Query default"

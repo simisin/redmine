@@ -5,10 +5,12 @@ import re
 from collections import defaultdict
 from urllib.parse import parse_qsl
 
-from python_core_projects import InvalidProjectQuery
+
+class InvalidProjectQuery(Exception):
+    """Unsupported parameters must never turn into an unfiltered query."""
 
 
-def list_parameters(query: bytes, allowed: set[str], extra: re.Pattern, *, csv=False):
+def list_parameters(query: bytes, allowed: set[str], extra: re.Pattern, *, allow_columns=False, default_operator=None):
     """Preserve repeated operands and distinguish no array from an empty array."""
     if len(query) > 8192 or re.search(rb"%(?![0-9a-fA-F]{2})", query):
         raise InvalidProjectQuery
@@ -26,18 +28,18 @@ def list_parameters(query: bytes, allowed: set[str], extra: re.Pattern, *, csv=F
             raise InvalidProjectQuery
         if "\0" in value:
             raise InvalidProjectQuery
-        if csv and name in ("c[]", "query[column_names][]"):
+        if allow_columns and name in ("c[]", "query[column_names][]"):
             if value in columns:
                 raise InvalidProjectQuery
             if value:
                 columns.append(value)
         elif name in ("f[]", "fields[]"):
             if fields is None:
-                fields = set()
+                fields = {}
             if value in fields:
                 raise InvalidProjectQuery
             if value:
-                fields.add(value)
+                fields[value] = None
         elif match := re.fullmatch(r"(?:op|operators)\[([a-z0-9_.]+)\]", name):
             if match[1] in operators:
                 raise InvalidProjectQuery
@@ -50,20 +52,23 @@ def list_parameters(query: bytes, allowed: set[str], extra: re.Pattern, *, csv=F
             raise InvalidProjectQuery
     if any(len(items) > 100 for items in values.values()):
         raise InvalidProjectQuery
-    if (operators.keys() != (fields or set()) or values.keys() - operators.keys()
+    if default_operator is not None and fields:
+        for field in fields:
+            operators.setdefault(field, default_operator)
+    if (operators.keys() != (fields or {}).keys() or values.keys() - operators.keys()
             or params.get("set_filter", "1") != "1"):
         raise InvalidProjectQuery
-    explicit = None if fields is None else {k: (v, values.get(k, [""])) for k, v in operators.items()}
+    explicit = None if fields is None else {k: (operators[k], values.get(k, [""])) for k in fields}
     return params, columns, explicit
 
 
 def api_parameters(query, allowed, extra, limit):
-    """Keep route options separate from explicit issue and time entry predicates."""
+    """Keep list options separate from explicit project, issue and time entry predicates."""
     params, _, explicit = list_parameters(query, allowed | {"set_filter"}, extra)
     params.pop("set_filter", None)
     if explicit is None:
         if len(query) > 2048 or len(params.keys() & allowed) > limit or len(params.keys() - allowed) > 16:
             raise InvalidProjectQuery
-    elif params.keys() - {"project_id", "include", "sort", "offset", "page", "limit", "nometa"}:
+    elif params.keys() - {"project_id", "include", "sort", "offset", "page", "limit", "nometa", "group_by"}:
         raise InvalidProjectQuery
     return params, explicit

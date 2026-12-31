@@ -1807,6 +1807,14 @@ The project index defaults to active projects visible to the caller in tree orde
 
 The REST project list also accepts `name`, `description`, `parent_id`, `created_on`, `updated_on` and up to 16 visible filterable project fields such as `cf_12`. For example, `/projects.json?created_on=lw&name=~Release` finds active projects created last week with Release in their name. Parent comparisons use only parents visible to the caller, including when computing totals.
 
+Project JSON and XML lists also accept Rails filter arrays. A request without a field list defaults to active projects. An explicit list replaces that default, and `f[]=` selects all visible active and closed projects. For example:
+
+- `/projects.json?f[]=id&op[id]=%3D&v[id][]=mine&v[id][]=3` selects the caller's projects and project 3, subject to current access.
+- `/projects.xml?fields[]=parent_id&operators[parent_id]=!&values[parent_id][]=1` excludes children of project 1 and keeps projects without a visible parent.
+- `/projects.json?f[]=name&op[name]=~&v[name][]=Release&group_by=is_public&sort=name` groups the flat list by visibility before paging.
+
+Supply one operator per field and repeat the value parameter for each operand. Use `mine` and `bookmarks` in ID or parent selections. The API also accepts `id=mine` and `id=bookmarks` with the active-project default. Do not combine arrays with a saved query ID, short filters or duplicate aliases. Array requests allow 8,192 encoded bytes, 300 parameter pairs and 100 operands per field. Project directories and exports accept both array spellings and preserve repeated operands. Admin-only statuses remain confined to the administrator directory.
+
 Use `/projects.xml?query_id=12` to run an accessible global `ProjectQuery`. The API checks access on every request and ignores browser default searches. Saved filters can include closed projects. A missing or wrong-type ID returns 404. Combining a saved ID with direct filters returns 400. Sorting, includes and pagination remain available.
 
 Both project routes accept a comma-separated `include` list of `trackers`, `issue_categories`, `time_entry_activities`, `enabled_modules` and `issue_custom_fields`. Python resolves the caller's roles, visible project fields and enabled modules for each project in the same snapshot. Detail responses include the default assignee and version when configured. A default version must belong to a visible project and be shared with the requested project if owned elsewhere. Unsupported tracker permission settings or unresolved default versions return 503. Timestamps without a time zone are interpreted as UTC.

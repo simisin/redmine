@@ -24460,6 +24460,95 @@ Last & final' WHERE id=1;
                 self.assertEqual(302, (await client.post(path, data=attrs, headers=origin)).status_code)
                 self.assertEqual(value, self.db.execute(f"SELECT {column} FROM queries WHERE id=30").fetchone()[0])
 
+    async def test_project_filter_arrays_match_visible_scopes_and_parent_counts(self):
+        self.db.executescript("""
+            UPDATE projects SET name='Open | Tools' WHERE id=3;
+            UPDATE projects SET created_on='2024-03-03 23:59:59' WHERE id=4;
+        """)
+        status = "f[]=status&op[status]=%3D&v[status][]=1&v[status][]=5"
+        for query, ids in (
+            ("set_filter=1", [1, 6, 3]),
+            ("f[]=", [1, 6, 3, 4]),
+            (status, [1, 6, 3, 4]),
+            ("fields[]=status&operators[status]=!&values[status][]=1", [4]),
+            ("f[]=name&op[name]=~&v[name][]=Open%20%7C%20Tools", [3]),
+            ("f[]=description&op[description]=!*", [1, 6, 3, 4]),
+            ("f[]=parent_id&op[parent_id]=*", [6]),
+            ("f[]=parent_id&op[parent_id]=!*", [1, 3, 4]),
+            ("f[]=parent_id&op[parent_id]=!&v[parent_id][]=1", [1, 3, 4]),
+            ("f[]=parent_id&op[parent_id]=%3D&v[parent_id][]=2", []),
+            ("f[]=id&op[id]=%3D&v[id][]=2&v[id][]=5&v[id][]=6", [6]),
+            ("f[]=is_public&op[is_public]=%3D&v[is_public][]=0", []),
+            ("f[]=created_on&op[created_on]=%3E%3C&v[created_on][]=2024-03-01&v[created_on][]=2024-03-03", [4]),
+            (status + "&f[]=id&op[id]=!&v[id][]=1&v[id][]=4&sort=identifier", [3, 6]),
+        ):
+            result = await self.client.get("/projects.json?" + query)
+            self.assertEqual(200, result.status_code, query)
+            self.assertEqual(ids, [p["id"] for p in result.json()["projects"]], query)
+            self.assertEqual(len(ids), result.json()["total_count"], query)
+            self.assertNotIn("Internal", result.text)
+            xml = await self.client.get("/projects.xml?" + query + "&nometa=1")
+            self.assertEqual(200, xml.status_code, query)
+            root = ElementTree.fromstring(xml.content)
+            self.assertNotIn("total_count", root.attrib)
+            self.assertEqual(ids, [int(p.text) for p in root.findall("project/id")], query)
+        url = "/projects.json?" + status + "&include=trackers&limit=1&page=2"
+        page = await self.client.get(url)
+        self.assertEqual((4, 1, 6), (page.json()["total_count"], page.json()["offset"], page.json()["projects"][0]["id"]))
+        self.assertNotIn("trackers", page.json()["projects"][0])
+        first = await self.client.get("/projects.json?" + status + "&include=trackers&limit=1")
+        self.assertEqual([1], [t["id"] for t in first.json()["projects"][0]["trackers"]])
+        self.assertEqual(304, (await self.client.get(url, headers={"If-None-Match": page.headers["etag"]})).status_code)
+        head = await self.client.head(url)
+        self.assertEqual(str(len(page.content)), head.headers["content-length"])
+        self.assertFalse(head.content)
+
+    async def test_project_filter_arrays_resolve_bookmarks_memberships_and_custom_grants_per_request(self):
+        oauth, key = self._directory_credentials()
+        self.db.executescript("UPDATE member_roles SET role_id=8 WHERE member_id=6;")
+        async with self._account_client(project_mode="oauth+api-key") as client:
+            async def projects(query, headers=oauth):
+                result = await client.get("/projects.json?" + query, headers=headers)
+                self.assertEqual(200, result.status_code, query)
+                self.assertEqual("private, no-store", result.headers["cache-control"])
+                return [p["id"] for p in result.json()["projects"]]
+
+            favorites = "f%5B%5D=id&op%5Bid%5D=%3D&v%5Bid%5D%5B%5D=bookmarks"
+            self.assertEqual([6], await projects(favorites))
+            self.assertEqual([6], await projects("id=bookmarks"))
+            self.assertEqual([1, 4], await projects("f[]=id&op[id]=%3D&v[id][]=mine"))
+            self.assertEqual([1], await projects("id=mine"))
+            self.assertEqual([1, 6], await projects(favorites + "&v[id][]=1"))
+            self.assertEqual([6], await projects("f[]=parent_id&op[parent_id]=%3D&v[parent_id][]=mine"))
+            self.assertEqual([2], await projects("f[]=is_public&op[is_public]=%3D&v[is_public][]=0", key))
+            self.assertEqual([2], await projects("f[]=&group_by=is_public&sort=identifier&limit=1", key))
+            self.assertEqual([2], await projects("f[]=&group_by=is_public&sort=identifier,is_public:desc&offset=4", key))
+            field = "fields[]=cf_55&operators[cf_55]=%3D&values[cf_55][]=West&values[cf_55][]=East"
+            self.assertEqual([6], await projects(field))
+            self.db.executescript("""
+                UPDATE user_preferences SET others='---\n:bookmarked_project_ids: 1,2\n' WHERE user_id=21;
+                UPDATE custom_fields SET visible=0 WHERE id=55;
+                DELETE FROM members WHERE user_id=21 AND project_id=4;
+            """)
+            self.assertEqual([1], await projects(favorites))
+            self.assertEqual([1], await projects("f[]=id&op[id]=%3D&v[id][]=mine"))
+            self.assertEqual(400, (await client.get("/projects.xml?" + field, headers=oauth)).status_code)
+
+    async def test_project_filter_arrays_reject_mixed_or_invalid_lists(self):
+        for query in (
+            "f[]=&query_id=1", "f[]=name&op[name]=~&v[name][]=X&name=Y", "fields[]=&f[]=id",
+            "f[]=&status=1", "f[]=&cf_55=West", "f[]=id&f[]=id&op[id]=%3D&v[id][]=1",
+            "f[]=status&op[status]=%3D&v[status][]=9", "f[]=parent_id&op[parent_id]=*&v[parent_id][]=2",
+            "f[]=id&op[id]=%3D&v[id][]=1&values[id][]=2", "f[]=id&op[id]=%3D&v[id][]=1%7C2",
+            "f[]=id&op[id]=%3D" + "&v[id][]=1" * 101, "f[]=name&op[name]=~&v[name][]=%FF",
+            "f[]=id&op[id]=%3D&v[id][]=9223372036854775808", "f[]=is_public&v[is_public][]=1",
+            "f[]=user_id&op[user_id]=*", "f[]=&group_by=identifier", "f[]=&set_filter=0", "f[]=&limit=1&limit=2",
+        ):
+            response = await self.client.get("/projects.json?" + query)
+            self.assertEqual(400, response.status_code, query)
+            self.assertFalse(response.content)
+        self.assertEqual(400, (await self.client.get("/projects/1.xml?f[]=")).status_code)
+
     async def test_weekly_project_filters_apply_live_permissions_and_locale(self):
         oauth, _ = self._directory_credentials()
         self.db.executescript("""
@@ -24528,6 +24617,38 @@ Last & final' WHERE id=1;
             changed = await self.client.get(path, headers=headers)
             self.assertEqual(200, changed.status_code)
             self.assertEqual(0, changed.json()["total_count"])
+
+    async def test_project_filter_arrays_keep_browser_links_exports_and_saved_searches(self):
+        password, _ = self._browser_project_login(admin=True)
+        self.db.executescript("INSERT INTO settings VALUES('default_project_query','30');")
+        async with self._browser(browser_project_mode="read", browser_project_admin_mode="read",
+                                 browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            filters = "fields[]=id&operators[id]=%3D&values[id][]=1&values[id][]=4"
+            for path in ("/projects", "/admin/projects"):
+                page = await client.get(f"{path}?{filters}&display_type=list&per_page=1")
+                self.assertEqual(200, page.status_code)
+                self.assertIn("Cookbook", page.text)
+                self.assertIn("2 projects", page.text)
+                self.assertIn("id=1%7C4", page.text)
+                for value in ("1", "4"):
+                    self.assertIn(f'name="v[id][]" value="{value}"', page.text)
+                link = html.unescape(page.text.split('">Next</a>')[0].rsplit('href="', 1)[1])
+                next_page = await client.get(link)
+                self.assertIn("Closed", next_page.text)
+                self.assertIn("2 projects", next_page.text)
+                cleared = await client.get(path + "?fields[]=&display_type=list")
+                self.assertIn('name="f[]" value=""', cleared.text)
+                bad = await client.get(path + "?fields[]=id&v[id][]=1&values[id][]=4")
+                self.assertEqual(400, bad.status_code)
+            csv = await client.get("/projects.csv?" + filters + "&query[column_names][]=name&encoding=UTF-8")
+            self.assertEqual(["Cookbook", "Closed"], csv.text.splitlines()[1:])
+            feed = await client.get("/projects.atom?" + filters)
+            self.assertIn("Cookbook", feed.text)
+            self.assertIn("Closed", feed.text)
+            legacy = await client.get("/projects?f[]=id&v[id][]=4")
+            self.assertIn("1 projects", legacy.text)
+            self.assertIn("Closed", legacy.text)
 
     async def test_weekly_browser_project_directories_and_exports(self):
         password, _ = self._browser_project_login(admin=True)
