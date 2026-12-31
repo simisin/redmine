@@ -86,7 +86,7 @@ def _issues(db, access, name, options, queries, policy, language, links):
             scope, owners = project_filters.conditions(db, access, pid, params, policy, saved.projects)
             clauses.extend(scope)
             args.extend(owners)
-            apply_conditions(db, saved.conditions, pid, access, clauses, args, projects=saved.projects)
+            apply_conditions(db, saved.conditions, pid, access, clauses, args, language=language, projects=saved.projects)
             group = saved.group_by
             field = custom_group(db, group, pid, clauses, args)
             if pid:

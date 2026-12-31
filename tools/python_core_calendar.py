@@ -16,7 +16,7 @@ from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
 from python_core_gantt_query import RANGE_INPUTS, extract_ranges, schedule_controls, with_ranges
 from python_core_issue_columns import _tracker_choices
-from python_core_issue_list import _parameters, _select, filter_controls, list_query, record_controls, saved_links
+from python_core_issue_list import _parameters, _select, bulk_selection, filter_controls, list_query, record_controls, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import BASE, LINKS, _marks, gantt_allowed, read_issues, schedule_allowed
@@ -232,7 +232,7 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and schedule_allowed(db, access, scope, "calendar"):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?calendar=1">Edit query</a>')
-        elif "issue_id" not in params and rights(db, access, pid)[0]:
+        elif not bulk_selection(params) and rights(db, access, pid)[0]:
             new = f"/projects/{pid}/queries/new" if pid else "/queries/new"
             save = f'<button type="submit" name="calendar" value="1" formaction="{new}">Save query</button>'
     parts.append("</header>")
@@ -247,7 +247,7 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
     if query:
         parts.append(f'<input type="hidden" name="query_id" value="{query["id"]}">Saved query #{query["id"]}')
     else:
-        if "issue_id" in params:
+        if bulk_selection(params):
             parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
         trackers, _, _ = _tracker_choices(db, access, pid)
         parts.append(filter_controls(db, params, trackers))

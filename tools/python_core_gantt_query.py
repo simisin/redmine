@@ -39,6 +39,8 @@ def schedule_filters(ranges):
     filters = {}
     for key in RANGES:
         low, high = (ranges.get(f"{key}_{bound}") for bound in BOUNDS)
+        if ranges.get(key) and (low or high):
+            raise InvalidProjectQuery
         minimum = _range_value(key, low) if low else None
         maximum = _range_value(key, high) if high else None
         if low and high:
@@ -54,6 +56,8 @@ def schedule_filters(ranges):
 
 def extract_ranges(params):
     ranges = {key: params.pop(key) for key in RANGE_INPUTS if key in params}
+    if any(params.get(key) and any(ranges.get(f"{key}_{bound}") for bound in BOUNDS) for key in RANGES):
+        raise InvalidProjectQuery
     if "query_id" in params and ranges:
         raise InvalidProjectQuery
     return {key: value for key, value in ranges.items() if value}

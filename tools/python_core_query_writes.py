@@ -3,7 +3,6 @@
 
 import hashlib
 import json
-from datetime import date
 
 import python_core_project_filters as project_filters
 import python_core_time_filters as custom
@@ -13,8 +12,7 @@ from python_core_issue_includes import _rows
 from python_core_issue_links import HISTORY, history_expression, validate_history
 from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
-from python_core_queries import TIMESTAMPS, issue_range, saved_filters, saved_sort
-from python_core_ranges import short_filter
+from python_core_queries import ISSUE_DATES, issue_expression, issue_range, saved_filters, saved_sort
 from python_core_search_filters import restore_search, search_condition
 from python_core_writes import identifier
 from python_tracker_xml_route import _text
@@ -83,14 +81,15 @@ def read_definition(db, access, row, *, schedule=None, browser=False, search=Fal
                 validate_history(name, operator, values)
                 params[name] = operator + "|".join(values)
                 continue
-            if name in TIMESTAMPS:
-                raw = ("" if operator == "=" else operator) + "|".join(values)
-                if not raw or short_filter("date_past", raw) != (operator, values):
+            if schedule and name in RANGES and operator in (">=", "<=", "><"):
+                restore_range(params, name, operator, values)
+                continue
+            if name in ISSUE_DATES or name == "issue_id":
+                prefix = "" if operator == "=" and name != "issue_id" else operator
+                raw = prefix + "|".join(values)
+                if not raw or issue_expression(name, raw) != (operator, values):
                     return None
                 params[name] = raw
-                continue
-            if schedule and name in RANGES:
-                restore_range(params, name, operator, values)
                 continue
             if len(values) != 1:
                 return None
@@ -119,7 +118,7 @@ def read_definition(db, access, row, *, schedule=None, browser=False, search=Fal
         return None
 
 
-def definition(params, selected, *, use_defaults, schedule=None, projects, dynamic):
+def definition(params, selected, *, use_defaults, schedule=None, projects, dynamic, dates):
     """Write only fixed keys and quoted scalar values read by Rails and the Python reader."""
     status = params.get("status_id", "open")
     operator = {"open": "o", "closed": "c", "*": "*"}.get(status, "=")
@@ -134,11 +133,11 @@ def definition(params, selected, *, use_defaults, schedule=None, projects, dynam
         change = history_expression(key, params.get(key, ""))
         if change:
             conditions[key] = change
-    for key in TIMESTAMPS:
+    for key in (*ISSUE_DATES, "issue_id"):
         if raw := params.get(key):
             try:
-                op, values = short_filter("date_past", raw)
-                issue_range(key, op, values, [], date.today())
+                op, values = issue_expression(key, raw)
+                issue_range(key, op, values, [], dates)
             except (ValueError, OverflowError) as error:
                 raise InvalidProjectQuery from error
             conditions[key] = op, values
