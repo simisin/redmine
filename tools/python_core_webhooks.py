@@ -97,8 +97,50 @@ def _issue_payload(db, project, iid, hook, event, journal, created_row=None):
     return json_bytes({"type": event, "timestamp": stamp, "data": payload})
 
 
-def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, created_row=None):
-    _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
+def _issue_snapshot(payload, final):
+    # JSON escapes embedded NULs. Bind the exact callback to the final subscriber view.
+    return hashlib.sha256(payload + b"\0" + final).digest()
+
+
+def _removal_payload(final, remaining):
+    body = json.loads(final)
+    journal = body["data"].get("journal")
+    if not journal:
+        return final
+    details = journal["details"]
+    if len(details) < remaining or any(d["property"] != "attachment" or d["value"] is not None
+                                       for d in details[-remaining:]):
+        raise ValueError("Missing attachment removal details")
+    del details[-remaining:]
+    return json_bytes(body)
+
+
+def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, created_row=None, removal_callbacks=0):
+    final = _deliveries(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
+    if removal_callbacks and final:
+        # Without a row update Rails triggers once per removal, then once again on commit.
+        limit = DeliveryLimit()
+        limit.account(final)
+        for remaining in range(removal_callbacks - 1, 0, -1):
+            batch = [(*row[:-1], _removal_payload(row[-1], remaining)) for row in final]
+            limit.account(batch)
+            db.executemany("""
+                INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,payload,
+                                                      issue_snapshot)
+                VALUES(?,?,?,?,?,?,?)
+            """, [(*row, _issue_snapshot(row[-1], full[-1])) for row, full in zip(batch, final)])
+        limit.account(final)
+        save_deliveries(db, final)
+    save_deliveries(db, final)
+
+
+def _issue_current(db, project, hook, row, iid, jid):
+    current = _issue_payload(db, project, iid, hook, row["event"], jid)
+    snapshot = row["issue_snapshot"] if "issue_snapshot" in row.keys() else None
+    if snapshot is None:
+        return current == row["payload"]
+    return (row["event"] == "issue.updated" and current is not None
+            and snapshot == _issue_snapshot(row["payload"], current))
 
 
 def _wiki_payload(db, project, page, hook, event, deleted=None, submitted=None):
@@ -387,7 +429,7 @@ def _target(db, row):
                 if row["event"] == "issue.deleted":
                     if not _deleted_visible(db, project, hook, data["issue"]):
                         return None
-                elif _issue_payload(db, project, data["issue"]["id"], hook, row["event"], jid) != row["payload"]:
+                elif not _issue_current(db, project, hook, row, data["issue"]["id"], jid):
                     return None
             secret = db.execute("SELECT secret FROM webhooks WHERE id=?", (hook["hook_id"],)).fetchone()[0]
             return hook["url"], secret, row["payload"]

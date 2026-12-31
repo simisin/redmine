@@ -114,6 +114,8 @@ def create_webhooks(db):
         db.execute("ALTER TABLE python_webhook_deliveries ADD COLUMN wiki_page_id INTEGER")
     if "wiki_snapshot" not in columns:
         db.execute("ALTER TABLE python_webhook_deliveries ADD COLUMN wiki_snapshot BLOB")
+    if "issue_snapshot" not in columns:
+        db.execute("ALTER TABLE python_webhook_deliveries ADD COLUMN issue_snapshot BLOB")
     db.execute("""
             CREATE INDEX IF NOT EXISTS python_webhook_pending ON python_webhook_deliveries(id)
             WHERE state='pending'

@@ -41,6 +41,9 @@ def initialize_queue_tables(config):
                 wiki_page_id BIGINT, wiki_snapshot {binary}
             ){storage}
         """)
+        cursor.execute("SELECT * FROM python_webhook_deliveries WHERE 1=0")
+        if not any(column[0] == "issue_snapshot" for column in cursor.description):
+            cursor.execute(f"ALTER TABLE python_webhook_deliveries ADD COLUMN issue_snapshot {binary}")
         cursor.execute(f"""
             CREATE TABLE IF NOT EXISTS python_attachment_storage (
                 id INTEGER PRIMARY KEY CHECK(id=1), engine VARCHAR(16) NOT NULL, endpoint TEXT NOT NULL,

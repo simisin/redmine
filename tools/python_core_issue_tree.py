@@ -200,8 +200,9 @@ class IssueTree:
             errors.append(FieldError("start_date", "earlier_than_minimum_start_date",
                                      substitutions=(("date", minimum.isoformat()),)))
 
-    def journal_update(self, iid, assigned, details, notes, private):
-        return journal_update(self.db, self.caller, self.stamp, iid, assigned, details, notes, private)
+    def journal_update(self, iid, assigned, details, notes, private, *, later_removals=()):
+        return journal_update(self.db, self.caller, self.stamp, iid, assigned, details, notes, private,
+                              later_removals=later_removals)
 
     def _record_dates(self, iid, assigned, details):
         self.related_journals[iid] = self.journal_update(iid, assigned, details, "", False)

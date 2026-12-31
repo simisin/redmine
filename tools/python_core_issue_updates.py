@@ -147,7 +147,7 @@ def _removals(db, iid, requested):
         return {}
     return {
         aid: name for aid, name in _rows(db, """
-            SELECT id,filename FROM attachments WHERE container_type='Issue' AND container_id=? ORDER BY id
+            SELECT id,filename FROM attachments WHERE container_type='Issue' AND container_id=? ORDER BY created_on,id
         """, (iid,)) if aid in ids
     }
 
@@ -168,7 +168,9 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     private = has_notes and flag_value(attrs.get("private_notes"))
     removals = _removals(db, iid, attrs.get("deleted_attachment_ids", []))
     details = [("attachment", str(aid), None, data[0]) for aid, data in uploads.items()]
-    details.extend(("attachment", str(aid), name, None) for aid, name in removals.items())
+    removed = [("attachment", str(aid), name, None) for aid, name in removals.items()]
+    # The first removal saves the current journal, including pending attribute changes.
+    details.extend(removed[:1])
     before = issue
     if settings.get("issue_done_ratio") == "issue_status" and issue["previous_ratio"] is not None:
         before = dict(issue, done_ratio=issue["previous_ratio"])
@@ -207,10 +209,12 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     tree.apply(iid, parents=(child.parent for child in reversed(subtasks)))
     _bind(db, access.uid, "Issue", iid, uploads)
     storage.remove(db, removals)
-    journal = tree.journal_update(iid, values["assigned_to_id"], details, notes, private)
+    journal = tree.journal_update(iid, values["assigned_to_id"], details, notes, private,
+                                  later_removals=removed[1:])
     tree.journal_parents(iid)
     if settings.get("webhooks_enabled") == "1" and (changes or journal or entry):
-        enqueue_issue(db, project, iid, journal=journal, event="issue.updated")
+        enqueue_issue(db, project, iid, journal=journal, event="issue.updated",
+                      removal_callbacks=0 if changes else len(removed))
     tree.notify_rollups()
     if changes.keys() & {"status_id", "project_id"}:
         affected = {status["id"]} | {child.status for child in subtasks}
