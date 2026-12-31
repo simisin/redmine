@@ -56,6 +56,38 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct filter arrays match Rails on committed issue and time entry rows' do
+    https!
+    @time = true
+    admin = User.generate!(:admin => true, :language => 'en')
+    key = Token.create!(:user => admin, :action => 'api')
+    paths = %w[
+      /issues.json?set_filter=1&f[]=&limit=3&page=2
+      /issues.xml?fields[]=tracker_id&operators[tracker_id]=%3D&values[tracker_id][]=1&values[tracker_id][]=2
+      /issues.json?f[]=status_id&op[status_id]=o&f[]=author_id&op[author_id]=!&v[author_id][]=me
+      /issues.xml?f[]=status_id&op[status_id]=ev&v[status_id][]=1
+      /issues.json?f[]=project_id&op[project_id]=%3D&v[project_id][]=1&v[project_id][]=3
+      /projects/1/issues.xml?f[]=subproject_id&op[subproject_id]=!*
+      /time_entries.json?f[]=spent_on&op[spent_on]=%3E%3C&v[spent_on][]=2007-03-12&v[spent_on][]=2007-03-23
+      /time_entries.xml?f[]=user_id&op[user_id]=!&v[user_id][]=me&sort=hours:desc
+      /time_entries.json?f[]=issue.tracker_id&op[issue.tracker_id]=%3D&v[issue.tracker_id][]=1
+      /projects/1/time_entries.xml?f[]=subproject_id&op[subproject_id]=!*
+    ]
+    headers = {'X-Redmine-API-Key' => key.value}
+    compare_reads(paths, headers)
+    key.destroy!
+    # Public lists fall back to anonymous visibility when the key is unknown.
+    public_paths = [paths.first, paths.last]
+    fallback = native(public_paths, headers)
+    assert_equal [200, 200], fallback.pluck('status')
+    assert_equal native(public_paths).pluck('digest'), fallback.pluck('digest')
+    Setting.login_required = '1'
+    assert_equal [401, 401], native(public_paths, headers).pluck('status')
+  ensure
+    https!(false)
+    admin&.destroy!
+  end
+
   test 'direct versions match Rails when insertion order differs from ID order' do
     project = Project.generate!(:is_public => true, :enabled_module_names => ['issue_tracking'])
     first_id = Version.maximum(:id).to_i + 1

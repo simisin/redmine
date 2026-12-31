@@ -9281,6 +9281,27 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native filter arrays match Rails issue and time entry lists' do
+    assert_catalog_parity(
+      %w[
+        /issues.json?set_filter=1&f[]=&limit=3&page=2
+        /issues.xml?f[]=status_id&op[status_id]=c&sort=id:asc
+        /issues.json?f[]=subject&op[subject]=~&v[subject][]=recipe
+        /issues.xml?fields[]=issue_id&operators[issue_id]=%3E%3C&values[issue_id][]=1&values[issue_id][]=4
+        /issues.json?f[]=tracker_id&op[tracker_id]=%3D&v[tracker_id][]=1&v[tracker_id][]=2&include=relations
+        /issues.xml?f[]=status_id&op[status_id]=o&f[]=assigned_to_id&op[assigned_to_id]=!*
+        /issues.json?f[]=project_id&op[project_id]=%3D&v[project_id][]=1&v[project_id][]=3
+        /projects/1/issues.xml?f[]=subproject_id&op[subproject_id]=!*
+        /time_entries.json?f[]=&limit=2&offset=1
+        /time_entries.xml?f[]=hours&op[hours]=%3E%3D&v[hours][]=4
+        /time_entries.json?f[]=spent_on&op[spent_on]=%3E%3C&v[spent_on][]=2007-03-12&v[spent_on][]=2007-03-23
+        /time_entries.xml?fields[]=user_id&operators[user_id]=%3D&values[user_id][]=1&values[user_id][]=2
+        /time_entries.json?f[]=project_id&op[project_id]=!&v[project_id][]=3&nometa=1
+        /projects/ecookbook/time_entries.xml?f[]=subproject_id&op[subproject_id]=!*
+      ]
+    )
+  end
+
   test 'native issue periods and issue numbers match Rails across saved and direct filters' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     User.current = User.find(1)

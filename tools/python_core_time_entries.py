@@ -12,6 +12,7 @@ from pathlib import Path
 from python_catalog import LoginRequired, document
 import python_core_project_filters as project_filters
 import python_core_time_filters as custom
+from python_core_filter_arrays import api_parameters
 from python_core_issue_links import tree
 from python_core_issues import Access, project_access, project_scope
 from python_core_projects import (
@@ -192,7 +193,8 @@ def _apply_filters(db, filters, project_id, clauses, args, access, time_only, da
         clauses.append(_condition(field, *expression, args, dates, visibility))
 
 
-def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access, time_only, language) -> str:
+def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access, time_only, language,
+                      explicit=None) -> str:
     dates = QueryDates(db, access.uid, language)
     projects = {}
     if "query_id" in params:
@@ -210,12 +212,16 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
     else:
         order = _order(params.get("sort", DEFAULT_SORT), params.get("group_by"), settings)
         try:
-            filters = {field: _expression(field, params[field]) for field in params.keys() & FILTERS}
-            filters.update({key: params[key] for key in custom.names(params)})
-            if "from" in params or "to" in params:
-                values = [params[key] for key in ("from", "to") if key in params]
-                op = "><" if len(values) == 2 else (">=" if "from" in params else "<=")
-                filters["spent_on"] = (op, values)
+            if explicit is not None:
+                projects = project_filters.extract(explicit, project_id, explicit=True)
+                filters = explicit
+            else:
+                filters = {field: _expression(field, params[field]) for field in params.keys() & FILTERS}
+                filters.update({key: params[key] for key in custom.names(params)})
+                if "from" in params or "to" in params:
+                    values = [params[key] for key in ("from", "to") if key in params]
+                    op = "><" if len(values) == 2 else (">=" if "from" in params else "<=")
+                    filters["spent_on"] = (op, values)
             _apply_filters(db, filters, project_id, clauses, args, access, time_only, dates)
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
@@ -267,8 +273,13 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
                       credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None, session=None):
     detail = route["id"]
     allowed = PARAMS | {"group_by"} if render_list else PARAMS
-    params = query_parameters(query, set() if detail else allowed, extra=None if detail else TIME_CUSTOM_FIELD,
-                              max_fields=len(allowed) + custom.MAX_FILTERS)
+    explicit = None
+    if detail:
+        params = query_parameters(query, set())
+    elif render_list or report:
+        params = query_parameters(query, allowed, extra=TIME_CUSTOM_FIELD, max_fields=len(allowed) + custom.MAX_FILTERS)
+    else:
+        params, explicit = api_parameters(query, allowed, TIME_CUSTOM_FIELD, len(allowed))
     if "group_by" in params and (params["group_by"] not in GROUPS or "query_id" in params):
         raise InvalidProjectQuery
     if render_list or report:
@@ -309,7 +320,8 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         else:
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access, time_entries=True)
-            order = _apply_list_query(db, project_id, params, settings, clauses, args, access, time_only, language)
+            order = _apply_list_query(db, project_id, params, settings, clauses, args, access, time_only, language,
+                                      explicit=explicit)
         predicate = " WHERE " + " AND ".join(clauses)
         if report:
             return report(db, access, project_id, params, settings, predicate, args)

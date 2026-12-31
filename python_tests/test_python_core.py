@@ -5043,6 +5043,95 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 fields[key] = form.split(marker)[1].split('"')[0]
         return fields
 
+    async def test_filter_arrays_for_issues_and_time_entries_respect_scope_and_paging(self):
+        self.db.executescript(TIME_ENTRIES + """
+            INSERT INTO enabled_modules(project_id,name) VALUES(6,'issue_tracking');
+            UPDATE issues SET subject='Review A|B' WHERE id=5;
+        """)
+        for resource, cases in (
+            ("issues", (
+                ("set_filter=1", [4, 1]),
+                ("f[]=", [5, 4, 1]),
+                ("f[]=status_id&op[status_id]=c", [5]),
+                ("f[]=assigned_to_id&op[assigned_to_id]=*&f[]=status_id&op[status_id]=c", [5]),
+                ("f[]=subject&op[subject]=~&v[subject][]=A%7CB", [5]),
+                ("fields[]=issue_id&operators[issue_id]=%3E%3C&values[issue_id][]=2&values[issue_id][]=5", [5, 4]),
+                ("f[]=tracker_id&op[tracker_id]=%3D&v[tracker_id][]=1&v[tracker_id][]=2&sort=id:asc", [1, 4, 5]),
+            )),
+            ("time_entries", (
+                ("f[]=", [3, 1, 2]),
+                ("fields[]=hours&operators[hours]=%3E%3C&values[hours][]=1&values[hours][]=2", [3, 1]),
+                ("f[]=spent_on&op[spent_on]=%3D&v[spent_on][]=2025-01-02", [1, 2]),
+                ("f[]=comments&op[comments]=~&v[comments][]=verify", [1]),
+                ("f[]=user_id&op[user_id]=!&v[user_id][]=21", [2]),
+            )),
+        ):
+            path = "/projects/cookbook/" + resource
+            for query, expected in cases:
+                result = await self.client.get(path + ".json?" + query)
+                self.assertEqual(200, result.status_code, query)
+                self.assertEqual(expected, [item["id"] for item in result.json()[resource]], query)
+                self.assertEqual(len(expected), result.json()["total_count"])
+                xml = await self.client.get(path + ".xml?" + query + "&nometa=1")
+                self.assertEqual(200, xml.status_code, query)
+                root = ElementTree.fromstring(xml.content)
+                self.assertNotIn("total_count", root.attrib)
+                self.assertEqual(expected, [int(item.findtext("id")) for item in root], query)
+            project = "f%5B%5D=project_id&op%5Bproject_id%5D=%3D&v%5Bproject_id%5D%5B%5D=1&v[project_id][]=2"
+            url = f"/{resource}.json?{project}&limit=1&page=2"
+            result = await self.client.get(url)
+            self.assertEqual(200, result.status_code)
+            self.assertEqual((2, 1), (result.json()["total_count"], result.json()["offset"]))
+            self.assertEqual(1, result.json()[resource][0]["project"]["id"])
+            head = await self.client.head(url)
+            self.assertEqual(200, head.status_code)
+            self.assertEqual(str(len(result.content)), head.headers["content-length"])
+            for value, count in (("6", 3), ("2", 2)):
+                scoped = f"f[]=subproject_id&op[subproject_id]=%3D&v[subproject_id][]={value}"
+                self.assertEqual(count, (await self.client.get(path + ".json?" + scoped)).json()["total_count"])
+
+    async def test_filter_arrays_check_custom_fields(self):
+        self.db.executescript(SAVED_FIELDS)
+        url = "/projects/1/issues.json?f[]=cf_60&op[cf_60]=%3D&v[cf_60][]=Linux&v[cf_60][]=Other"
+        result = await self.client.get(url)
+        self.assertEqual([1], [row["id"] for row in result.json()["issues"]])
+        self.db.executescript("UPDATE custom_fields SET is_filter=0 WHERE id=60;")
+        self.assertEqual(400, (await self.client.get(url)).status_code)
+
+    async def test_filter_arrays_check_live_time_permissions(self):
+        oauth, key = self._time_credentials()
+        async with self._account_client("off", time_entry_mode="oauth+api-key") as client:
+            url = "/time_entries.json?f[]=user.group&op[user.group]=%3D&v[user.group][]=22"
+            for headers in (oauth, key):
+                result = await client.get(url, headers=headers)
+                self.assertEqual("private, no-store", result.headers["cache-control"])
+                self.assertEqual([5, 1, 4], [row["id"] for row in result.json()["time_entries"]])
+            self.db.executescript("DELETE FROM groups_users;")
+            self.assertEqual(0, (await client.get(url, headers=key)).json()["total_count"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+
+    async def test_filter_arrays_reject_ambiguous_conditions_and_detail_routes(self):
+        self.db.executescript(TIME_ENTRIES)
+        for resource in ("issues", "time_entries"):
+            path = f"/{resource}.json"
+            for bad in (
+                "f[]=project_id", "f[]=&query_id=1", "f[]=&issue_id=1", "f[]=&cf_1=A", "f[]=&set_filter=0",
+                "f[]=&fields[]=", "op[issue_id]=*", "f[]=&v[user_id][]=1", "f[]=unknown&op[unknown]=*",
+                "f[]=subproject_id&op[subproject_id]=*", "f[]=project_id&op[project_id]=%3D&v[project_id][]=x",
+                "f[]=issue_id&op[issue_id]=%3D&v[issue_id][]=1&values[issue_id][]=2",
+                "f[]=issue_id&op[issue_id]=%3D" + "&v[issue_id][]=1" * 101,
+                "f[]=issue_id&op[issue_id]=%3D&v[issue_id][]=%FF", "f[]=" * 2049,
+            ):
+                self.assertEqual(400, (await self.client.get(path + "?" + bad)).status_code, (resource, bad))
+            local = "/projects/1" + path + "?f[]=project_id&op[project_id]=%3D&v[project_id][]=6"
+            self.assertEqual(400, (await self.client.get(local)).status_code)
+            self.assertEqual(400, (await self.client.get(f"/{resource}/1.xml?f[]=")).status_code)
+        for bad in ("f[]=assigned_to_id&op[assigned_to_id]=*&v[assigned_to_id][]=1",
+                    "f[]=status_id&op[status_id]=o&v[status_id][]=1", "f[]=watcher_id&op[watcher_id]=%3D&v[watcher_id][]=1"):
+            self.assertEqual(400, (await self.client.get("/issues.xml?" + bad)).status_code)
+        self.assertEqual(400, (await self.client.get("/time_entries.json?f[]=&from=2025-01-01")).status_code)
+
     async def test_saved_project_filters_for_issues_and_time_entries(self):
         self.db.executescript(TIME_ENTRIES + """
             INSERT INTO enabled_modules(project_id,name) VALUES(6,'issue_tracking');
