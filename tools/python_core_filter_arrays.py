@@ -3,6 +3,7 @@
 
 import re
 from collections import defaultdict
+from html import escape
 from urllib.parse import parse_qsl
 
 
@@ -19,6 +20,10 @@ def list_parameters(query: bytes, allowed: set[str], extra: re.Pattern, *, allow
                           max_num_fields=300, errors="strict")
     except ValueError as error:
         raise InvalidProjectQuery from error
+    return _list_pairs(pairs, allowed, extra, allow_columns, default_operator)
+
+
+def _list_pairs(pairs, allowed, extra, allow_columns, default_operator):
     params, columns, fields, operators, values = {}, [], None, {}, defaultdict(list)
     aliases = {}
     for name, value in pairs:
@@ -46,7 +51,7 @@ def list_parameters(query: bytes, allowed: set[str], extra: re.Pattern, *, allow
             operators[match[1]] = value
         elif match := re.fullmatch(r"(?:v|values)\[([a-z0-9_.]+)\]\[\]", name):
             values[match[1]].append(value)
-        elif (name in allowed or extra.fullmatch(name)) and name not in params:
+        elif (name in allowed or extra and extra.fullmatch(name)) and name not in params:
             params[name] = value
         else:
             raise InvalidProjectQuery
@@ -72,3 +77,61 @@ def api_parameters(query, allowed, extra, limit):
     elif params.keys() - {"project_id", "include", "sort", "offset", "page", "limit", "nometa", "group_by"}:
         raise InvalidProjectQuery
     return params, explicit
+
+
+def browser_parameters(query, pairs, options, *, columns=True):
+    """Keep canonical Rails names on links without flattening individual operands."""
+    if query.count(b"&") >= 300 or re.search(rb"%(?![0-9a-fA-F]{2})", query):
+        raise InvalidProjectQuery
+    if any("\r" in value or "\n" in value for _, value in pairs):
+        raise InvalidProjectQuery
+    params, selected, explicit = _list_pairs(pairs, options | {"set_filter"}, None, columns, None)
+    if explicit is None:
+        raise InvalidProjectQuery
+    params.pop("set_filter", None)
+    if selected:
+        params["c[]"] = selected
+    params["f[]"] = list(explicit) or [""]
+    for field, (operator, values) in explicit.items():
+        params[f"op[{field}]"] = operator
+        if values != [""]:
+            params[f"v[{field}][]"] = values
+    return params
+
+
+def array_keys(params):
+    return [key for key in params if key == "f[]" or key.startswith(("op[", "v["))]
+
+
+def conditions(params):
+    """Return a fresh mapping because scope extraction consumes project predicates."""
+    if "f[]" not in params:
+        return None
+    return {name: (params[f"op[{name}]"], params.get(f"v[{name}][]", [""]))
+            for name in params["f[]"] if name}
+
+
+def controls(params):
+    """Render each value separately so literal separators and range bounds survive Apply."""
+    fields = conditions(params)
+    if not fields:
+        return '<input type="hidden" name="f[]" value=""><span>No filters</span>'
+    parts = []
+    for field, (operator, values) in fields.items():
+        name = escape(field)
+        title = name.replace("_", " ").capitalize()
+        parts.append(f'<input type="hidden" name="f[]" value="{name}">'
+                     f'<input type="hidden" name="op[{name}]" value="{escape(operator)}">')
+        caption = f"{title} {escape(operator)}"
+        if values == [""]:
+            parts.append(f"<span>{caption}</span>")
+        else:
+            for index, value in enumerate(values, 1):
+                suffix = f" ({index})" if len(values) > 1 else ""
+                parts.append(f'<label>{caption}{suffix}<input name="v[{name}][]" value="{escape(value)}"></label>')
+    return "".join(parts)
+
+
+def take_arrays(params):
+    """Separate the structured selection from scalar options before rescoping a time list."""
+    return {key: params.pop(key) for key in array_keys(params)}

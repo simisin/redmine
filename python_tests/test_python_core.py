@@ -5043,6 +5043,103 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 fields[key] = form.split(marker)[1].split('"')[0]
         return fields
 
+    async def test_browser_filter_arrays_follow_issues_between_views_and_recheck_access(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE projects SET default_issue_query_id=1 WHERE id=1;
+            UPDATE issues SET start_date='2024-02-05',due_date='2024-02-06' WHERE id=5;
+        """)
+        base = "/projects/1/issues"
+        query = "?fields[]=issue_id&operators[issue_id]=%3E%3C&values[issue_id][]=1&values[issue_id][]=5"
+        options = "&sort=id&per_page=1&query[column_names][]=subject"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            listing = await client.get(base + query + options)
+            self.assertEqual(200, listing.status_code)
+            self.assertIn('id="issue-1"', listing.text)
+            self.assertEqual(2, listing.text.count('name="v[issue_id][]"'))
+            self.assertNotIn("Save query", listing.text)
+            following = html.unescape(listing.text.split('rel="next" href="')[1].split('"')[0])
+            self.assertIn("v%5Bissue_id%5D%5B%5D=1", following)
+            self.assertIn('id="issue-5"', (await client.get(following)).text)
+            detail = await client.get("/issues/1")
+            self.assertIn('href="/issues/5" rel="next"', detail.text)
+            for label in ("Gantt", "Calendar", "Issues Atom", "Changes Atom"):
+                href = listing.text.split(f">{label}</a>")[0].rsplit('href="', 1)[1].split('"')[0]
+                self.assertEqual(2, href.count("v%5Bissue_id%5D%5B%5D="))
+                suffix = "" if "Atom" in label else "&year=2024&month=2&start_date_min=2024-02-01"
+                result = await client.get(html.unescape(href) + suffix)
+                self.assertEqual(200, result.status_code, label)
+                if suffix:
+                    self.assertIn("Visible child", result.text)
+                    self.assertEqual(2, result.text.count('name="v[issue_id][]"'))
+                    self.assertNotIn("Save query", result.text)
+            for fmt in (".pdf", ".csv"):
+                result = await client.get(base + fmt + query + options)
+                self.assertEqual(200, result.status_code)
+                if fmt == ".csv":
+                    self.assertIn("Visible child", result.text)
+            empty = await client.get(base + "?f[]=")
+            self.assertIn('name="f[]" value=""', empty.text)
+            self.assertIn('id="issue-5"', empty.text)
+            self.db.executescript("UPDATE issues SET is_private=1,author_id=6,assigned_to_id=NULL WHERE id=5;")
+            self.assertNotIn('href="/issues/5" rel="next"', (await client.get("/issues/1")).text)
+            self.assertNotIn('id="issue-5"', (await client.get(following)).text)
+
+    async def test_browser_filter_arrays_follow_time_pages_reports_and_downloads(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("UPDATE time_entries SET user_id=21 WHERE id=2;")
+        base = "/projects/1/time_entries"
+        query = "?f[]=hours&op[hours]=%3E%3C&v[hours][]=0.2&v[hours][]=1.25"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            listing = await client.get(base + query + "&per_page=1&sort=hours:desc&c[]=comments&group_by=activity")
+            self.assertEqual(200, listing.status_code)
+            self.assertEqual(2, listing.text.count('name="v[hours][]"'))
+            self.assertNotIn("Save query", listing.text)
+            following = html.unescape(listing.text.split('rel="next" href="')[1].split('"')[0])
+            page = await client.get(following)
+            self.assertEqual(200, page.status_code)
+            for text in ("Test &amp; verify", "Follow up"):
+                self.assertIn(text, listing.text + page.text)
+            for label in ("Report", "CSV", "Atom"):
+                href = listing.text.split(f">{label}</a>")[0].rsplit('href="', 1)[1].split('"')[0]
+                self.assertEqual(2, href.count("v%5Bhours%5D%5B%5D="))
+                url = html.unescape(href)
+                result = await client.get(url + ("&criteria[]=project&columns=year" if label == "Report" else ""))
+                self.assertEqual(200, result.status_code, label)
+                if label == "Report":
+                    self.assertEqual(2, result.text.count('name="v[hours][]"'))
+                    download = html.unescape(result.text.split(">CSV</a>")[0].rsplit('href="', 1)[1].split('"')[0])
+                    report = await client.get(download)
+                    self.assertIn(",1.38", report.text)
+                elif label == "CSV":
+                    self.assertIn("Test & verify", result.text)
+                    self.assertIn("Follow up", result.text)
+                else:
+                    self.assertEqual(2, result.text.count("<entry>"))
+            self.db.executescript("UPDATE time_entries SET user_id=6 WHERE id=2;")
+            self.assertNotIn("Follow up", (await client.get(base + ".csv" + query + "&c[]=comments")).text)
+
+    async def test_browser_filter_arrays_escape_literals_and_reject_ambiguous_selections(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("UPDATE issues SET subject='A|B <value>' WHERE id=1;")
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            result = await client.get("/issues?f[]=subject&op[subject]=~&v[subject][]=A%7CB+%3Cvalue%3E")
+            self.assertIn('value="A|B &lt;value&gt;"', result.text)
+            self.assertIn('id="issue-1"', result.text)
+            for path in ("/issues", "/issues/gantt", "/issues/calendar", "/time_entries", "/time_entries/report"):
+                for query in ("f[]=&fields[]=", "f[]=&query_id=1", "f[]=&issue_id=1", "f[]=&from=2026-01-01",
+                              "f[]=issue_id", "f[]=bad&op[bad]=*", "f[]=&op[issue_id]=*",
+                              "op[issue_id]=*", "v[issue_id][]=1", "f[]=" + "&criteria[]=" * 300,
+                              "f[]=issue_id&op[issue_id]=%3D&v[issue_id][]=1%0D", "f[]=&set_filter=0",
+                              "f[]=issue_id&op[issue_id]=%3D" + "&v[issue_id][]=1" * 101):
+                    self.assertEqual(400, (await client.get(path + "?" + query)).status_code, (path, query))
+            mixed = "?f[]=start_date&op[start_date]=t&start_date_min=2024-02-01"
+            for view in ("gantt", "calendar"):
+                self.assertEqual(400, (await client.get("/issues/" + view + mixed)).status_code)
+
     async def test_filter_arrays_for_issues_and_time_entries_respect_scope_and_paging(self):
         self.db.executescript(TIME_ENTRIES + """
             INSERT INTO enabled_modules(project_id,name) VALUES(6,'issue_tracking');

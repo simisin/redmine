@@ -670,7 +670,10 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
                         operator, values = explicit[name]
                         if operator in ("o", "c", "*", "!*") and values != [""]:
                             raise InvalidProjectQuery
-                selected, direct = issue_filters(explicit)
+                selected, conditions = issue_filters(explicit)
+                if conditions.keys() & direct.keys():
+                    raise InvalidProjectQuery
+                direct.update(conditions)
                 params.update(selected)
             apply_conditions(db, direct, project_id, access, clauses, args, language=language, projects=projects)
         except (ValueError, OverflowError) as error:
@@ -693,7 +696,7 @@ def _issue_parameters(query, allowed, limit):
     return params
 
 
-def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search, language):
+def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search, language, *, explicit=None):
     """Reapply a browser list in the detail snapshot, including the lookahead row."""
     key = str(project_id) if project_id else None
     if project_scope(db, key, access) != project_id:
@@ -703,7 +706,7 @@ def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search,
     clauses = [visible]
     params, group, field, _, _ = _collection_scope(
         db, access, _issue_settings(db), project_id, params, _direct_conditions(params, True), clauses, args,
-        issue_ids=issue_ids, session=session, search=search, language=language,
+        issue_ids=issue_ids, session=session, search=search, language=language, explicit=explicit,
     )
     order, order_args = _sort(params.get("sort", "id:desc"), group, field)
     sql = "SELECT i.id" + BASE + LINKS + " WHERE " + " AND ".join(clauses) + " ORDER BY " + order + " LIMIT 501"
@@ -714,7 +717,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
                 render_feed=None,
-                issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None, search=None):
+                issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None, search=None, explicit=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     # Browser schedules can combine list filters, the current author, issue IDs and date ranges.
@@ -724,7 +727,6 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         fields = 11
     if listing or gantt or render_calendar:
         fields += len(ISSUE_DATES) + 1
-    explicit = None
     if detail:
         params = query_parameters(query, allowed)
     elif listing or gantt or render_calendar:

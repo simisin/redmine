@@ -24,7 +24,7 @@ def feed_path(key, params, changes):
             filters["project_id"] = key
     else:
         base = f"/projects/{key}/issues.atom" if key else "/issues.atom"
-    return base + ("?" + urlencode(filters) if filters else "")
+    return base + ("?" + urlencode(filters, doseq=True) if filters else "")
 
 
 def _created(row):

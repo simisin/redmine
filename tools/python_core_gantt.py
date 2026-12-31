@@ -12,6 +12,7 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode
 
+import python_core_filter_arrays as arrays
 import python_core_search_filters as search_filters
 from python_core_queries import ISSUE_FILTER
 from python_catalog import MAX_VALUES, WriteOperation
@@ -243,14 +244,14 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
     if values["year"] > 1900 and schedule_allowed(db, access, pid, "calendar"):
         selection = {key: value for key, value in params.items() if key != "c[]"}
         selection.update(chart.ranges, year=values["year"], month=values["month"])
-        parts.append(f'<a href="{base}/calendar?{escape(urlencode(selection))}">Calendar</a>')
+        parts.append(f'<a href="{base}/calendar?{escape(urlencode(selection, doseq=True))}">Calendar</a>')
     save_action = None
     if queries_enabled and query_writes:
         if query:
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and gantt_allowed(db, access, scope):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?gantt=1">Edit query</a>')
-        elif not bulk_selection(params) and rights(db, access, pid)[0]:
+        elif "f[]" not in params and not bulk_selection(params) and rights(db, access, pid)[0]:
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
@@ -581,7 +582,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
 
 def _chart_query(route, query, queries_enabled, *, browser=False, search=False):
     extra = (*OPTIONS, *RANGE_INPUTS, *DISPLAY)
-    params = _parameters(query, dynamic=ISSUE_FILTER, extra=extra + ("author_id",) if browser else extra, search=search)
+    params = _parameters(query, dynamic=ISSUE_FILTER, extra=extra + ("author_id",) if browser else extra, search=search,
+                         array_options=set(extra))
     ranges = extract_ranges(params)
     display = display_inputs(params)
     for name in display:
@@ -603,7 +605,7 @@ def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, cred
     fmt = route["format"]
     result = read_issues(path, {"id": None, "key": chart.key}, chart.filters, False, origin, thumbnails, language,
                          credential=credential, issue_ids=chart.ids, gantt=True, session=session,
-                         search=search_filters.filters(chart.params),
+                         search=search_filters.filters(chart.params), explicit=arrays.conditions(chart.params),
                          render_list=partial(_render, chart=chart, fmt=fmt, preferences_enabled=preferences_enabled,
                                              queries_enabled=queries_enabled, query_writes=query_writes,
                                              actions_enabled=actions_enabled, session=session))
