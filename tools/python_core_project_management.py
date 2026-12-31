@@ -15,6 +15,7 @@ from python_core_project_copy import copy_project
 from python_core_project_directory import CSS, _filters, _list, _navigation, _table
 from python_core_project_lifecycle import BULK_REVIEW, status_form, status_token
 from python_core_project_query import directory, parameters
+from python_core_project_query_forms import actions as query_actions
 from python_core_project_tree import ProjectTree, permitted
 from python_core_project_writes import _transition
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, project_row, visible_project
@@ -69,6 +70,8 @@ def _index(db, caller, query, enabled, session, language):
         for qid, label in result.queries.items():
             parts.append(f'<a href="{INDEX}?query_id={qid}">{escape(label)}</a>')
         parts.append("</nav>")
+    if links := query_actions(db, caller, session, result, admin=True):
+        parts.append(f'<nav class="saved" aria-label="Query actions">{links}</nav>')
     parts.append(_filters(result, params, admin=True))
     links = {k: v for k, v in params.items() if k != "page"}
     if result.rows:

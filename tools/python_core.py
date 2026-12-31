@@ -605,8 +605,8 @@ class PythonCore:
         if browser_query_mode not in ("off", "edit"):
             raise ValueError("Invalid browser query mode")
         self.browser_queries = browser_query_mode == "edit"
-        if self.browser_queries and not self.browser_issues and browser_time_mode == "off":
-            raise ValueError("Browser query editing requires browser issue or time reads")
+        if self.browser_queries and not self.browser_issues and browser_time_mode == "off" and not self.browser_projects:
+            raise ValueError("Browser query editing requires browser issue, time or project reads")
         self.attachment_write_mode = attachment_write_mode
         self.files = files
         self.uploads = asyncio.Semaphore(2)
@@ -2010,7 +2010,8 @@ class PythonCore:
                             else:
                                 issues, times = _accepts(self.issue_mode, header), _accepts(self.time_entry_mode, header)
                             handler = partial(query_editor, self.database, query_form,
-                                              issues=issues, times=times, session=session)
+                                              issues=issues, times=times, session=session,
+                                              management=use_management, language=language)
                         if time_upload:
                             result = await submit_time_files(
                                 handler, self.database, time_page, credential, raw_query, headers, self.host, storage,

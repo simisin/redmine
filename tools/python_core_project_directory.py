@@ -20,6 +20,7 @@ from python_core_project_jump import autocomplete
 from python_core_project_new import can_create, new_project
 from python_core_project_pages import atom_feed
 from python_core_project_query import directory, parameters
+from python_core_project_query_forms import ADMIN_STATUS, STATUS, actions as query_actions
 from python_core_projects import (
     ProjectUnavailable, add_custom_fields, global_permission, project_roles, project_visibility, timestamp,
 )
@@ -45,8 +46,6 @@ CSS = STYLE + """
 .badges{display:flex;flex-wrap:wrap;gap:.4rem;margin:.35rem 0}.badges span{font-size:.82rem}
 .saved{display:flex;flex-wrap:wrap;gap:.8rem;margin:1rem 0}
 """
-STATUS = {"1": "Active", "5": "Closed", "1|5": "Active and closed"}
-ADMIN_STATUS = {**STATUS, "9": "Archived", "10": "Scheduled for deletion"}
 SCOPES = {"": "All projects", "mine": "My projects", "bookmarks": "My bookmarks"}
 
 
@@ -109,7 +108,7 @@ def _filters(result, params, *, admin=False):
         default_status = "" if "f[]" in params else "1"
     blank = "All statuses" if admin and not result.saved else "Query default"
     for key, label, choices, default in (
-        ("status", "Status", {"": blank, **statuses}, default_status),
+        ("status", "Status", {**statuses, "": blank}, default_status),
         ("id", "Projects", SCOPES, ""),
         ("is_public", "Visibility", {"": "Any visibility", "1": "Public", "0": "Private"}, ""),
         ("display_type", "Display", {"board": "Board", "list": "List"}, result.display),
@@ -246,7 +245,7 @@ def _navigation(result, params, path="/projects"):
     return "".join([*parts, "</nav>"])
 
 
-def _html(result, params, enabled, create, table, payload, session):
+def _html(result, params, enabled, create, table, payload, session, actions):
     title = result.saved["name"] if result.saved else "Projects"
     parts = [_start(title, CSS), session.workspace_nav() if session else "", f'<header><h1>{escape(title)}</h1><span class="count">{result.total} projects</span>']
     if session:
@@ -263,6 +262,8 @@ def _html(result, params, enabled, create, table, payload, session):
         for qid, label in result.queries.items():
             parts.append(f'<a href="/projects?query_id={qid}">{escape(label)}</a>')
         parts.append("</nav>")
+    if actions:
+        parts.append(f'<nav class="saved" aria-label="Query actions">{actions}</nav>')
     parts.append(_filters(result, params))
     links = {k: v for k, v in params.items() if k != "page"}
     parts.append('<nav class="tabs" aria-label="Display and exports">')
@@ -320,6 +321,7 @@ def project_directory(path, credential, route, method, query, language, headers,
         table = _table(db, caller, result) if fmt == "csv" or result.display == "list" else None
         if fmt == "csv":
             return document(table, fmt, csv)
+        actions = query_actions(db, caller, session, result)
         create = "creation" in enabled and can_create(db, caller)
         payload = None
         if result.display == "board":
@@ -327,4 +329,4 @@ def project_directory(path, credential, route, method, query, language, headers,
             if blocks:
                 payload = dict(blocks=blocks, formatting=wiki_format(db), links={}, images={}, attachments={},
                                includes={}, issues={}, recent={})
-    return _html(result, params, enabled, create, table, payload, session)
+    return _html(result, params, enabled, create, table, payload, session, actions)
