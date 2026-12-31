@@ -1017,6 +1017,16 @@ deletion default to `off`. Sign in as an active administrator and open **My acco
 
 - `read` allows directory searches, filters, saved queries, CSV export and
   **Details** with group and project roles. Treat exports as private data.
+- Set `REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE=edit` to create, edit and
+  delete global user searches from **Manage users**. This also works in
+  `read` mode. Server databases require the `CREATE_QUERY`, `UPDATE_QUERY`
+  and `DELETE_QUERY` grants. User searches always require a current
+  administrator, including searches marked public or shared with roles.
+- Apply filters and choose **Save query**. Select **Use default columns**
+  to follow the current user name format, or clear it to choose ordered
+  columns for the list and CSV. Open a saved search and choose **Edit query**
+  to update it or confirm deletion. An unsupported definition permits
+  metadata edits without replacing its filters, options or columns.
 - `edit` adds account creation, editing, preferences, lock and activation.
   Provision the [user writer and notifications](#direct-user-administration)
   first. Grant the form operations `CREATE_USER_FORM`, `UPDATE_USER_FORM`
@@ -2285,8 +2295,8 @@ The user list defaults to active accounts ordered by login. Use `limit` (default
 
 - Use `name` to search login, first name, last name and email addresses, including secondary addresses. Individual string filters accept Redmine short operators such as `login=~smith` and `mail=!*`.
 - Filter by `status`, `admin`, `auth_source_id`, `is_member_of_group`, `group_id` or the enabled `twofa_scheme`. For example, `status=1%7C3` includes both active and locked users.
-- Use `created_on` or `last_login_on` for UTC date ranges, relative periods and presence checks. Weekly filters use the first weekday of the effective Rails locale. The signed-in language override takes precedence over the account language.
-- Apply a global saved `UserQuery` with `query_id`. Legacy `name` and `group_id` and an explicit sort can override the saved settings. Keep grouped queries, custom field filters, advanced form parameters and non-UTC date comparisons on Rails. Unsupported filters are rejected to avoid returning an unfiltered page.
+- Use `created_on` or `last_login_on` for date ranges, relative periods and presence checks in the administrator’s time zone. Weekly filters use the first weekday of the effective Rails locale. The signed-in language override takes precedence over the account language.
+- Apply a global saved `UserQuery` with `query_id`. Legacy `name` and `group_id` and an explicit sort can override the saved settings. Filter by up to 16 filterable user custom fields such as `cf_41=A` or `cf_90=lw`. Keep grouped queries and unsupported advanced form parameters on Rails. Unsupported filters are rejected to avoid returning an unfiltered page.
 
 ### Custom field definitions
 
@@ -3103,7 +3113,7 @@ retrying a batch edit or copy.
 
 ### Browser saved queries
 
-Enable [browser issue reads](#browser-issue-reads), [browser time tracking](#browser-time-tracking) or [browser projects](#direct-browser-projects)
+Enable [browser issue reads](#browser-issue-reads), [browser time tracking](#browser-time-tracking), [browser projects](#direct-browser-projects) or browser user administration
 on a dedicated HTTPS origin. Set `REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE=edit`
 and restart the Python service. The default is `off`. Users can save their
 filters without enabling REST, issue changes or time entry changes.

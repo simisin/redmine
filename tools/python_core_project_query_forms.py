@@ -2,7 +2,6 @@
 """Browser controls and reversible Rails definitions for project searches."""
 
 from html import escape
-import json
 import re
 from urllib.parse import urlencode
 
@@ -13,8 +12,8 @@ from python_core_issue_list import _column_picker, _select
 from python_core_project_query import FIELDS, _columns, _condition, _fields, _order, expression
 from python_core_projects import PROJECT_FIELD, InvalidProjectQuery, global_permission
 from python_core_queries import saved_filters, saved_sort
+from python_core_query_writes import directory_definition
 from python_core_ranges import QueryDates
-from python_tracker_xml_route import _text
 
 TARGETS = {"ProjectQuery": ("projects", "Projects"), "ProjectAdminQuery": ("admin/projects", "Manage projects")}
 INPUTS = FIELDS | {"display_type"}
@@ -69,24 +68,6 @@ def actions(db, caller, session, result, *, admin=False):
 def _input(key, title, params, hint=""):
     return (f'<label>{escape(title)}<input type="text" name="{key}" maxlength="256" '
             f'value="{escape(params.get(key, ""))}" placeholder="{escape(hint)}"></label>')
-
-
-def _serialize(filters, sort, columns, group):
-    # Only validated keys and sort columns reach this writer. Quote every filter value.
-    text = "---\n" if filters else "--- {}\n"
-    for key, (op, values) in filters.items():
-        text += f"{key}:\n  :operator: {json.dumps(op)}\n  :values:\n"
-        text += "".join(f"  - {json.dumps(v, ensure_ascii=False)}\n" for v in values)
-    order = None
-    if sort:
-        order = "---\n"
-        for term in sort.split(","):
-            key, _, direction = term.partition(":")
-            order += f"- - {key}\n  - {direction or 'asc'}\n"
-    names = "---\n" + "".join(f"- :{key}\n" for key in columns) if columns else None
-    if saved_filters(text) != filters:
-        raise InvalidProjectQuery
-    return text, order, _text(names), group or None
 
 
 class Editor:
@@ -149,7 +130,7 @@ class Editor:
             _condition(key, filters[key], args, self.dates, self.fields, set(), (), statuses)
         if len(args) > MAX_VALUES or sum(bool(PROJECT_FIELD.fullmatch(k)) for k in filters) > 16:
             raise InvalidProjectQuery
-        fields = _serialize(filters, sort, columns, group)
+        fields = directory_definition(filters, sort, columns, group)
         controls = self._controls(params, available, selected, display, group)
         options = f"---\n:display_type: {display}\n" if display else "--- {}\n"
         return controls, fields, options

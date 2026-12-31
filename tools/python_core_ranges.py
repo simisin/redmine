@@ -38,12 +38,15 @@ class QueryDates:
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @cached_property
-    def day(self) -> date:
+    def zone(self):
         from python_core_time_policy import local_zone
 
         # A blank preference means server local time, including at a DST boundary.
-        zone = local_zone(self.db, self.uid, fallback=None) if self.uid else None
-        return self.now.astimezone(zone).date()
+        return local_zone(self.db, self.uid, fallback=None) if self.uid else None
+
+    @cached_property
+    def day(self) -> date:
+        return self.now.astimezone(self.zone).date()
 
     @cached_property
     def week(self) -> tuple[date, int]:
@@ -150,7 +153,7 @@ def _days(operator: str, values: list[str], today: date | QueryDates) -> tuple[d
 
 
 def range_condition(kind: str, column: str, operator: str, values: list[str], args: list,
-                    today: date | QueryDates, *, custom: bool = False) -> str:
+                    today: date | QueryDates, *, custom: bool = False, timestamp: bool = False) -> str:
     if operator in ("*", "!*"):
         if values != [""]:
             raise ValueError("Unexpected presence value")
@@ -170,6 +173,9 @@ def range_condition(kind: str, column: str, operator: str, values: list[str], ar
                 if comparison == ">":
                     day -= timedelta(days=1)
                 boundary = datetime.combine(day, time.max)
+                if timestamp and isinstance(today, QueryDates):
+                    # User timestamps are stored in UTC. Resolve each endpoint independently across DST.
+                    boundary = boundary.replace(tzinfo=today.zone).astimezone(UTC).replace(tzinfo=None)
                 args.append(boundary.isoformat(" ", timespec="seconds" if custom else "microseconds"))
                 conditions.append(f"{column} {comparison} ?")
         return " AND ".join(conditions)

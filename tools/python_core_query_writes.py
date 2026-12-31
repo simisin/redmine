@@ -172,6 +172,24 @@ def definition(params, selected, *, use_defaults, schedule=None, projects, dynam
     return text, sort, columns, params.get("group_by") or None
 
 
+def directory_definition(filters, sort, columns, group=None):
+    # Only validated keys and sort columns reach this writer. Quote every filter value.
+    text = "---\n" if filters else "--- {}\n"
+    for key, (op, values) in filters.items():
+        text += f"{key}:\n  :operator: {json.dumps(op)}\n  :values:\n"
+        text += "".join(f"  - {json.dumps(v, ensure_ascii=False)}\n" for v in values)
+    order = None
+    if sort:
+        order = "---\n"
+        for term in sort.split(","):
+            key, _, direction = term.partition(":")
+            order += f"- - {key}\n  - {direction or 'asc'}\n"
+    names = "---\n" + "".join(f"- :{key}\n" for key in columns) if columns else None
+    if saved_filters(text) != filters:
+        raise InvalidProjectQuery
+    return text, order, _text(names), group or None
+
+
 def _detach(db, qid):
     db.execute("UPDATE projects SET default_issue_query_id=NULL WHERE default_issue_query_id=?", (qid,))
 
