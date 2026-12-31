@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections import defaultdict
+from urllib.parse import parse_qsl
 
 from python_core_auth import Caller
-from python_core_projects import InvalidProjectQuery, query_parameters
+from python_core_projects import InvalidProjectQuery
 from python_core_queries import CUSTOM_FIELD, custom_condition, saved_filters, saved_query, saved_sort
 from python_core_ranges import QueryDates, range_condition, short_filter
 from python_core_text import text_expression, text_match
@@ -24,9 +26,88 @@ COLUMNS = {name: "u." + name for name in (
 COLUMNS.update({"auth_source.name": "a.name", "mail": "e.address"})
 
 
-def index_parameters(query, *, api=False):
-    allowed = INDEX_PARAMETERS if api else INDEX_PARAMETERS - {"include", "nometa"}
-    return query_parameters(query, allowed, extra=CUSTOM_FIELD, max_fields=len(allowed) + 16)
+def index_parameters(query: bytes, target: str):
+    """Parse Rails user filters without collapsing repeated values or an explicit empty list."""
+    allowed = INDEX_PARAMETERS | {"set_filter", "group_by"}
+    if target != "api":
+        allowed -= {"include", "nometa"}
+    if target == "csv":
+        allowed.update({"query_name", "encoding", "field_separator", "per_page"})
+    if len(query) > 8192 or re.search(rb"%(?![0-9a-fA-F]{2})", query):
+        raise InvalidProjectQuery
+    try:
+        pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=300, errors="strict")
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    params, columns, fields, operators, values = {}, [], None, {}, defaultdict(list)
+    aliases = {}
+    for name, value in pairs:
+        root = name.partition("[")[0]
+        canonical = {"fields": "f", "operators": "op", "values": "v", "query": "c"}.get(root, root)
+        if aliases.setdefault(canonical, root) != root:
+            raise InvalidProjectQuery
+        if "\0" in value:
+            raise InvalidProjectQuery
+        if target == "csv" and name in ("c[]", "query[column_names][]"):
+            if value in columns:
+                raise InvalidProjectQuery
+            if value:
+                columns.append(value)
+        elif name in ("f[]", "fields[]"):
+            if fields is None:
+                fields = set()
+            if value in fields:
+                raise InvalidProjectQuery
+            if value:
+                fields.add(value)
+        elif match := re.fullmatch(r"(?:op|operators)\[([a-z0-9_]+)\]", name):
+            if match[1] in operators:
+                raise InvalidProjectQuery
+            operators[match[1]] = value
+        elif match := re.fullmatch(r"(?:v|values)\[([a-z0-9_]+)\]\[\]", name):
+            values[match[1]].append(value)
+        elif (name in allowed or CUSTOM_FIELD.fullmatch(name)) and name not in params:
+            params[name] = value
+        else:
+            raise InvalidProjectQuery
+    if any(len(items) > 100 for items in values.values()):
+        raise InvalidProjectQuery
+    if (operators.keys() != (fields or set()) or values.keys() - operators.keys()
+            or params.get("field_separator", "") not in ("", ",", ";", ".")
+            or params.get("group_by") or params.get("set_filter", "1") != "1"):
+        raise InvalidProjectQuery
+    explicit = None if fields is None else {k: (v, values.get(k, [""])) for k, v in operators.items()}
+    if explicit is not None:
+        # Legacy parameters replace these predicates. Do not resurrect them in navigation.
+        for legacy, field in (("name", "name"), ("group_id", "is_member_of_group")):
+            if params.get(legacy, "").strip():
+                explicit.pop(field, None)
+    elif target == "html" and params.get("set_filter") == "1":
+        # Browsers submit unused optional inputs as empty strings.
+        params = {k: v for k, v in params.items() if v or not (k in FILTERS or CUSTOM_FIELD.fullmatch(k))}
+    if target == "html" and explicit is None and "query_id" not in params:
+        group = params.pop("group_id", "")
+        if group.strip():
+            if not _valid_id(group):
+                raise InvalidProjectQuery
+            params["is_member_of_group"] = group
+    params.pop("set_filter", None)
+    params.pop("group_by", None)
+    return params, columns, explicit
+
+
+def filter_pairs(explicit):
+    """Rebuild Rails form values for navigation, including the unfiltered state."""
+    if explicit is None:
+        return
+    if not explicit:
+        yield "f[]", ""
+    for field, (op, values) in explicit.items():
+        yield "f[]", field
+        yield f"op[{field}]", op
+        for value in values:
+            yield f"v[{field}][]", value
 
 
 def _order(sort: str) -> tuple[str, str]:
@@ -116,7 +197,7 @@ def _short(field: str, value: str) -> tuple[str, list[str]]:
 
 def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: bytes,
                *, explicit: dict | None = None) -> tuple[str, list, str]:
-    """Apply saved or short filters, followed by UsersController's legacy overrides."""
+    """Apply saved, structured or short filters, followed by UsersController's legacy overrides."""
     dates = QueryDates(db, caller.uid, language)
     sort = "login"
     custom = {key: value for key, value in params.items() if CUSTOM_FIELD.fullmatch(key)}

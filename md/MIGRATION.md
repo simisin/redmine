@@ -2302,7 +2302,15 @@ The user list defaults to active accounts ordered by login. Use `limit` (default
 - Use `name` to search login, first name, last name and email addresses, including secondary addresses. Individual string filters accept Redmine short operators such as `login=~smith` and `mail=!*`.
 - Filter by `status`, `admin`, `auth_source_id`, `is_member_of_group`, `group_id` or the enabled `twofa_scheme`. For example, `status=1%7C3` includes both active and locked users.
 - Use `created_on` or `last_login_on` for date ranges, relative periods and presence checks in the administrator’s time zone. Weekly filters use the first weekday of the effective Rails locale. The signed-in language override takes precedence over the account language.
-- Apply a global saved `UserQuery` with `query_id`. Legacy `name` and `group_id` and an explicit sort can override the saved settings. Filter by up to 16 filterable user custom fields such as `cf_41=A` or `cf_90=lw`. Keep grouped queries and unsupported advanced form parameters on Rails. Unsupported filters are rejected to avoid returning an unfiltered page.
+- Apply a global saved `UserQuery` with `query_id`. Legacy `name` and `group_id` and an explicit sort can override the saved settings. Filter by up to 16 filterable user custom fields such as `cf_41=A` or `cf_90=lw`. Keep grouped queries on Rails. Unsupported filters are rejected to avoid returning an unfiltered page.
+
+#### Structured user filters
+
+On **Manage users**, open **Advanced filters** to narrow the directory by account attributes, group, authentication source, dates and eligible custom fields. Use `~` for partial text and `|` between IDs. Applying filters does not require permission to edit accounts. To remove one condition from a structured search, use its removal link. **Reset** restores the active-account default.
+
+The HTML, JSON, XML and CSV user lists accept Rails filter arrays. For example, `/users.json?f[]=status&op[status]=%3D&v[status][]=1&v[status][]=3` returns active and locked accounts. The long names `fields[]`, `operators[field]` and `values[field][]` also work. Repeat the value parameter for multiple values. A presence test such as `f[]=last_login_on&op[last_login_on]=!*` needs no value.
+
+An explicit field list replaces the active-account default. Use `f[]=` for all statuses. Legacy `name` and `group_id` override their corresponding filters. Do not mix an explicit list with short filters, a saved query ID or duplicate aliases. The list accepts up to 300 parameter pairs, 8,192 encoded bytes and 100 values per field. Paging and CSV keep the selected filters. The browser offers **Save query** only when its editor can represent the filters without changing their meaning.
 
 ### Custom field definitions
 

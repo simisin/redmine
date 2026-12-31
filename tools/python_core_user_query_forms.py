@@ -23,26 +23,19 @@ STRINGS = {"name": "Name, login or email", "login": "Login", "firstname": "First
            "lastname": "Last name", "mail": "Email"}
 
 
-def actions(db, caller, params, saved, writable):
+def actions(db, caller, params, saved, writable, editor, explicit):
     links = []
     if writable:
         new = '<a href="/queries/new?type=UserQuery">New query</a>'
         if saved:
             links.extend([f'<a href="/queries/{saved["id"]}/edit">Edit query</a>', new])
         else:
-            fields = {k: v for k, v in params.items() if k in INPUTS or k == "sort" or CUSTOM_FIELD.fullmatch(k)}
-            if fields.get("name", "").strip():
-                # The directory's legacy search box always matches part of a name.
-                fields["name"] = "~" + fields["name"]
-            else:
-                fields.pop("name", None)
-            if params.get("group_id", "").strip():
-                fields["is_member_of_group"] = params["group_id"]
-            if any(len(v) > 256 or not v.isprintable() for v in fields.values() if v):
+            fields = editor.prefill(params, explicit)
+            if fields is None:
                 links.append(new)
             else:
                 query = urlencode({"type": "UserQuery", **fields})
-                links.append(f'<a href="/queries/new?{escape(query)}">Save query</a>')
+                links.append(f'<a href="/queries/new?{escape(query)}">Save query</a>' if len(query) <= 8192 else new)
     where, args = query_scope("UserQuery", caller, set())
     for qid, name in db.execute("SELECT q.id,q.name" + where + " ORDER BY q.name,q.id LIMIT 100", args):
         links.append(f'<a href="/users?query_id={qid}">{escape(_text(name, required=True))}</a>')
@@ -59,7 +52,7 @@ def _choice(key, title, choices, value):
 
 
 class Editor:
-    def __init__(self, db, caller, language):
+    def __init__(self, db, caller, language, *, filters_only=False):
         self.db, self.caller, self.language = db, caller, language
         settings = dict(db.execute("SELECT name,value FROM settings WHERE name IN ('user_format','twofa')"))
         self.defaults, _ = _columns(db, [], settings)
@@ -67,10 +60,10 @@ class Editor:
         if settings.get("twofa", "1") in ("1", "2", "3"):
             self.available["twofa_scheme"] = label("en", "field_twofa_scheme")
         self.custom = {}
-        for fid, name, kind, enabled in bounded_rows(db, """
-            SELECT id,name,field_format,is_filter FROM custom_fields
-            WHERE type='UserCustomField' ORDER BY position,id
-        """, ()):
+        fields = "SELECT id,name,field_format,is_filter FROM custom_fields WHERE type='UserCustomField'"
+        if filters_only:
+            fields += " AND is_filter=TRUE"
+        for fid, name, kind, enabled in bounded_rows(db, fields + " ORDER BY position,id", ()):
             key = f"cf_{fid}"
             if kind in ("string", "text", "link", "progressbar", "list", "int", "float", "date", "bool",
                         "enumeration", "attachment"):
@@ -89,18 +82,41 @@ class Editor:
             return _short(key, raw)
         raise InvalidProjectQuery
 
+    def _compact(self, filters):
+        params = {"status": ""}
+        for key, (op, values) in filters.items():
+            raw = ("" if op == "=" else op) + "|".join(values)
+            if not raw or self._expression(key, raw) != (op, values):
+                raise InvalidProjectQuery
+            params[key] = raw
+        return params
+
+    def prefill(self, params, explicit):
+        """Offer Save only when the editor can reproduce the selected rows."""
+        fields = {k: v for k, v in params.items() if k in INPUTS or k == "sort" or CUSTOM_FIELD.fullmatch(k)}
+        if explicit is not None:
+            try:
+                fields.update(self._compact(explicit))
+            except (InvalidProjectQuery, ValueError, OverflowError):
+                return None
+        if params.get("name", "").strip():
+            fields["name"] = "~" + params["name"]
+        elif "name" in params and (explicit is None or "name" not in explicit):
+            fields.pop("name", None)
+        if params.get("group_id", "").strip():
+            fields["is_member_of_group"] = params["group_id"]
+        if any(len(v) > 256 or not v.isprintable() for v in fields.values() if v):
+            return None
+        return fields
+
     def restore(self, row):
         """Keep the full stored definition when any part cannot round-trip."""
         if row["group_by"] or row["options"] not in (None, "", "--- {}\n", "---\n:display_type: list\n"):
             return None
         try:
-            params = {"sort": saved_sort(row["sort_criteria"], "login", user_query=True), "status": ""}
             filters = saved_filters(row["filters"]) if row["filters"] is not None else {"status": ("=", ["1"])}
-            for key, (op, values) in filters.items():
-                raw = ("" if op == "=" else op) + "|".join(values)
-                if not raw or self._expression(key, raw) != (op, values):
-                    return None
-                params[key] = raw
+            params = self._compact(filters)
+            params["sort"] = saved_sort(row["sort_criteria"], "login", user_query=True)
             if columns := _preferences(row["column_names"]):
                 params["c[]"] = columns
             self.definition(params)
@@ -133,23 +149,28 @@ class Editor:
             raise InvalidProjectQuery from error
         return self._controls(params, columns), fields, None
 
-    def _controls(self, params, columns):
-        controls = [
-            _choice("status", "Status", {"": "No status filter", **STATES}, params["status"]),
-            _choice("admin", "Administrator", {"": "Either", "1": "Yes", "0": "No"}, params.get("admin", "")),
-        ]
+    def filter_controls(self, params, *, editing=False):
+        controls = [_choice("admin", "Administrator", {"": "Either", "1": "Yes", "0": "No"}, params.get("admin", ""))]
         for key, title in STRINGS.items():
-            controls.append(_input(key, title, params, "Contains text" if key == "name" else "Exact or ~partial"))
+            if key != "name" or editing:
+                controls.append(_input(key, title, params, "Contains text" if key == "name" else "Exact or ~partial"))
         for key, title in (("auth_source_id", "Authentication source"), ("is_member_of_group", "Group")):
             controls.append(_input(key, title, params, "IDs like 1|2, * for any, !* for none"))
         if "twofa_scheme" in self.available:
             controls.append(_input("twofa_scheme", "Two-factor authentication", params, "totp, * or !*"))
         controls.extend([past_date_input("created_on", "Created", params),
-                         past_date_input("last_login_on", "Last sign-in", params),
-                         _input("sort", "Sort by", params, "lastname,firstname,login")])
+                         past_date_input("last_login_on", "Last sign-in", params)])
         for index, key in enumerate(self.custom):
             if index < 64 or key in params:
                 controls.append(_input(key, self.available[key], params))
+        return "".join(controls)
+
+    def _controls(self, params, columns):
+        controls = [
+            _choice("status", "Status", {"": "No status filter", **STATES}, params["status"]),
+            self.filter_controls(params, editing=True),
+            _input("sort", "Sort by", params, "lastname,firstname,login"),
+        ]
         checked = " checked" if "c[]" not in params or "default_columns" in params else ""
         controls.append(f'<label class="wide"><input type="checkbox" name="default_columns" value="1"{checked}>'
                         'Use default columns (clear to save the selection below)</label>')

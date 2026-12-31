@@ -161,11 +161,11 @@ def read_user_index(path: Path, extension: str, query: bytes, nometa: bool, avat
             raise LoginRequired
         if not caller.admin:
             raise ProjectUnavailable
-        params = index_parameters(query, api=True)
+        params, _, explicit = index_parameters(query, "api")
         if params.get("include", "") not in ("", "auth_source"):
             raise InvalidProjectQuery
         offset, limit = pagination(params)
-        where, args, order = user_query(db, caller, params, language)
+        where, args, order = user_query(db, caller, params, language, explicit=explicit)
         metadata = {}
         if not (nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + where, args).fetchone()[0]

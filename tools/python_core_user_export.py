@@ -3,16 +3,14 @@
 
 import re
 from collections import defaultdict
-from urllib.parse import parse_qsl
 
 from python_catalog import MAX_VALUES
 from python_core_custom_fields import _settings
 from python_core_issue_columns import _preferences
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery
-from python_core_queries import CUSTOM_FIELD
 from python_core_time_columns import CSVTooLarge, csv_document, date_cells
-from python_core_user_query import INDEX_PARAMETERS, user_query
+from python_core_user_query import index_parameters, user_query
 from python_core_wiki_names import _titleize
 from python_core_wiki_render import MAX_OUTPUT
 
@@ -20,56 +18,6 @@ MAX_COLUMNS = 256
 BASE = ("login", "firstname", "lastname", "mail", "admin", "created_on", "updated_on",
         "last_login_on", "passwd_changed_on", "status", "auth_source.name")
 STATES = {1: "status_active", 2: "status_registered", 3: "status_locked"}
-PARAMS = (INDEX_PARAMETERS - {"include", "nometa"}) | {
-    "query_name", "encoding", "field_separator", "set_filter", "group_by", "per_page",
-}
-
-
-def _parse(query):
-    if len(query) > 8192 or re.search(rb"%(?![0-9a-fA-F]{2})", query):
-        raise InvalidProjectQuery
-    try:
-        pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=300, errors="strict")
-    except ValueError as error:
-        raise InvalidProjectQuery from error
-    params, columns, fields, operators, values = {}, [], None, {}, defaultdict(list)
-    aliases = {}
-    for name, value in pairs:
-        root = name.partition("[")[0]
-        canonical = {"fields": "f", "operators": "op", "values": "v", "query": "c"}.get(root, root)
-        if aliases.setdefault(canonical, root) != root:
-            raise InvalidProjectQuery
-        if "\0" in value:
-            raise InvalidProjectQuery
-        if name in ("c[]", "query[column_names][]"):
-            if value in columns:
-                raise InvalidProjectQuery
-            if value:
-                columns.append(value)
-        elif name in ("f[]", "fields[]"):
-            if fields is None:
-                fields = set()
-            if value in fields:
-                raise InvalidProjectQuery
-            if value:
-                fields.add(value)
-        elif match := re.fullmatch(r"(?:op|operators)\[([a-z0-9_]+)\]", name):
-            if match[1] in operators:
-                raise InvalidProjectQuery
-            operators[match[1]] = value
-        elif match := re.fullmatch(r"(?:v|values)\[([a-z0-9_]+)\]\[\]", name):
-            values[match[1]].append(value)
-        elif (name in PARAMS or CUSTOM_FIELD.fullmatch(name)) and name not in params:
-            params[name] = value
-        else:
-            raise InvalidProjectQuery
-    if (operators.keys() != (fields or set()) or values.keys() - operators.keys()
-            or params.get("field_separator", "") not in ("", ",", ";", ".")
-            or params.get("group_by") or params.get("set_filter", "1") != "1"):
-        raise InvalidProjectQuery
-    explicit = None if fields is None else {k: (v, values.get(k, [""])) for k, v in operators.items()}
-    return params, columns, explicit
 
 
 def _bounded(db, sql, args=()):
@@ -162,7 +110,7 @@ def _custom_values(db, rows, custom, locale, day):
 
 
 def user_export(db, caller, query, language):
-    params, selected, explicit = _parse(query)
+    params, selected, explicit = index_parameters(query, "csv")
     where, args, order = user_query(db, caller, params, language, explicit=explicit)
     title = params.get("query_name", "").strip()
     if "query_id" in params:

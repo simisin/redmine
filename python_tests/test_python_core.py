@@ -1368,6 +1368,77 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             for query in ("twofa_scheme=*", "sort=twofa_scheme", "created_on=nw", "query_id=9"):
                 self.assertEqual(400, (await client.get("/users.json?" + query, headers=key)).status_code)
 
+    async def test_structured_user_filters_share_json_xml_csv_and_legacy_overrides(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            INSERT INTO users(id,type,status,admin,login) VALUES(24,'User',3,0,'locked');
+            INSERT INTO groups_users VALUES(40,21);
+            UPDATE custom_fields SET is_filter=1 WHERE id=41;
+            UPDATE users SET created_on='2015-04-01 12:00:00' WHERE id=21;
+            INSERT INTO user_preferences(user_id,time_zone) VALUES(23,'UTC');
+        """)
+        status = "f[]=status&op[status]=%3D&v[status][]=1&v[status][]=3"
+        async with self._user_editor_client() as client:
+            for query, ids in (
+                ("set_filter=1", [23, 21]),
+                ("f[]=", [24, 23, 21]),
+                ("fields[]=&operators[login]=%3D&fields[]=login&values[login][]=locked", [24]),
+                (status + "&f[]=admin&op[admin]=!&v[admin][]=1", [24, 21]),
+                ("f[]=status&op[status]=!&v[status][]=1", [24]),
+                ("f[]=last_login_on&op[last_login_on]=!*", [24, 23, 21]),
+                ("f[]=created_on&op[created_on]=%3E%3C&v[created_on][]=2015-03-31&v[created_on][]=2015-04-01", [21]),
+                ("f[]=cf_41&op[cf_41]=%3D&v[cf_41][]=B&v[cf_41][]=C", [21]),
+                ("f[]=name&op[name]=~&v[name][]=locked&name=owner%40", [23]),
+                ("f[]=is_member_of_group&op[is_member_of_group]=!*&group_id=40", [21]),
+                ("f[]=mail&op[mail]=%3D&v[mail][]=other%40example.test", [21]),
+            ):
+                data = await client.get("/users.json?" + query, headers=key)
+                self.assertEqual(200, data.status_code, query)
+                self.assertEqual("private, no-store", data.headers["cache-control"])
+                self.assertEqual(ids, [u["id"] for u in data.json()["users"]], query)
+                self.assertEqual(len(ids), data.json()["total_count"])
+                xml = await client.get("/users.xml?" + query, headers=oauth)
+                self.assertEqual(200, xml.status_code, query)
+                self.assertEqual(ids, [int(n.text) for n in ElementTree.fromstring(xml.content).findall("user/id")])
+                export = await client.get("/users.csv?" + query + "&c[]=login", headers=oauth)
+                self.assertEqual(200, export.status_code, query)
+                self.assertEqual([u["login"] for u in data.json()["users"]], export.text.splitlines()[1:])
+            page = "/users.json?" + status + "&limit=1&page=2&nometa=1&sort=login:desc"
+            result = await client.get(page, headers=key)
+            self.assertEqual({"users"}, result.json().keys())
+            self.assertEqual(23, result.json()["users"][0]["id"])
+            head = await client.head(page, headers=key)
+            self.assertEqual(200, head.status_code)
+            self.assertFalse(head.content)
+            self.assertEqual(str(len(result.content)), head.headers["content-length"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual(403, (await client.get(page, headers=oauth)).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=23;")
+            self.assertEqual(403, (await client.get(page, headers=key)).status_code)
+
+    async def test_structured_user_filters_reject_ambiguous_or_invalid_input(self):
+        _, key = self._user_write_credentials()
+        self.db.executescript("INSERT INTO settings VALUES('twofa','0');")
+        async with self._user_editor_client() as client:
+            for query in (
+                "f[]=status", "f[]=status&f[]=status&op[status]=*", "v[login][]=test",
+                "f[]=login&op[login]=%3D&op[login]=!&v[login][]=test",
+                "f[]=mail&op[mail]=*&v[status][]=1", "fields[]=mail&f[]=&op[mail]=*",
+                "f[]=mail&op[mail]=*&operators[login]=*", "f[]=login&op[login]=~&v[login][]=x&values[login][]=y",
+                "f[]=login&op[login]=%3D&v[login]=test", "f[]=login&op[login]=~&v[login][]=%FF",
+                "f[]=login&op[login]=~&v[login][]=%ZZ", "f[]=login&op[login]=~&v[login][]=x%00",
+                "f[]=hashed_password&op[hashed_password]=*", "f[]=cf_42&op[cf_42]=*",
+                "f[]=twofa_scheme&op[twofa_scheme]=*", "f[]=status&op[status]=%3D&v[status][]=9",
+                "f[]=login&op[login]=%3D" + "&v[login][]=a" * 101, "f[]=" + "&f[]=" * 300,
+                "f[]=&query_id=1", "f[]=&login=test", "f[]=&cf_41=A", "set_filter=2", "group_by=status",
+            ):
+                for path in ("/users.json", "/users.xml", "/users", "/users.csv"):
+                    response = await client.get(path + "?" + query, headers=key)
+                    self.assertEqual(400, response.status_code, (path, query))
+                    self.assertNotIn("owner@example.test", response.text)
+            for target in ("/users.json?c[]=login", "/users?include=auth_source", "/users.xml?encoding=UTF-8"):
+                self.assertEqual(400, (await client.get(target, headers=key)).status_code)
+
     async def test_authenticated_user_query_obeys_forced_week_start(self):
         _, key = self._account_credentials()
         self.db.executescript("""
@@ -22725,6 +22796,47 @@ Last & final' WHERE id=1;
             edit = await client.get(f"/queries/{url.split('=')[1]}/edit")
             self.assertIn('value="~One|Two"', edit.text)
             self.assertNotIn("keep_definition", edit.text)
+
+    async def test_structured_user_filters_keep_browser_navigation_export_and_save(self):
+        password, _ = self._user_query_login()
+        async with self._browser(browser_user_admin_mode="read", browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            flags = "fields[]=status&operators[status]=%3D&values[status][]=1&values[status][]=3"
+            page = await client.get("/users?" + flags + "&limit=1")
+            self.assertEqual(200, page.status_code)
+            self.assertIn('id="user-24"', page.text)
+            self.assertIn("type=UserQuery&amp;status=1%7C3", page.text)
+            export = page.text.split('action="/users.csv">')[1].split("</form>")[0]
+            for value in ("1", "3"):
+                self.assertIn(f'name="v[status][]" value="{value}"', export)
+            self.assertNotIn('name="limit"', export)
+            link = html.unescape(page.text.split('">Next</a>')[0].rsplit('href="', 1)[1])
+            second = await client.get(link)
+            self.assertIn('id="user-23"', second.text)
+            self.assertIn("2–2 of 3", second.text)
+            self.assertNotIn('name="status"', second.text)
+            clear = html.unescape(second.text.split('aria-label="Remove status = 1, 3" href="')[1].split('"')[0])
+            cleared = await client.get(clear)
+            self.assertIn('id="user-24"', cleared.text)
+            self.assertIn('name="f[]" value=""', cleared.text)
+            self.assertIn('type=UserQuery&amp;status=">Save query', cleared.text)
+            multi = await client.get("/users?" + flags + "&fields[]=login&operators[login]=%3D&values[login][]=locked")
+            self.assertIn('id="user-24"', multi.text)
+            self.assertNotIn('id="user-21"', multi.text)
+            remove = html.unescape(multi.text.split('aria-label="Remove login = locked" href="')[1].split('"')[0])
+            self.assertIn("1–3 of 3", (await client.get(remove)).text)
+            literal = await client.get("/users?f[]=login&op[login]=%3D&v[login][]=a%7Cb%3Ctag%3E")
+            self.assertIn("a|b&lt;tag&gt;", literal.text)
+            self.assertNotIn("Save query", literal.text)
+            self.assertIn("New query", literal.text)
+            advanced = await client.get("/users?set_filter=1&login=~tes&admin=&cf_41=A&created_on=&group_id=")
+            self.assertIn('class="advanced" open', advanced.text)
+            self.assertIn("Skills &lt;team&gt;", advanced.text)
+            self.assertIn('id="user-21"', advanced.text)
+            self.assertNotIn('id="user-23"', advanced.text)
+            self.assertNotIn('name="login" value="~tes"', advanced.text.split('action="/users.csv">')[0])
+            self.assertIn('name="login" value="~tes"', advanced.text.split('action="/users.csv">')[1])
+            self.assertEqual(400, (await client.get("/users?group_id=-1")).status_code)
 
     async def test_user_query_editor_protects_unsupported_options_and_columns(self):
         password, _ = self._user_query_login()
