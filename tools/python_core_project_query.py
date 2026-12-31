@@ -13,7 +13,7 @@ from python_core_projects import (
     ALL_PROJECTS, PROJECT_FIELD, PROJECT_FIELDS, SELECT, SORT_COLUMNS,
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_visibility,
 )
-from python_core_queries import custom_condition, custom_expression, saved_filters, saved_query, saved_sort
+from python_core_queries import custom_condition, custom_expression, query_scope, saved_filters, saved_query, saved_sort
 from python_core_ranges import QueryDates, range_condition, short_filter
 from python_core_search import _bookmarks
 from python_core_text import text_expression, text_match
@@ -59,29 +59,27 @@ def parameters(query, csv):
 
 def _queries(db, caller, params, settings, admin):
     kind = "ProjectAdminQuery" if admin else "ProjectQuery"
-    names = {}
-    for qid, title in bounded_rows(db, """
-        SELECT id,name FROM queries WHERE type=? AND project_id IS NULL AND (
-            ? OR visibility=2 OR (visibility=0 AND user_id=?) OR (visibility=1 AND EXISTS (
-                SELECT 1 FROM queries_roles qr JOIN member_roles mr ON mr.role_id=qr.role_id
-                JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
-                WHERE qr.query_id=queries.id AND m.user_id=? AND p.status<>9)))
-        ORDER BY name,id""", (kind, caller.admin, caller.uid, caller.uid), MAX_ROWS):
-        names[str(qid)] = title
+    where, args = query_scope(kind, caller, set())
+    rows = bounded_rows(db, "SELECT q.id,q.name" + where + " ORDER BY q.name,q.id", args, MAX_ROWS)
+    names = {str(qid): title for qid, title in rows}
     raw = params.get("query_id")
-    if not admin and not raw and "set_filter" not in params and not params.get("without_default"):
-        personal = stored_option(db, caller.uid, "default_project_query")
-        if personal in names:
-            raw = personal
-        else:
+    # Rails checks instance visibility for a known ID, even when it is absent
+    # from the sidebar. Only unavailable preferences may fall back silently.
+    if raw:
+        saved_query(db, kind, raw, None, caller, {})
+    elif not admin and "set_filter" not in params and not params.get("without_default"):
+        raw = stored_option(db, caller.uid, "default_project_query")
+        if raw:
+            try:
+                saved_query(db, kind, raw, None, caller, {})
+            except (InvalidProjectQuery, ProjectNotFound, ProjectUnavailable):
+                raw = None
+        if not raw:
             site = settings.get("default_project_query")
             if site in names and db.execute("SELECT 1 FROM queries WHERE id=? AND visibility=2", (site,)).fetchone():
                 raw = site
     if not raw:
         return names, None
-    saved_query(db, kind, raw, None, caller, {})
-    if raw not in names:
-        raise ProjectNotFound
     params["query_id"] = raw
     row = db.execute("SELECT * FROM queries WHERE id=?", (raw,)).fetchone()
     return names, row

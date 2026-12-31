@@ -1857,7 +1857,13 @@ Filter by `spent_on`, `hours` and `comments` with the date, duration and text op
 
 For spent dates and project creation or update dates, use `w` for this week, `lw` for last week or `l2w` for the two complete weeks before this one. Eligible custom dates also accept `nw` for next week. Relative dates use the viewer's time zone or server local time when unset. Weeks follow the effective language, including any enforced site language, independently of the calendar display preference. On REST requests, `from` and `to` take precedence over `spent_on`.
 
-Use `/queries.json` or `/queries.xml` to list public saved issue queries by name. Set `type=TimeEntryQuery` to list saved time entry queries. The list includes global queries and queries from public projects where the anonymous viewer has access to the relevant module. Pagination and metadata suppression work as on issue lists.
+#### Saved query catalog
+
+Use `/queries.json` or `/queries.xml` to list saved searches by name. The default is `IssueQuery`. Use `type=ProjectQuery` for project searches or `type=TimeEntryQuery` for time entries. Anonymous requests list public searches only. Issue and time searches can also belong to a project where the viewer has access to the relevant module. The catalog filters rows before counting and pagination. Use `nometa=1` to omit pagination metadata.
+
+The catalog also accepts `ProjectAdminQuery` and `UserQuery`. Both return empty lists to non-administrators, even for searches marked public. An administrator can list every search of these two types. For other types the list excludes other users' private searches even for administrators. The built-in types also accept their singular and plural snake_case names, such as `project_admin_query` and `project_admin_queries`.
+
+The project sidebar follows list visibility. Opening a known project search or applying a personal default checks that individual search again. An administrator can open a private search by ID even if it is absent from the sidebar. If a personal default becomes inaccessible, the project directory tries the public site default. An explicit ID still requires access.
 
 Use `/projects/1/time_entries.xml?query_id=10` to run a public saved time entry query. Global queries also work on `/time_entries.json`. Project queries require the matching project scope. The reader accepts the time entry filters above, project inclusion and exclusion, and project subtree switches. For anonymous requests, `me` resolves to zero in user and author filters. A grouped query sorts by project, activity, user or spent date before paging the flat list. The group key defaults to ascending except for spent date, which defaults to descending. Override the order with `sort`.
 
@@ -4296,7 +4302,7 @@ The attachment detail switch requires the matching read-only store at `REDMINE_P
 Set each switch independently to `oauth` or `oauth+api-key`. Both default to `off` and use the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads).
 
 - `REDMINE_PYTHON_CORE_TIME_ENTRY_MODE` covers GET and HEAD on `/time_entries`, `/projects/{id-or-identifier}/time_entries` and `/time_entries/{id}` in JSON and XML.
-- `REDMINE_PYTHON_CORE_QUERY_MODE` covers GET and HEAD on `/queries.json` and `/queries.xml` for `IssueQuery` (default) and `TimeEntryQuery`. Executing a saved query uses the switch for its target resource.
+- `REDMINE_PYTHON_CORE_QUERY_MODE` covers GET and HEAD on `/queries.json` and `/queries.xml` for all five [built-in query types](#saved-query-catalog). Administrator-only searches require an administrator account and, for OAuth, the `admin` scope. Executing a saved query uses the switch for its target resource.
 
 Apply `view_time_entries` within active and closed projects. The same predicate limits time entry counts, pages, details and issue hour totals. Own-only access uses the worker's `user_id` because a different user can record the time. Use `user_id=me` for work performed and `author_id=me` for entries recorded by the caller. Filter the worker by group with `user.group` or by role in the entry's project with `user.role`. Both accept numeric IDs, alternatives, exclusions, `*` and `!*`. Visible entries retain the linked issue ID even without `view_issues`.
 

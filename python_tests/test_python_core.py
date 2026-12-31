@@ -29067,6 +29067,102 @@ db.close()
         self.assertEqual(503, (await self.client.get("/roles/9.json")).status_code)
         self.assertEqual(503, (await self.client.get("/projects/1/memberships.xml")).status_code)
 
+    async def test_directory_query_catalog_limits_metadata_and_live_grants(self):
+        oauth, key = self._directory_credentials()
+        self.db.executescript("""
+            INSERT INTO queries(id,type,name,visibility,user_id) VALUES
+                (33,'ProjectQuery','My search',0,21),
+                (34,'ProjectAdminQuery','Admin only',2,21),
+                (35,'ProjectAdminQuery','Management',0,21),
+                (36,'UserQuery','Accounts & roles',0,21),
+                (37,'UserQuery','Shared',1,21),
+                (38,'UserQuery','Everyone',2,23);
+            INSERT INTO queries_roles VALUES(37,9);
+        """)
+        path = "/queries.json?type="
+        async with self._account_client("off", query_mode="oauth+api-key") as client:
+            async def check(kind, ids, auth=None):
+                response = await client.get(path + kind, headers=auth)
+                self.assertEqual(200, response.status_code, kind)
+                if auth:
+                    self.assertEqual("private, no-store", response.headers["cache-control"])
+                    self.assertNotIn("etag", response.headers)
+                data = response.json()
+                self.assertEqual(len(ids), data["total_count"])
+                self.assertEqual(ids, [item["id"] for item in data["queries"]], kind)
+                return response
+
+            public = await check("ProjectQuery", [30])
+            self.assertEqual(304, (await client.get(path + "project_queries", headers={
+                "If-None-Match": public.headers["etag"],
+            })).status_code)
+            await check("project_query", [30, 33, 32], oauth)
+            await check("ProjectQuery", [30, 31, 32], key)
+            for kind, ids in (("ProjectAdminQuery", [34, 35]), ("UserQuery", [36, 38, 37])):
+                await check(kind, [])
+                await check(kind, [], oauth)
+                await check(kind, ids, key)
+            page = await client.get(path + "user_queries&limit=1&page=2", headers=key)
+            self.assertEqual(3, page.json()["total_count"])
+            self.assertEqual([38], [item["id"] for item in page.json()["queries"]])
+            self.assertEqual(1, page.json()["offset"])
+            head = await client.head(path + "UserQuery&limit=1&page=2", headers=key)
+            self.assertEqual(200, head.status_code)
+            self.assertFalse(head.content)
+            self.assertEqual(str(len(page.content)), head.headers["content-length"])
+            xml = await client.get("/queries.xml?type=user_query&nometa=1", headers=key)
+            self.assertIn("Accounts &amp; roles", xml.text)
+            self.assertNotIn("total_count", xml.text)
+            self.assertNotIn("Admin only", xml.text)
+            for invalid in ("", "Query", "PluginQuery", "UserQuery&type=ProjectQuery", "user_queries&offset=bad"):
+                self.assertEqual(400, (await client.get(path + invalid, headers=key)).status_code, invalid)
+            self.db.executescript("DELETE FROM queries_roles WHERE query_id=32;")
+            await check("ProjectQuery", [30, 33], oauth)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            await check("UserQuery", [], oauth)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            await check("user_query", [36, 38, 37], oauth)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id IN (21,23);")
+            await check("project_admin_queries", [], key)
+            await check("user_query", [], oauth)
+            self.db.executescript("UPDATE oauth_access_tokens SET revoked_at=datetime('now');")
+            self.assertEqual(401, (await client.get(path + "UserQuery", headers=oauth)).status_code)
+        self.assertEqual(403, (await self.client.get(path + "UserQuery", headers=key)).status_code)
+
+    async def test_directory_query_catalog_and_sidebar_distinguish_private_project_queries(self):
+        password, _ = self._browser_project_login(admin=True)
+        self.db.executescript("""
+            INSERT INTO queries(id,type,name,visibility,user_id) VALUES
+                (33,'ProjectAdminQuery','Private admin search',0,23);
+        """)
+        async with self._browser(browser_project_mode="read", browser_project_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/projects")
+            self.assertIn("Team projects", page.text)
+            self.assertNotIn("Restricted query", page.text)
+            self.assertNotIn("Private admin search", page.text)
+            self.assertIn("Private admin search", (await client.get("/admin/projects")).text)
+            self.assertEqual(200, (await client.get("/projects?query_id=31")).status_code)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('default_project_query','30');
+                UPDATE user_preferences SET others=others || ':default_project_query: 31\n' WHERE user_id=21;
+            """)
+            default = await client.get("/projects")
+            self.assertIn("<h1>Restricted query</h1>", default.text)
+            self.assertNotIn('href="/projects?query_id=31"', default.text)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.get("/projects?query_id=31")).status_code)
+            self.assertIn("<h1>Favorite projects</h1>", (await client.get("/projects")).text)
+            self.db.executescript("""
+                UPDATE user_preferences SET others=replace(others,'query: 31','query: 32') WHERE user_id=21;
+                UPDATE queries SET user_id=21 WHERE id=32;
+                DELETE FROM queries_roles WHERE query_id=32;
+            """)
+            fallback = await client.get("/projects")
+            self.assertIn("<h1>Favorite projects</h1>", fallback.text)
+            self.assertIn('href="/projects?query_id=32"', fallback.text)
+            self.assertEqual(403, (await client.get("/projects?query_id=32")).status_code)
+
     async def test_saved_query_visibility_before_paging_and_revalidation(self):
         original = await self.client.get("/queries.json")
         self.assertEqual([4, 1], [q["id"] for q in original.json()["queries"]])

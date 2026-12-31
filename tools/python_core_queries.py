@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Public saved query listings and a bounded subset of Rails issue filters."""
+"""Caller-specific saved query listings and a bounded subset of Rails issue filters."""
 
 from __future__ import annotations
 
@@ -19,6 +19,14 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 QUERY_PATH = re.compile(r"/queries\.(json|xml)")
+# Limit Rails' subclass inflections to the built-in query types.
+QUERY_TYPES = {
+    alias: kind
+    for prefix, kind in (("issue", "IssueQuery"), ("time_entry", "TimeEntryQuery"),
+                         ("project", "ProjectQuery"), ("project_admin", "ProjectAdminQuery"), ("user", "UserQuery"))
+    for alias in (kind, prefix + "_query", prefix + "_queries")
+}
+ADMIN_QUERIES = {"ProjectAdminQuery", "UserQuery"}
 CUSTOM_FIELD = re.compile(r"cf_([1-9][0-9]{0,17})")
 PRIMARY_FIELD = r"cf_[1-9][0-9]{0,17}(?:\.(?:status|due_date|cf_[1-9][0-9]{0,17}))?"
 ISSUE_FILTER = re.compile(
@@ -41,25 +49,41 @@ class SavedIssueQuery:
     projects: dict[str, tuple[str, list[str]]]
 
 
-def query_page(db: sqlite3.Connection, params: dict, projects: set[int], nometa: bool,
-               caller: Caller | None) -> tuple[list, dict]:
-    offset, limit = pagination(params)
-    marks = ",".join("?" for _ in projects) or "NULL"
-    where = f" FROM queries q WHERE q.type=? AND (q.project_id IS NULL OR q.project_id IN ({marks}))"
-    args = [params.get("type", "IssueQuery"), *projects]
+def query_scope(kind: str, caller: Caller | None, projects: set[int], *, catalog=False) -> tuple[str, list]:
+    """Apply Rails class visibility before counting, paging or building menus."""
+    where = " FROM queries q WHERE q.type=?"
+    args = [kind]
+    if kind in ADMIN_QUERIES:
+        # These classes override Query.visible. Their sidebars still require global queries.
+        if not caller or not caller.admin:
+            return where + " AND 1=0", args
+        return (where if catalog else where + " AND q.project_id IS NULL"), args
+    if projects:
+        marks = ",".join("?" for _ in projects)
+        where += f" AND (q.project_id IS NULL OR q.project_id IN ({marks}))"
+        args.extend(projects)
+    else:
+        where += " AND q.project_id IS NULL"
     # Query.visible excludes other users' private queries even for administrators.
     if not caller:
         where += " AND q.visibility=2"
     elif caller.admin:
         where += " AND (q.visibility<>0 OR q.user_id=?)"
-        args.append(caller.user["id"])
+        args.append(caller.uid)
     else:
         where += """ AND (q.visibility=2 OR q.user_id=? OR (q.visibility=1 AND EXISTS (
             SELECT 1 FROM queries_roles qr JOIN member_roles mr ON mr.role_id=qr.role_id
             JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
             WHERE qr.query_id=q.id AND m.user_id=? AND p.status<>9
             AND (q.project_id IS NULL OR q.project_id=m.project_id))))"""
-        args.extend([caller.user["id"]] * 2)
+        args.extend([caller.uid] * 2)
+    return where, args
+
+
+def query_page(db: sqlite3.Connection, params: dict, projects: set[int], nometa: bool,
+               caller: Caller | None) -> tuple[list, dict]:
+    offset, limit = pagination(params)
+    where, args = query_scope(params.get("type", "IssueQuery"), caller, projects, catalog=True)
     metadata = {}
     if not (nometa or params.get("nometa", "").strip()):
         total = db.execute("SELECT count(*)" + where, args).fetchone()[0]

@@ -9705,6 +9705,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     issue.update_column(:is_private, private_before) unless private_before.nil?
   end
 
+  test 'native directory query catalogs match Rails visibility and inflections' do
+    https!
+    rows = []
+    user = User.generate!
+    role = Role.generate!
+    membership = User.add_to_project(user, Project.find(1), role)
+    rows << ProjectQuery.generate!(:name => 'A public project search', :visibility => Query::VISIBILITY_PUBLIC)
+    rows << ProjectQuery.generate!(:name => 'B role search', :visibility => Query::VISIBILITY_ROLES, :roles => [role])
+    rows << ProjectQuery.generate!(:name => 'C my search', :user => user, :visibility => Query::VISIBILITY_PRIVATE)
+    rows << ProjectQuery.generate!(:name => 'D another private search', :visibility => Query::VISIBILITY_PRIVATE)
+    [ProjectAdminQuery, UserQuery].each do |klass|
+      rows << klass.generate!(:name => 'Admin & private', :visibility => Query::VISIBILITY_PRIVATE)
+      rows << klass.generate!(:name => 'Marked public', :user => user, :visibility => Query::VISIBILITY_PUBLIC)
+    end
+    paths = %w[/queries.json?type=ProjectQuery /queries.xml?type=project_query&limit=1&page=2
+               /queries.json?type=project_queries&offset=1&nometa=1
+               /queries.json?type=ProjectAdminQuery /queries.xml?type=project_admin_queries
+               /queries.json?type=project_admin_query&limit=1 /queries.xml?type=UserQuery
+               /queries.json?type=user_query /queries.xml?type=user_queries&nometa=1
+               /queries.json?type=issue_query /queries.xml?type=issue_queries
+               /queries.json?type=time_entry_query /queries.xml?type=time_entry_queries]
+    assert_catalog_parity(paths)
+    key = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => key.value}
+    assert_authenticated_parity(paths, headers)
+    membership.destroy!
+    assert_authenticated_parity(paths.first(3), headers)
+    user.update_column(:admin, true)
+    assert_authenticated_parity(paths, headers)
+  ensure
+    https!(false)
+    rows&.each(&:destroy!)
+    key&.destroy!
+    membership&.destroy! unless membership&.destroyed?
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'native saved query indexes follow grants and pagination' do
     paths = %w[/queries.json /queries.xml /queries.xml?limit=2&page=2 /queries.json?offset=1&nometa=1
                /queries.json?type=IssueQuery /queries.xml?type=TimeEntryQuery]

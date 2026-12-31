@@ -18,7 +18,9 @@ from python_core_locale import anonymous_name, caller_language
 import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
 from python_core_query_defaults import default_issue_query
-from python_core_queries import CONDITIONS, ISSUE_FILTER, ISSUE_DATES, apply_conditions, custom_group, query_page, saved_issue_query
+from python_core_queries import (
+    CONDITIONS, ISSUE_FILTER, ISSUE_DATES, QUERY_TYPES, apply_conditions, custom_group, query_page, saved_issue_query,
+)
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
     global_permission, project_visibility, resource_snapshot,
@@ -555,12 +557,15 @@ def read_relations(path: Path, route: re.Match[str], query: bytes,
 def read_queries(path: Path, extension: str, query: bytes, nometa: bool,
                  credential: tuple[bytes, bytes] | None = None) -> bytes:
     params = query_parameters(query, {"type", "page", "offset", "limit", "nometa"})
-    kind = params.get("type", "IssueQuery")
-    if kind not in {"IssueQuery", "TimeEntryQuery"}:
+    kind = QUERY_TYPES.get(params.get("type", "IssueQuery"))
+    if kind is None:
         raise InvalidProjectQuery
+    params["type"] = kind
     with resource_snapshot(path, credential) as (db, caller):
-        access = project_access(db, time_only=kind == "TimeEntryQuery", caller=caller)
-        projects = set(access.trackers) if kind == "IssueQuery" else access.show_hours
+        projects = set()
+        if kind in ("IssueQuery", "TimeEntryQuery"):
+            access = project_access(db, time_only=kind == "TimeEntryQuery", caller=caller)
+            projects = set(access.trackers) if kind == "IssueQuery" else access.show_hours
         items, metadata = query_page(db, params, projects, nometa, caller)
         return document("queries", items, extension, **metadata)
 

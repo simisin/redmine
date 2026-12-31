@@ -10,7 +10,7 @@ from python_core_issue_list import _column_picker, _select
 from python_core_locale import label
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery
-from python_core_queries import CUSTOM_FIELD, custom_expression, saved_filters, saved_sort
+from python_core_queries import CUSTOM_FIELD, custom_expression, query_scope, saved_filters, saved_sort
 from python_core_query_writes import directory_definition
 from python_core_text import text_expression
 from python_core_user_export import BASE, MAX_COLUMNS, _columns
@@ -23,7 +23,7 @@ STRINGS = {"name": "Name, login or email", "login": "Login", "firstname": "First
            "lastname": "Last name", "mail": "Email"}
 
 
-def actions(db, params, saved, writable):
+def actions(db, caller, params, saved, writable):
     links = []
     if writable:
         new = '<a href="/queries/new?type=UserQuery">New query</a>'
@@ -43,9 +43,8 @@ def actions(db, params, saved, writable):
             else:
                 query = urlencode({"type": "UserQuery", **fields})
                 links.append(f'<a href="/queries/new?{escape(query)}">Save query</a>')
-    for qid, name in db.execute("""
-        SELECT id,name FROM queries WHERE type='UserQuery' AND project_id IS NULL ORDER BY name,id LIMIT 100
-    """):
+    where, args = query_scope("UserQuery", caller, set())
+    for qid, name in db.execute("SELECT q.id,q.name" + where + " ORDER BY q.name,q.id LIMIT 100", args):
         links.append(f'<a href="/users?query_id={qid}">{escape(_text(name, required=True))}</a>')
     return '<nav class="toolbar" aria-label="Saved user queries">' + "".join(links) + "</nav>" if links else ""
 

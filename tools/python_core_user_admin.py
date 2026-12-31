@@ -308,7 +308,7 @@ def _listing(db, caller, params, language, status, remove, imports, writable, di
     if saved and saved["description"]:
         parts.append(f'<p>{escape(saved["description"])}</p>')
     if session:
-        parts.append(query_actions(db, params, saved, session.query_writes))
+        parts.append(query_actions(db, caller, params, saved, session.query_writes))
     parts.extend([_filters(params), _export_form(db, params, total)])
     selectable = (status or remove) and any(row["id"] != caller.uid for row in rows)
     if selectable:
