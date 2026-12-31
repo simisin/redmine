@@ -280,6 +280,54 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct issue mentions compare literal logins before database lookup' do
+    skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
+
+    https!
+    actor = User.generate!(:admin => true)
+    actor.pref.update!(:no_self_notified => '1')
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => actor, :action => 'api').value}
+    reader = User.generate!(:login => 'mention-reader', :mail_notification => 'only_my_events')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues])
+    User.add_to_project(reader, project, role)
+    with_settings(:notified_events => %w[issue_added issue_updated], :webhooks_enabled => '0',
+                  :text_formatting => 'common_mark') do
+      mention = "@#{reader.login}"
+      old = mention.upcase
+      attrs = {:project_id => project.id, :subject => 'Server mentions', :description => "(#{old}),", :tracker_id => 1}
+      assert_save 201, 'POST', '/issues.json', :issue => attrs
+      issue = project.issues.find_by!(:subject => attrs[:subject])
+      User.current = actor
+      reference = Issue.new(:project => project, :author => actor, :tracker_id => 1)
+      reference.send(:get_mentioned_users, nil, attrs[:description])
+      expected = reference.mentioned_users.map(&:mail)
+      assert_equal expected.size, queued('python_issue_notifications', 'issue_id', issue.id, reader.id)
+      assert_equal expected, native([], @headers, :method => 'MENTION_MAIL')
+      path = "/issues/#{issue.id}.json"
+      text = "確認#{mention}、お願いします"
+      assert_save 204, 'PATCH', path, :issue => {:description => text}
+      reference.send(:get_mentioned_users, attrs[:description], text)
+      assert_equal [reader], reference.mentioned_users.to_a
+      assert_equal [reader.mail], native([], @headers, :method => 'MENTION_MAIL')
+      assert_save 204, 'PATCH', path, :issue => {:description => "Review #{mention}."}
+      assert_save 204, 'PATCH', path, :issue => {:notes => text, :private_notes => true}
+      assert_equal 0, queued('python_issue_updates', 'issue_id', issue.id, reader.id)
+      assert_save 204, 'PATCH', path, :issue => {:notes => text}
+      assert_equal 1, queued('python_issue_updates', 'issue_id', issue.id, reader.id)
+      reader.update!(:mail_notification => 'none')
+      assert_equal [], native([], @headers, :method => 'MENTION_MAIL')
+      assert_equal 0, queued('python_issue_updates', 'issue_id', issue.id, reader.id)
+    end
+  ensure
+    User.current = nil
+    https!(false)
+    project&.reload&.destroy!
+    reader&.destroy!
+    actor&.destroy!
+    role&.destroy!
+  end
+
   test 'direct issue saves commit notifications and history and enforce capacity and locking' do
     skip 'Requires the dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
 
@@ -8119,7 +8167,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               from python_core_storage import clean_one
               print(json.dumps([clean_one(app.database, app.files) for _ in range(2)]))
               return
-          if method in ("WORKERS", "CREATION_MAIL", "FILE_MAIL", "DELETE_EVENTS", "WIKI_EVENTS",
+          if method in ("WORKERS", "CREATION_MAIL", "MENTION_MAIL", "FILE_MAIL", "DELETE_EVENTS", "WIKI_EVENTS",
                         "CONTENT_EVENTS", "FORUM_EVENTS"):
               from unittest.mock import patch
               from python_core_issue_mail import queue, updates
@@ -8150,6 +8198,12 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                           print(json.dumps(["disabled"]))
                           return
                       assert relay.return_value.send_message.call_count == 1
+                      return
+                  if method == "MENTION_MAIL":
+                      for notices in (queue, updates):
+                          while notices.deliver_next(app.database, 1234):
+                              pass
+                      print(json.dumps([str(call.args[0]["To"]) for call in relay.return_value.send_message.call_args_list]))
                       return
                   if method == "CREATION_MAIL":
                       print(json.dumps([queue.deliver_next(app.database, 1234)]))

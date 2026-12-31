@@ -3540,7 +3540,9 @@ Enable both issue updates and [time entry writes](#time-entry-writes) for the sa
 
 Blank hours and comments skip time logging. Rails also skips logging without the destination `log_time` grant or OAuth scope, so check the resulting time entries even after a 204. Time limits apply to the worker and work day. A closed issue can accept time during the closing edit even when logging against an already closed issue is disabled. Invalid time, a stale edit or queue failure must leave both records, custom values, journals and notifications unchanged. Expect `time_entry.created` before `issue.updated` even when only logging time. Check the new totals through authenticated issue reads. The Rails issue webhook omits hour totals. Delivery rechecks time visibility and skips changed snapshots.
 
-Keep plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+Issue descriptions, notes and Wiki content use Redmine mention boundaries, including punctuation next to login names. The scanner skips quoted CRLF lines and the configured CommonMark fences or Textile preformatted blocks. Edits compare the new and previous login strings before looking up active users visible to the author. The limit is 100 distinct login names per text. Issue mail workers recheck recipient access, private notes and notification preferences before delivery.
+
+Keep plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template and multi-attachment callback parity still need comparison. Default routing remains on Rails.
 
 #### Parent and child issues
 

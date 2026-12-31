@@ -31,7 +31,7 @@ def initialize(path):
 
 def enqueue(db, project, caller, wiki_id, page, event, previous):
     content = db.execute("SELECT text,version,updated_on FROM wiki_contents WHERE page_id=?", (page["id"],)).fetchone()
-    mentions = _mentions(db, content["text"], caller) - _mentions(db, previous, caller)
+    mentions = _mentions(db, content["text"], caller, previous=previous)
     watch = (wiki_id, page["id"] if event == "wiki_content_updated" else None, mentions)
     author = caller.user["id"]
     db.executemany("""
