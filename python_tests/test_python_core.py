@@ -13765,7 +13765,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                     for pid, iid in ((1, 1), (6, 4)):
                         self.assertEqual(f"/projects/{pid}/" in url, f'href="/issues/{iid}"' in result.text, url)
                     self.assertNotIn("Hidden issue", result.text)
-            for query in ("fixed_version_id=!*", "category_id=1", "subproject_id=!*",
+            unplanned = await client.get("/issues?fixed_version_id=!*", headers=key)
+            self.assertEqual(200, unplanned.status_code)
+            self.assertNotIn('id="issue-1"', unplanned.text)
+            for query in ("fixed_version_id=bad", "category_id=1", "subproject_id=!*",
                           "fixed_version_id=9&author_id=21", "fixed_version_id=9&category_id=1"):
                 self.assertEqual(400, (await client.get("/issues?" + query, headers=key)).status_code)
 
@@ -23943,6 +23946,143 @@ Last & final' WHERE id=1;
             csv = await client.get(root + ".csv?query_id=6", headers=key)
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
+
+    async def test_issue_association_filters_scope_missing_values_and_visibility(self):
+        key = self._linked_credentials()
+        self.db.executescript("""
+            UPDATE issues SET fixed_version_id=NULL,assigned_to_id=NULL WHERE id=5;
+            UPDATE issues SET assigned_to_id=21,author_id=21 WHERE id=1;
+            UPDATE projects SET rgt=lft+1 WHERE id=4;
+        """)
+        async with self._query_editor_client() as client:
+            async def ids(query):
+                path = "/projects/1/issues.json?status_id=*&" + query
+                response = await client.get(path, headers=key)
+                self.assertEqual(200, response.status_code, query)
+                body = response.json()
+                self.assertEqual(len(body["issues"]), body["total_count"])
+                return sorted(i["id"] for i in body["issues"])
+
+            for query in ("fixed_version_id=9%7C15", "fixed_version_id=*", "fixed_version.status=locked",
+                          "fixed_version.due_date=2026-01-02", "fixed_version.due_date=%3E%3D2026-01-01",
+                          "fixed_version.cf_73=~ond", "assigned_to.cf_41=B", "author.cf_41=A&fixed_version_id=9"):
+                self.assertEqual([1], await ids(query), query)
+            for query in ("fixed_version_id=!9", "fixed_version_id=!*", "fixed_version.status=!open%7Clocked",
+                          "fixed_version.due_date=!*", "fixed_version.cf_73=!London", "assigned_to.cf_41=!B"):
+                self.assertEqual([5], await ids(query), query)
+            self.assertEqual([1, 5], await ids("project.cf_14=~group&project.status=1"))
+            self.assertEqual([], await ids("project.status=!1"))
+            for query in ("project.status=9", "project.status=*", "fixed_version_id=me", "fixed_version_id=0",
+                          "fixed_version.status=unknown", "fixed_version.due_date=2026-02-29",
+                          "fixed_version.cf_41=A", "author.cf_42=*", "assigned_to.cf_42=*", "user.cf_41=B",
+                          "fixed_version.cf_73.cf_42=*", "fixed_version.status=open&query_id=1"):
+                response = await client.get("/issues.json?" + query, headers=key)
+                self.assertEqual(400, response.status_code, query)
+            leaf = "/projects/4/issues.json"
+            self.assertEqual(403, (await client.get(leaf + "?project.status=1", headers=key)).status_code)
+            self.db.executescript("""
+                INSERT INTO enabled_modules(project_id,name) VALUES(4,'issue_tracking');
+                INSERT INTO member_roles VALUES(6,9,91,NULL);
+            """)
+            self.assertEqual(200, (await client.get(leaf, headers=key)).status_code)
+            self.assertEqual(400, (await client.get(leaf + "?project.status=1", headers=key)).status_code)
+            self.db.executescript("""
+                UPDATE versions SET effective_date=NULL WHERE id=9;
+                UPDATE custom_fields SET visible=0 WHERE id=73;
+                INSERT INTO custom_fields_roles VALUES(73,9);
+            """)
+            self.assertEqual([1, 5], await ids("fixed_version.due_date=!*"))
+            self.assertEqual([1], await ids("fixed_version.cf_73=London"))
+            self.db.executescript("""
+                UPDATE issues SET fixed_version_id=11,author_id=23,assigned_to_id=23 WHERE id=1;
+                UPDATE roles SET users_visibility='members_of_visible_projects' WHERE builtin=0;
+                INSERT INTO custom_values VALUES(NULL,'Principal',23,41,'Other');
+            """)
+            for query in ("fixed_version.status=open", "fixed_version.cf_73=Private", "assigned_to.cf_41=Other",
+                          "author.cf_41=Other&fixed_version_id=11"):
+                self.assertEqual([], await ids(query), query)
+            self.assertEqual([5], await ids("fixed_version.status=!closed"))
+            self.assertEqual([5], await ids("assigned_to.cf_41=!A"))
+
+    async def test_issue_association_filters_preserve_late_fields_and_shared_version_grants(self):
+        key = self._linked_credentials()
+        self.db.executescript("""
+            INSERT INTO enabled_modules(project_id,name) VALUES(6,'issue_tracking');
+            INSERT INTO members(id,user_id,project_id) VALUES(91,21,6);
+            INSERT INTO member_roles(member_id,role_id,id) VALUES(91,9,91);
+            UPDATE versions SET sharing='none',status='locked' WHERE id=13;
+            UPDATE issues SET fixed_version_id=13 WHERE id=1;
+            INSERT INTO custom_values VALUES(NULL,'Version',13,73,'Paris');
+            UPDATE custom_fields SET visible=0 WHERE id=73;
+            INSERT INTO custom_fields_roles VALUES(73,9);
+        """)
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_filter,is_for_all)
+                VALUES(?,0,?,'Additional','string',1,0,1,0)
+            """, ((i, kind) for start, kind in ((300, "ProjectCustomField"), (600, "VersionCustomField"))
+                  for i in range(start, start + 270)))
+        async with self._query_editor_client() as client:
+            condition = "?fixed_version.cf_73=Paris&project.cf_14=~group&fixed_version_id=13"
+            path = "/projects/1/issues"
+            local = path + ".json" + condition
+            self.assertEqual(0, (await client.get(local, headers=key)).json()["total_count"])
+            global_rows = await client.get("/issues.json" + condition, headers=key)
+            self.assertEqual([1], [issue["id"] for issue in global_rows.json()["issues"]])
+            self.db.executescript("UPDATE versions SET sharing='hierarchy' WHERE id=13;")
+            page = await client.get(path + condition, headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('id="issue-1"', page.text)
+            for name in ("fixed_version.cf_73", "project.cf_14"):
+                self.assertEqual(1, page.text.count(f'name="{name}"'))
+            self.assertNotIn('name="fixed_version.cf_869"', page.text)
+            self.db.executescript("""
+                UPDATE roles SET permissions=permissions || '- :view_issues\n' WHERE id=8;
+                UPDATE member_roles SET role_id=8 WHERE member_id=91;
+            """)
+            still_shared = path + ".json?fixed_version.status=locked&fixed_version_id=13"
+            self.assertEqual(1, (await client.get(still_shared, headers=key)).json()["total_count"])
+            self.assertEqual(0, (await client.get(local, headers=key)).json()["total_count"])
+
+    async def test_issue_association_filters_saved_forms_exports_and_revocation(self):
+        key = self._linked_credentials()
+        self.db.executescript("UPDATE issues SET author_id=21,assigned_to_id=21 WHERE id=1;")
+        mode = "oauth+api-key"
+        async with self._account_client(issue_mode=mode, time_entry_mode=mode, query_mode=mode,
+                                        query_write_mode=mode) as client:
+            params = {"fixed_version.status": "locked", "fixed_version.due_date": "2026-01-02",
+                      "fixed_version_id": "9|15", "project.status": "1", "fixed_version.cf_73": "~ond",
+                      "project.cf_14": "~group", "author.cf_41": "A", "assigned_to.cf_41": "B"}
+            path = "/projects/1/issues"
+            page = await client.get(path, params=params, headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('id="issue-1"', page.text)
+            self.assertNotIn("author.cf_42", page.text)
+            self.assertEqual(1, page.text.count('name="fixed_version_id"'))
+            create = "/projects/1/queries"
+            data = {"query[name]": "Delivery", **params}
+            for invalid in ({**data, "type": "TimeEntryQuery"}, {**data, "user.cf_41": "B"}):
+                self.assertEqual(400, (await client.post(create, data=invalid, headers=key)).status_code)
+            response = await client.post(create, data=data, headers=key)
+            self.assertEqual(302, response.status_code)
+            url = response.headers["location"]
+            qid = int(url.split("=")[-1])
+            editor = f"/queries/{qid}/edit"
+            edit = await client.get(editor, headers=key)
+            for name, value in params.items():
+                self.assertIn(f'name="{name}" maxlength="256" value="{value}"', edit.text)
+            for ext in (".json", ".xml", ".atom", ".csv"):
+                replay = await client.get(url.replace("?", ext + "?"), headers=key)
+                self.assertEqual(200, replay.status_code, ext)
+                self.assertNotIn(b"Hidden issue", replay.content)
+            with self.db:
+                self.db.execute("UPDATE projects SET default_issue_query_id=? WHERE id=1", (qid,))
+            self.assertIn(f'query_id={qid}', (await client.get(path, headers=key)).text)
+            self.db.executescript("UPDATE custom_fields SET is_filter=0 WHERE id=73;")
+            self.assertEqual(503, (await client.get(url, headers=key)).status_code)
+            edit = await client.get(editor, headers=key)
+            self.assertIn('name="keep_definition"', edit.text)
+            self.assertNotIn("~ond", edit.text)
 
     def _linked_credentials(self):
         _, key = self._time_filter_credentials()

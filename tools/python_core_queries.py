@@ -20,7 +20,11 @@ from python_trackers_route import _id
 
 QUERY_PATH = re.compile(r"/queries\.(json|xml)")
 CUSTOM_FIELD = re.compile(r"cf_([1-9][0-9]{0,17})")
-ISSUE_FILTER = re.compile(r"cf_[1-9][0-9]{0,17}(?:\.(?:status|due_date|cf_[1-9][0-9]{0,17}))?")
+PRIMARY_FIELD = r"cf_[1-9][0-9]{0,17}(?:\.(?:status|due_date|cf_[1-9][0-9]{0,17}))?"
+ISSUE_FILTER = re.compile(
+    PRIMARY_FIELD + r"|(?:project|author|assigned_to|fixed_version)\.cf_[1-9][0-9]{0,17}"
+    r"|fixed_version\.(?:due_date|status)|fixed_version_id|project\.status"
+)
 ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "watcher_id", "is_private"}
 CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()
 
@@ -84,7 +88,8 @@ def _scalar(raw: str) -> str:
     raise ValueError("Unsupported saved filter scalar")
 
 
-TIME_CUSTOM_FIELD = re.compile(ISSUE_FILTER.pattern + r"|(?:issue|project|user)\.cf_[1-9][0-9]{0,17}")
+TIME_CUSTOM_FIELD = re.compile(PRIMARY_FIELD + r"|(?:issue|project|user)\.cf_[1-9][0-9]{0,17}")
+QUERY_FIELD = re.compile(ISSUE_FILTER.pattern + "|" + TIME_CUSTOM_FIELD.pattern)
 ISSUE_TIME_FILTERS = frozenset({
     "issue.fixed_version_id", "issue.status_id", "issue.tracker_id",
     "issue.category_id", "issue.parent_id", "issue.subject",
@@ -102,7 +107,7 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
         field = line.removesuffix(":")
         related = time_entries and (field in ("user.group", "user.role", "project.status")
                                     or field in ISSUE_TIME_FILTERS or TIME_CUSTOM_FIELD.fullmatch(field))
-        valid = related or ISSUE_FILTER.fullmatch(field) or re.fullmatch(r"[a-z_][a-z0-9_]*", field)
+        valid = related or (not time_entries and ISSUE_FILTER.fullmatch(field)) or re.fullmatch(r"[a-z_][a-z0-9_]*", field)
         if line != field + ":" or field in filters or not valid:
             raise ValueError("Malformed or duplicate saved filter")
         line = next(lines, None)
@@ -148,7 +153,7 @@ def _filters(filters: dict) -> tuple[dict[str, str], dict[str, tuple[str, list[s
     conditions = {}
     for field, (operator, values) in filters.items():
         is_custom = ISSUE_FILTER.fullmatch(field) is not None
-        if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
+        if is_custom and sum(bool(ISSUE_FILTER.fullmatch(key)) for key in conditions) >= 16:
             raise ValueError("Too many custom filters")
         if is_custom or field in CONDITIONS or field == "any_searchable":
             conditions[field] = (operator, values)
