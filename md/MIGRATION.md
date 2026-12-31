@@ -1831,6 +1831,15 @@ Version details require direct access to the owning project and permission to vi
 
 Issue lists default to open issues in descending ID order. For example, `/issues.json?project_id=1&status_id=*&limit=10` returns up to ten visible issues across statuses. The project path and `project_id` are mutually exclusive. Use `subproject_id=!*` for the project alone or `subproject_id=*` to include descendants. Use `subproject_id=3%7C4` for selected descendants or `subproject_id=!3%7C4` to exclude them. Both forms retain the current project, respect its subtree and also work on project time entry lists. Without that parameter the server follows `display_subprojects_issues`. Pagination and metadata suppression work as on project lists.
 
+The standalone issue and time entry JSON and XML lists accept Rails filter arrays, including project-scoped lists. For example:
+
+- `/issues.json?f[]=tracker_id&op[tracker_id]=%3D&v[tracker_id][]=1&v[tracker_id][]=2` selects both trackers across all statuses. Add `&f[]=status_id&op[status_id]=o` for open issues only.
+- `/projects/1/time_entries.xml?fields[]=spent_on&operators[spent_on]=%3E%3C&values[spent_on][]=2026-01-01&values[spent_on][]=2026-01-31` selects January entries using an inclusive date range.
+
+Each field needs one operator. Repeat the value parameter for multiple operands. Omit it for presence tests. An explicit list replaces the default filters, so `f[]=` includes closed issues. Use the supported saved filter fields and operators. Use a `project_id` filter on a global list or `subproject_id` inside a project. Permissions still apply before totals and pagination.
+
+Keep sort, pagination, metadata and issue includes outside the arrays. Do not combine arrays with short filters, duplicate aliases, `from`, `to` or a saved query ID. Requests with arrays accept up to 8,192 encoded bytes, 300 parameter pairs and 100 values per field. Detail endpoints do not take filter arrays.
+
 Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_id`, `priority_id`, `author_id`, `assigned_to_id` and `fixed_version_id`. Separate numeric alternatives with `|` and prefix exclusions with `!`. Sort by up to three fields from `id`, `subject`, `project`, `tracker`, `status`, `priority`, `created_on`, `updated_on`, `start_date`, `due_date`, `category`, `done_ratio` and `estimated_hours`.
 
 Use `issue_id=12,34` for a list of up to 100 IDs. Use `>=12`, `<=34` or `><12|34` for inclusive bounds. For example, `/issues.json?issue_id=%3E%3C12%7C34` selects visible issues numbered 12 through 34. Use `*` for any ID and `!*` for none. In the browser, a plain list of IDs keeps the bulk selection. Enter `=12,34` in the Issue ID box to save an editable list.

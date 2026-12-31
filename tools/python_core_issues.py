@@ -12,6 +12,7 @@ from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document
 from python_core_auth import Caller, authenticated_snapshot
+from python_core_filter_arrays import api_parameters
 from python_core_issue_includes import add_includes, issue_includes, issue_prose, relation_item, relations_for
 from python_core_issue_links import history, history_expression
 from python_core_locale import anonymous_name, caller_language
@@ -19,7 +20,8 @@ import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
 from python_core_query_defaults import default_issue_query
 from python_core_queries import (
-    CONDITIONS, ISSUE_FILTER, ISSUE_DATES, QUERY_TYPES, apply_conditions, custom_group, query_page, saved_issue_query,
+    CONDITIONS, ISSUE_FILTER, ISSUE_DATES, QUERY_TYPES, apply_conditions, custom_group, issue_filters, query_page,
+    saved_issue_query,
 )
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
@@ -631,7 +633,7 @@ def _direct_conditions(params, literal_subject):
 
 
 def _collection_scope(db, access, settings, project_id, params, direct, clauses, args, *,
-                      issue_ids, session, search, language, default_list=None, gantt=False, calendar=False):
+                      issue_ids, session, search, language, default_list=None, gantt=False, calendar=False, explicit=None):
     # Global profile links and their previous/next navigation require a live administrator.
     if session and project_id is None and any(params.get(k, "")[:1].isdigit() for k in ("author_id", "assigned_to_id")):
         if not session.user_directory or not access.caller.admin:
@@ -659,9 +661,18 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
         projects = saved.projects
         apply_conditions(db, saved.conditions, project_id, access, clauses, args, language=language, projects=projects)
         group_field = custom_group(db, group, project_id, clauses, args)
-    elif direct:
+    elif explicit is not None or direct:
         try:
-            apply_conditions(db, direct, project_id, access, clauses, args, language=language)
+            if explicit is not None:
+                projects = project_filters.extract(explicit, project_id, explicit=True)
+                for name in ("status_id", "assigned_to_id"):
+                    if name in explicit:
+                        operator, values = explicit[name]
+                        if operator in ("o", "c", "*", "!*") and values != [""]:
+                            raise InvalidProjectQuery
+                selected, direct = issue_filters(explicit)
+                params.update(selected)
+            apply_conditions(db, direct, project_id, access, clauses, args, language=language, projects=projects)
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
     if search is not None:
@@ -713,7 +724,13 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         fields = 11
     if listing or gantt or render_calendar:
         fields += len(ISSUE_DATES) + 1
-    params = query_parameters(query, allowed) if detail else _issue_parameters(query, allowed, fields)
+    explicit = None
+    if detail:
+        params = query_parameters(query, allowed)
+    elif listing or gantt or render_calendar:
+        params = _issue_parameters(query, allowed, fields)
+    else:
+        params, explicit = api_parameters(query, allowed, ISSUE_FILTER, fields)
     direct = _direct_conditions(params, listing or render_calendar)
     requested = issue_includes(params.pop("include", ""), bool(detail))
     if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":
@@ -755,7 +772,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 raise ProjectUnavailable
             params, group, group_field, scope, owners = _collection_scope(
                 db, access, settings, project_id, params, direct, clauses, args, issue_ids=issue_ids,
-                session=session, search=search, language=language, default_list=default_list, gantt=gantt, calendar=render_calendar is not None,
+                session=session, search=search, language=language, default_list=default_list, gantt=gantt,
+                calendar=render_calendar is not None, explicit=explicit,
             )
             if render_calendar:
                 # Calendar dates, milestone scope and issue selection must share the same snapshot.

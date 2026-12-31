@@ -176,7 +176,7 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
     return filters
 
 
-def _filters(filters: dict) -> tuple[dict[str, str], dict[str, tuple[str, list[str]]]]:
+def issue_filters(filters: dict) -> tuple[dict[str, str], dict[str, tuple[str, list[str]]]]:
     result = {}
     conditions = {}
     for field, (operator, values) in filters.items():
@@ -201,7 +201,7 @@ def _filters(filters: dict) -> tuple[dict[str, str], dict[str, tuple[str, list[s
             result[field] = operator + "|".join(values)
         else:
             raise ValueError("Unsupported saved filter combination")
-    # A stored query without a status filter includes closed issues too.
+    # An explicit query without a status filter includes closed issues too.
     result.setdefault("status_id", "*")
     return result, conditions
 
@@ -266,7 +266,7 @@ def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int |
     row = saved_query(db, "IssueQuery", identifier, project_id, caller, roles)
     filters = saved_filters(row["filters"])
     projects = project_filters.extract(filters, row["project_id"])
-    params, conditions = _filters(filters)
+    params, conditions = issue_filters(filters)
     if not ignore_order:
         params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
     return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None, projects)

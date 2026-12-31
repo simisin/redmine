@@ -27,13 +27,15 @@ def _validate(field, operator, values):
             raise ValueError("Invalid project ID")
 
 
-def extract(filters, pid):
+def extract(filters, pid, *, explicit=False):
     """Remove project conditions before dispatching ordinary model filters."""
     selection = {}
     for field in ("project_id", "subproject_id"):
         if field in filters:
             if field == "subproject_id" and pid is None:
-                raise ValueError("Missing saved project scope")
+                raise ValueError("Missing project scope")
+            if explicit and field == "project_id" and pid is not None:
+                raise ValueError("Project filter requires a global query")
             _validate(field, *filters[field])
             selection[field] = filters.pop(field)
     return selection
