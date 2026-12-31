@@ -21,11 +21,13 @@ def local_day(db, uid: int, now: datetime) -> date:
     return now.astimezone(local_zone(db, uid)).date()
 
 
-def local_zone(db, uid: int):
+def local_zone(db, uid: int, *, fallback=UTC):
     row = db.execute("SELECT time_zone FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
     if not row:
         row = db.execute("SELECT value FROM settings WHERE name='default_users_time_zone'").fetchone()
-    if not row or row[0] in (None, "", "UTC", "Etc/UTC"):
+    if not row or row[0] in (None, ""):
+        return fallback
+    if row[0] in ("UTC", "Etc/UTC"):
         return UTC
     try:
         return ZoneInfo(ZONES.get(row[0], row[0]))

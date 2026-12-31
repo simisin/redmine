@@ -23,7 +23,7 @@ from python_core_gantt_schedule import project_dates, project_tree, version_sche
 from python_core_issue_bulk_form import page
 from python_core_issue_columns import _cell, _extras, choices
 from python_core_issue_includes import _rows
-from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query, record_controls, saved_links
+from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, bulk_selection, filter_controls, list_query, record_controls, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import (_marks, done_ratio, editor_snapshot, gantt_allowed, project_access, project_scope,
@@ -250,7 +250,7 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and gantt_allowed(db, access, scope):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?gantt=1">Edit query</a>')
-        elif "issue_id" not in params and rights(db, access, pid)[0]:
+        elif not bulk_selection(params) and rights(db, access, pid)[0]:
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
@@ -264,7 +264,7 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
         qid = query["id"]
         parts.append(f'<input type="hidden" name="query_id" value="{qid}">Saved query #{qid}')
     else:
-        if "issue_id" in params:
+        if bulk_selection(params):
             parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
         parts.append(filter_controls(db, params, trackers))
         parts.append(record_controls(db, access, pid, params))

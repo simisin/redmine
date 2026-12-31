@@ -7,6 +7,7 @@ from html import escape
 import python_core_issue_associations as associations
 import python_core_linked_fields as linked
 from python_core_queries import CUSTOM_FIELD, ISSUE_FILTER, TIME_CUSTOM_FIELD, custom_condition
+from python_core_ranges import IssueDates
 from python_core_users import principal_scope
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -91,7 +92,7 @@ def available(db, access, pid, requested=(), *, issue=False):
     return linked.expand(db, access, fields, requested, targets)
 
 
-def issue_references(db, access, pid, conditions, clauses, args):
+def issue_references(db, access, pid, conditions, clauses, args, today):
     keys = names(conditions, issue=True)
     if not keys:
         return {}
@@ -105,7 +106,7 @@ def issue_references(db, access, pid, conditions, clauses, args):
     # Plain scalar issue fields retain their original project and tracker semantics.
     selected = {k: conditions[k] for k in sorted(keys)
                 if not CUSTOM_FIELD.fullmatch(k) or k in fields and fields[k]["field_format"] in linked.RECORDS}
-    apply(db, access, fields, selected, clauses, args, issue=True)
+    apply(db, access, fields, selected, clauses, args, issue=True, today=today)
     return selected
 
 
@@ -128,7 +129,7 @@ def form_filters(db, access, fields, params, *, issue=False):
     return dynamic
 
 
-def apply(db, access, fields, filters, clauses, args, *, issue=False):
+def apply(db, access, fields, filters, clauses, args, *, issue=False, today=None):
     project = "i.project_id" if issue else "t.project_id"
     if len(filters) > MAX_FILTERS or filters.keys() - fields.keys():
         raise ValueError("Unavailable query fields")
@@ -136,7 +137,8 @@ def apply(db, access, fields, filters, clauses, args, *, issue=False):
         visible, scope = principal_scope(db, access.caller)
         clauses.append(f"(u.type='User' AND u.status=1 AND ({visible}))")
         args.extend(scope)
-    today = date.today()
+    if today is None:
+        today = IssueDates(db, access.uid) if issue else date.today()
     for key, value in filters.items():
         field = fields[key]
         if "association" in field:

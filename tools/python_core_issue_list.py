@@ -20,7 +20,7 @@ from python_core_issue_links import HISTORY, history_expression
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery
-from python_core_queries import ISSUE_FILTER, TIMESTAMPS, query_page
+from python_core_queries import ISSUE_DATES, ISSUE_FILTER, issue_numbers, query_page
 import python_core_time_filters as record_filters
 from python_core_query_writes import rights
 from python_core_wiki_editor import FORM_POLICY
@@ -34,7 +34,7 @@ ISSUE_LIST_PATH = re.compile(
     r"(?:\.(?P<format>html|csv|pdf|atom))?"
 )
 SCRIPT = Path(__file__).with_suffix(".js")
-FILTERS = {*TIMESTAMPS, "q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
+FILTERS = {*ISSUE_DATES, "q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
 REPORT_FILTERS = {"subproject_id": "Subprojects"}
 LIST_EXTRA = ("without_default", "author_id", *REPORT_FILTERS)
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
@@ -121,6 +121,11 @@ def _history_select(name, label, choices, selected):
     return _select(name, label, options, selected)
 
 
+def bulk_selection(params):
+    # Plain IDs come from the selection menu. Explicit comparisons are editable filters.
+    return params.get("issue_id", "")[:1].isdigit()
+
+
 def filter_controls(db, params, trackers, *, editor=False):
     parts = []
     statuses = {"open": "Open", "*": "Any status", "closed": "Closed"}
@@ -155,12 +160,16 @@ def filter_controls(db, params, trackers, *, editor=False):
         parts.append('<label class="watch"><input type="checkbox" name="author_id" value="me" checked>Reported by me</label>')
     checked = " checked" if "watcher_id" in params else ""
     parts.append(f'<label class="watch"><input type="checkbox" name="watcher_id" value="me"{checked}>Watching</label>')
-    opened = " open" if any(params.get(key) for key in TIMESTAMPS) else ""
+    if editor or not bulk_selection(params):
+        parts.append(f'<label>Issue ID<input name="issue_id" maxlength="1900" '
+                     f'placeholder="=1,2 or &gt;=10" value="{escape(params.get("issue_id", ""))}"></label>')
+    opened = " open" if any(params.get(key) for key in ISSUE_DATES) else ""
     parts.append(f"<details{opened}><summary>Issue dates</summary>")
-    for key, caption in TIMESTAMPS.items():
+    for key, caption in ISSUE_DATES.items():
         parts.append(f'<label>{caption}<input name="{key}" maxlength="64" '
                      f'value="{escape(params.get(key, ""))}"></label>')
-    parts.append("<p>Use YYYY-MM-DD, &gt;=YYYY-MM-DD or t for today. Under Updated, "
+    parts.append("<p>Use YYYY-MM-DD, &gt;=YYYY-MM-DD or t for today. Use w for this week, lw for last week, "
+                 "l2w for the previous two weeks or nw for next week on start and due dates. Under Updated, "
                  "* finds issues changed since creation and !* finds unchanged issues.</p></details>")
     return "".join(parts)
 
@@ -172,7 +181,7 @@ def record_controls(db, access, pid, params):
 
 def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total):
     parts = [f'<form method="get" action="{base}">']
-    if "issue_id" in params:
+    if bulk_selection(params):
         parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">'
                      f'<span>Selected issues · <a href="{base}">Show all</a></span>')
     if "query_id" in params:
@@ -283,7 +292,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                              (params["query_id"],)).fetchone()
             if rights(db, access, row["project_id"], row)[0]:
                 parts.append(f'<a href="/queries/{params["query_id"]}/edit">Edit query</a>')
-        elif ("issue_id" not in params and rights(db, access, pid)[0]
+        elif (not bulk_selection(params) and rights(db, access, pid)[0]
               and (session or "author_id" not in params and params.get("sort", "id") in SORT)):
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
@@ -361,7 +370,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     fmt = route["format"]
     params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, dynamic=ISSUE_FILTER, search=session and session.search)
     record_filters.strip_empty(params, issue=True)
-    for name in (*REPORT_FILTERS, *TIMESTAMPS, "author_id"):
+    for name in (*REPORT_FILTERS, *ISSUE_DATES, "issue_id", "author_id"):
         if params.get(name) == "":
             del params[name]
     bypass = params.pop("without_default", None)
@@ -422,7 +431,7 @@ def list_query(route, params, *, dashboard=False, profiles=False):
     if "query_id" in params and params.keys() & (FILTERS | REPORT_FILTERS.keys() | {"issue_id", "author_id"}
                                                | record_filters.names(params, issue=True)):
         raise InvalidProjectQuery
-    for name in (*TIMESTAMPS, "assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
+    for name in (*ISSUE_DATES, "issue_id", "assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":
             del params[name]
     for name in REPORT_FILTERS.keys() & params.keys():
@@ -448,7 +457,14 @@ def list_query(route, params, *, dashboard=False, profiles=False):
     api = params.copy()
     api.pop("c[]", None)
     # A full selection of 100 IDs can exceed the API query budget even before filtering.
-    issue_ids = selected_ids({"ids": api.pop("issue_id").split(",")}) if "issue_id" in api else ()
+    issue_ids = ()
+    if bulk_selection(api):
+        issue_ids = selected_ids({"ids": api.pop("issue_id").split(",")})
+    elif api.get("issue_id", "").startswith("="):
+        try:
+            issue_ids = issue_numbers(api.pop("issue_id")[1:])
+        except ValueError as error:
+            raise InvalidProjectQuery from error
     subject = api.pop("q", "").strip()
     if "search_field" in params:
         for name in search_filters.FIELDS:

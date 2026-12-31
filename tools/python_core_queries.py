@@ -7,13 +7,12 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
 
 from python_core_auth import Caller
 from python_core_issue_links import HISTORY, RELATION_LABELS, validate_history
 import python_core_project_filters as project_filters
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination
-from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
+from python_core_ranges import IssueDates, RANGE_FIELDS, range_condition, short_filter
 from python_core_search_filters import searchable
 from python_core_text import JOURNAL_USERS, MATCH, TEXT_FIELDS, issue_text, text_expression, text_match
 from python_tracker_xml_route import _text
@@ -29,8 +28,9 @@ ISSUE_FILTER = re.compile(
     r"|category_id|parent_id|child_id|" + "|".join(RELATION_LABELS)
 )
 ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "watcher_id", "is_private"}
-TIMESTAMPS = {"created_on": "Created", "updated_on": "Updated", "closed_on": "Closed"}
-CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()
+ISSUE_DATES = {"created_on": "Created", "updated_on": "Updated", "closed_on": "Closed",
+               "start_date": "Start date", "due_date": "Due date"}
+CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys() | {"issue_id"}
 
 
 @dataclass
@@ -132,7 +132,7 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
                 values = []
                 line = next(lines, None)
             elif line and operator is None:
-                match = re.fullmatch(r"""  :operator: (['"]?)([a-z=!*<>+~^$-]{1,4})\1""", line)
+                match = re.fullmatch(r"""  :operator: (['"]?)(l2w|[a-z=!*<>+~^$-]{1,4})\1""", line)
                 if not match:
                     raise ValueError("Unsupported saved filter operator")
                 operator = match[2]
@@ -310,18 +310,36 @@ def custom_condition(field, expression, args, today, *, column="v.value"):
     return prefix, condition
 
 
+def issue_numbers(raw):
+    if not re.fullmatch(r"[0-9]{1,18}(?:,[0-9]{1,18}){0,99}", raw):
+        raise ValueError("Invalid issue IDs")
+    return [int(number) for number in raw.split(",")]
+
+
+def issue_expression(name, raw):
+    return short_filter("int" if name == "issue_id" else RANGE_FIELDS[name], raw)
+
+
 def issue_range(name, operator, values, args, today):
+    if name == "issue_id":
+        if operator == "=":
+            if len(values) != 1:
+                raise ValueError("Expected one issue ID list")
+            numbers = issue_numbers(values[0])
+            args.extend(numbers)
+            return "i.id IN (" + ",".join("?" for _ in numbers) + ")"
+        return range_condition("int", "i.id", operator, values, args, today)
     if name == "updated_on" and operator in ("*", "!*") and values == [""]:
         return "i.updated_on > i.created_on" if operator == "*" else "i.updated_on = i.created_on"
     return range_condition(RANGE_FIELDS[name], "i." + name, operator, values, args, today)
 
 
 def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, access,
-                     clauses: list, args: list, *, projects=None) -> None:
+                     clauses: list, args: list, *, language: bytes, projects=None) -> None:
     from python_core_time_filters import issue_references
 
-    today = date.today()
-    linked = issue_references(db, access, project_id, conditions, clauses, args)
+    today = IssueDates(db, access.uid, language)
+    linked = issue_references(db, access, project_id, conditions, clauses, args, today)
     for name, expression in conditions.items():
         if name in linked:
             continue
@@ -336,9 +354,8 @@ def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int |
         if name in TEXT_FIELDS or name in JOURNAL_USERS:
             clauses.append(issue_text(name, expression, access.roles, args, access.caller))
             continue
-        if name in RANGE_FIELDS:
-            kind = RANGE_FIELDS[name]
-            operator, values = short_filter(kind, expression) if isinstance(expression, str) else expression
+        if name in RANGE_FIELDS or name == "issue_id":
+            operator, values = issue_expression(name, expression) if isinstance(expression, str) else expression
             clauses.append(issue_range(name, operator, values, args, today))
             continue
         field = _field(db, name, project_id)

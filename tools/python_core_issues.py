@@ -18,7 +18,7 @@ from python_core_locale import anonymous_name, caller_language
 import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
 from python_core_query_defaults import default_issue_query
-from python_core_queries import CONDITIONS, ISSUE_FILTER, TIMESTAMPS, apply_conditions, custom_group, query_page, saved_issue_query
+from python_core_queries import CONDITIONS, ISSUE_FILTER, ISSUE_DATES, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
     global_permission, project_visibility, resource_snapshot,
@@ -306,7 +306,7 @@ def _principal_filter(field: str, value: str, args: list, access: Access) -> str
 
 
 def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None:
-    for field in sorted(FILTERS | {"issue_id"}):
+    for field in sorted(FILTERS):
         value = params.get(field, "open" if field == "status_id" else None)
         if value is None:
             continue
@@ -334,19 +334,13 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
             # Rails ignores short filters that are unavailable to this user.
             if not any(global_permission(db, access.caller, perm) for perm in ("set_issues_private", "set_own_issues_private")):
                 continue
-        if field == "issue_id":
-            if not re.fullmatch(r"=?[0-9]{1,18}(?:,[0-9]{1,18}){0,99}", value):
-                raise InvalidProjectQuery
-            column, separator = "id", ","
-        else:
-            if not re.fullmatch(r"[!=]?[0-9]{1,18}(?:\|[0-9]{1,18}){0,99}", value):
-                raise InvalidProjectQuery
-            column, separator = field, "|"
-        ids = value.lstrip("!=").split(separator)
+        if not re.fullmatch(r"[!=]?[0-9]{1,18}(?:\|[0-9]{1,18}){0,99}", value):
+            raise InvalidProjectQuery
+        ids = value.lstrip("!=").split("|")
         if value.startswith("!"):
-            clauses.append(f"(i.{column} IS NULL OR i.{column} NOT IN ({_marks(ids)}))")
+            clauses.append(f"(i.{field} IS NULL OR i.{field} NOT IN ({_marks(ids)}))")
         else:
-            clauses.append(f"i.{column} IN ({_marks(ids)})")
+            clauses.append(f"i.{field} IN ({_marks(ids)})")
         args.extend(bool(int(v)) if field == "is_private" else int(v) for v in ids)
 
 
@@ -632,7 +626,7 @@ def _direct_conditions(params, literal_subject):
 
 
 def _collection_scope(db, access, settings, project_id, params, direct, clauses, args, *,
-                      issue_ids, session, search, default_list=None, gantt=False, calendar=False):
+                      issue_ids, session, search, language, default_list=None, gantt=False, calendar=False):
     # Global profile links and their previous/next navigation require a live administrator.
     if session and project_id is None and any(params.get(k, "")[:1].isdigit() for k in ("author_id", "assigned_to_id")):
         if not session.user_directory or not access.caller.admin:
@@ -658,11 +652,11 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
         params = {**saved.params, **params}
         group = None if gantt or calendar else saved.group_by
         projects = saved.projects
-        apply_conditions(db, saved.conditions, project_id, access, clauses, args, projects=projects)
+        apply_conditions(db, saved.conditions, project_id, access, clauses, args, language=language, projects=projects)
         group_field = custom_group(db, group, project_id, clauses, args)
     elif direct:
         try:
-            apply_conditions(db, direct, project_id, access, clauses, args)
+            apply_conditions(db, direct, project_id, access, clauses, args, language=language)
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
     if search is not None:
@@ -683,17 +677,17 @@ def _issue_parameters(query, allowed, limit):
     return params
 
 
-def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search):
+def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search, language):
     """Reapply a browser list in the detail snapshot, including the lookahead row."""
     key = str(project_id) if project_id else None
     if project_scope(db, key, access) != project_id:
         raise ProjectUnavailable
-    params = _issue_parameters(query, PARAMS | CONDITIONS, 10 + len(TIMESTAMPS))
+    params = _issue_parameters(query, PARAMS | CONDITIONS, 11 + len(ISSUE_DATES))
     visible, args = access.visible()
     clauses = [visible]
     params, group, field, _, _ = _collection_scope(
         db, access, _issue_settings(db), project_id, params, _direct_conditions(params, True), clauses, args,
-        issue_ids=issue_ids, session=session, search=search,
+        issue_ids=issue_ids, session=session, search=search, language=language,
     )
     order, order_args = _sort(params.get("sort", "id:desc"), group, field)
     sql = "SELECT i.id" + BASE + LINKS + " WHERE " + " AND ".join(clauses) + " ORDER BY " + order + " LIMIT 501"
@@ -707,13 +701,13 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None, search=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
-    # Browser schedules can combine six list filters, the current author and four ranges.
+    # Browser schedules can combine list filters, the current author, issue IDs and date ranges.
     listing = render_list or render_feed
     fields = 10 if render_calendar or listing else 8
     if session and (gantt or render_calendar):
         fields = 11
     if listing or gantt or render_calendar:
-        fields += len(TIMESTAMPS)
+        fields += len(ISSUE_DATES) + 1
     params = query_parameters(query, allowed) if detail else _issue_parameters(query, allowed, fields)
     direct = _direct_conditions(params, listing or render_calendar)
     requested = issue_includes(params.pop("include", ""), bool(detail))
@@ -756,7 +750,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 raise ProjectUnavailable
             params, group, group_field, scope, owners = _collection_scope(
                 db, access, settings, project_id, params, direct, clauses, args, issue_ids=issue_ids,
-                session=session, search=search, default_list=default_list, gantt=gantt, calendar=render_calendar is not None,
+                session=session, search=search, language=language, default_list=default_list, gantt=gantt, calendar=render_calendar is not None,
             )
             if render_calendar:
                 # Calendar dates, milestone scope and issue selection must share the same snapshot.

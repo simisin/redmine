@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from python_core_auth import Caller
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import CUSTOM_FIELD, custom_condition, saved_filters, saved_query, saved_sort
-from python_core_ranges import range_condition, short_filter
+from python_core_ranges import range_condition, short_filter, week_bounds
 from python_core_text import text_expression, text_match
 
 STRINGS = {"login", "firstname", "lastname", "mail"}
@@ -117,10 +117,7 @@ def _date_filter(db: sqlite3.Connection, uid: int, language: bytes, field: str, 
     if op in ("w", "lw", "l2w") and values == [""]:
         settings = caller_language(db, uid, language_settings(db))
         first = int(label(anonymous_locale(settings, language), "general_first_day_of_week"))
-        start = today - timedelta(days=(today.isoweekday() - first) % 7)
-        days = {"w": 0, "lw": 7, "l2w": 14}[op]
-        values = [(start - timedelta(days=days)).isoformat(),
-                  (start + timedelta(days=-1 if days else 6)).isoformat()]
+        values = [day.isoformat() for day in week_bounds(today, first, op)]
         op = "><"
     return range_condition("date_past", "u." + field, op, values, args, today)
 
@@ -128,8 +125,6 @@ def _date_filter(db: sqlite3.Connection, uid: int, language: bytes, field: str, 
 def _short(field: str, value: str) -> tuple[str, list[str]]:
     if field in STRINGS:
         return text_expression(value, "string")
-    if field in DATES and value in ("w", "lw", "l2w"):
-        return value, [""]
     return short_filter("date_past" if field in DATES else "list", value)
 
 

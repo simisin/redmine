@@ -9242,6 +9242,37 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native issue periods and issue numbers match Rails across saved and direct filters' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    User.current = User.find(1)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    attrs = {:project => project, :tracker_id => 1, :author => User.current}
+    today = User.current.today
+    first = Issue.generate!(attrs.merge(:start_date => today - 10, :due_date => today))
+    last = Issue.generate!(attrs.merge(:start_date => today, :due_date => today + 7))
+    query = IssueQuery.generate!(
+      :project => project, :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {'issue_id' => {:operator => '><', :values => [first.id.to_s, last.id.to_s]},
+                   'start_date' => {:operator => 'l2w', :values => ['']}}
+    )
+    assert_equal [first.id], query.issues.map(&:id)
+    User.current = nil
+    base = "/projects/#{project.id}/issues"
+    paths = [
+      "#{base}.json?query_id=#{query.id}", "#{base}.xml?issue_id=%3E%3C#{first.id}%7C#{last.id}",
+      "#{base}.json?issue_id=%3E%3D#{last.id}", "#{base}.xml?issue_id=%3C%3D#{first.id}",
+      "#{base}.json?issue_id=*", "#{base}.xml?issue_id=!*", "#{base}.json?start_date=l2w",
+      "#{base}.xml?start_date=lw", "#{base}.json?due_date=nw", "#{base}.xml?due_date=w",
+      "#{base}.json?created_on=w", "#{base}.xml?updated_on=l2w"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    query&.destroy!
+    project&.reload&.destroy!
+    token&.destroy!
+  end
+
   test 'native issue history matches Rails changes and timestamp comparisons' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     User.current = User.find(1)
@@ -10517,7 +10548,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_calendar
       import python_core_gantt
       import python_core_my_blocks
-      import python_core_queries
+      import python_core_ranges
       import python_core_time_entries
       import python_core_time_menu
       import python_core_time_new
@@ -10535,7 +10566,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           def now(cls, tz=None):
               return datetime.fromtimestamp(rails_time, tz)
 
-      class QueryDate(python_core_queries.date):
+      class QueryDate(python_core_time_entries.date):
           @classmethod
           def today(cls):
               return cls.fromtimestamp(rails_time)
@@ -10558,7 +10589,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_calendar.datetime = QueryClock
       python_core_gantt.datetime = QueryClock
       python_core_my_blocks.datetime = QueryClock
-      python_core_queries.date = QueryDate
+      python_core_ranges.datetime = QueryClock
       python_core_time_entries.date = QueryDate
       python_core_time_menu.datetime = QueryClock
       python_core_time_new.datetime = QueryClock

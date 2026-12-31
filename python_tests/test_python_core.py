@@ -23950,6 +23950,149 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    async def test_issue_periods_respect_viewer_week_and_number_bounds(self):
+        _, key = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='fr' WHERE id=21;
+            UPDATE issues SET start_date='2027-01-03',due_date='2027-01-11',created_on='2026-12-21 00:00:00' WHERE id=1;
+            UPDATE issues SET start_date='2027-01-04',due_date='2027-01-10',created_on='2026-12-20 23:59:59' WHERE id=5;
+            UPDATE versions SET effective_date='2027-01-03' WHERE id=9;
+            INSERT INTO settings VALUES('start_of_week','7'),('force_default_language_for_loggedin','0');
+        """)
+        async with self._query_editor_client() as client:
+            async def ids(field, value):
+                params = {"status_id": "*", field: value}
+                response = await client.get("/projects/1/issues.json", params=params, headers=key)
+                self.assertEqual(200, response.status_code, params)
+                data = response.json()
+                self.assertEqual(data["total_count"], len(data["issues"]))
+                return sorted(issue["id"] for issue in data["issues"])
+
+            # Monday in Tokyo is still Sunday in UTC.
+            with patch("python_core_ranges.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2027, 1, 3, 16, tzinfo=UTC)
+                for field, value, expected in (
+                    ("start_date", "w", [5]), ("start_date", "lw", [1]), ("start_date", "l2w", [1]),
+                    ("created_on", "l2w", [1]), ("due_date", "nw", [1]), ("due_date", "w", [5]),
+                    ("fixed_version.due_date", "lw", [1, 5]),
+                    ("issue_id", "=1,2,5", [1, 5]), ("issue_id", ">=5", [5]), ("issue_id", "<=1", [1]),
+                    ("issue_id", "><2|5", [5]), ("issue_id", "><1|1", [1]), ("issue_id", "><5|1", []),
+                    ("issue_id", "*", [1, 5]), ("issue_id", "!*", []),
+                ):
+                    self.assertEqual(expected, await ids(field, value), (field, value))
+                self.db.executescript("UPDATE user_preferences SET time_zone='UTC' WHERE user_id=21;")
+                self.assertEqual([1], await ids("start_date", "w"))
+                self.db.executescript("UPDATE users SET language='en' WHERE id=21;")
+                self.assertEqual([1, 5], await ids("start_date", "w"))
+            for field, value in (("issue_id", "><2"), ("issue_id", "<=1|5"), ("issue_id", "1,"),
+                                 ("issue_id", "!1"), ("issue_id", "*1"), ("issue_id", ",".join(["1"] * 101)),
+                                 ("created_on", "nw"), ("start_date", "w1"), ("due_date", "l2w|")):
+                result = await client.get("/issues.json", params={field: value}, headers=key)
+                self.assertEqual(400, result.status_code, (field, value))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX timezone rules required")
+    async def test_issue_periods_default_to_local_day_with_blank_zone(self):
+        script = """
+import sqlite3
+import sys
+from datetime import UTC, datetime
+sys.path.insert(0, 'tools')
+from python_core_ranges import IssueDates
+db = sqlite3.connect(':memory:')
+db.executescript('''
+    CREATE TABLE settings(name TEXT, value TEXT);
+    CREATE TABLE users(id INTEGER, language TEXT);
+    CREATE TABLE user_preferences(user_id INTEGER, time_zone TEXT);
+    INSERT INTO users VALUES(21, 'fr');
+    INSERT INTO user_preferences VALUES(21, '');
+''')
+instant = datetime(2027, 1, 4, 1, tzinfo=UTC)
+print(*IssueDates(db, 21, now=instant).week)
+db.execute("UPDATE user_preferences SET time_zone='UTC'")
+print(*IssueDates(db, 21, now=instant).week)
+db.close()
+"""
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-S", "-c", script, stdout=asyncio.subprocess.PIPE,
+            env={**os.environ, "TZ": "EST5EDT,M3.2.0,M11.1.0"},
+        )
+        output, _ = await process.communicate()
+        self.assertEqual(0, process.returncode)
+        self.assertEqual([b"2027-01-03 1", b"2027-01-04 1"], output.splitlines())
+
+    async def test_issue_periods_include_weekly_custom_dates(self):
+        self.db.executescript(SAVED_FIELDS + """
+            INSERT INTO custom_fields VALUES(72,4,'IssueCustomField','Target',1,0,1,'date',1);
+            INSERT INTO custom_fields_trackers VALUES(72,1);
+            INSERT INTO custom_values VALUES(30,'Issue',1,72,date('now','localtime','-10 days')),
+                (31,'Issue',7,72,date('now','localtime','+7 days'));
+        """)
+        for value, ids in (("l2w", [1]), ("nw", [7]), ("w", [])):
+            result = await self.client.get("/issues.json", params={"cf_72": value, "status_id": "*"})
+            self.assertEqual(200, result.status_code)
+            self.assertEqual(ids, [issue["id"] for issue in result.json()["issues"]])
+
+    async def test_issue_periods_round_trip_across_forms_navigation_and_exports(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE issues SET start_date='2027-01-03',due_date='2027-01-04' WHERE id=1;
+            UPDATE issues SET start_date='2027-01-04',due_date='2027-01-05' WHERE id=5;
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            fields = {"status_id": "*", "sort": "id", "issue_id": "><1|5", "start_date": "w"}
+            base = "/projects/1/issues"
+            create = "/projects/1/queries"
+            origin = {"Origin": "https://redmine.example"}
+            with patch("python_core_ranges.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2027, 1, 4, 12, tzinfo=UTC)
+                listing = await client.get(base, params=fields)
+                self.assertEqual(200, listing.status_code)
+                self.assertIn("Save query", listing.text)
+                self.assertEqual(1, listing.text.count('name="issue_id"'))
+                numbers = ",".join(f"{n:018}" for n in range(1, 101))
+                large = await client.get(base, params=fields | {"issue_id": "=" + numbers})
+                self.assertEqual(200, large.status_code)
+                self.assertIn('name="issue_id" maxlength="1900"', large.text)
+                self.assertIn('id="issue-1"', large.text)
+                self.assertIn('id="issue-5"', large.text)
+                for invalid in ("=", "=1|2", "=" + numbers + ",101"):
+                    self.assertEqual(400, (await client.get(base, params={"issue_id": invalid})).status_code)
+                self.assertIn('href="/issues/5" rel="next"', (await client.get("/issues/1")).text)
+                for view in ("calendar", "gantt"):
+                    params = {"year": "2027", "month": "1", "issue_id": ">=5", "start_date": "w", "status_id": "*"}
+                    url = base + "/" + view
+                    response = await client.get(url, params=params)
+                    self.assertEqual(200, response.status_code)
+                    self.assertIn("Visible child", response.text)
+                    self.assertEqual(1, response.text.count('name="issue_id"'))
+                    mixed = params | {"start_date_min": "2027-01-04"}
+                    self.assertEqual(400, (await client.get(url, params=mixed)).status_code)
+                form = await client.get(create + "/new", params=fields)
+                data = self._query_form_fields(form) | fields | {"query[name]": "Weekly schedule"}
+                for bad in ({"issue_id": "><5"}, {"issue_id": "1|5"}, {"updated_on": "nw"}, {"due_date": "lw1"}):
+                    self.assertEqual(400, (await client.post(create, headers=origin, data=data | bad)).status_code)
+                saved = await client.post(create, headers=origin, data=data)
+                self.assertEqual(302, saved.status_code)
+                url = saved.headers["location"]
+                self.assertIn('id="issue-1"', (await client.get(url)).text)
+                action = "/queries/" + url.split("=")[-1]
+                edit = await client.get(action + "/edit")
+                self.assertIn('value="&gt;&lt;1|5"', edit.text)
+                self.assertIn('name="start_date" maxlength="64" value="w"', edit.text)
+                self.db.executescript("UPDATE users SET language='fr' WHERE id=21;")
+                replay = await client.get(url)
+                self.assertNotIn('id="issue-1"', replay.text)
+                self.assertIn('id="issue-5"', replay.text)
+                csv = await client.get(url.replace("?", ".csv?"))
+                self.assertEqual(200, csv.status_code)
+                self.assertIn(b"Visible child", csv.content)
+                self.assertNotIn(b"Paint", csv.content)
+                update = data | self._query_form_fields(edit) | {"start_date": "l2w", "issue_id": "=1,5"}
+                self.assertEqual(302, (await client.post(action, data=update, headers=origin)).status_code)
+                self.assertIn('id="issue-1"', (await client.get(url)).text)
+                self.assertNotIn('id="issue-5"', (await client.get(url)).text)
+
     async def test_issue_history_covers_visible_changes_groups_and_unchanged_dates(self):
         oauth, key = self._gantt_credentials()
         self.db.executescript("""

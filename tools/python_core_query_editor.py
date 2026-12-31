@@ -14,6 +14,7 @@ from python_catalog import WriteOperation
 from python_core_issue_columns import _selection, choices
 from python_core_issue_includes import _rows
 from python_core_issue_links import HISTORY
+from python_core_ranges import IssueDates
 from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
 from python_core_issues import GROUPS, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
@@ -115,7 +116,7 @@ def _options(db, access, pid, params, *, schedule, browser, projects):
     # Rails stores the default order as nil so future site changes still apply.
     defaults = _selection(db, pid, {}, available)
     fields = definition(params, selected, use_defaults=list(selected) == list(defaults), schedule=schedule,
-                        projects=projects or {}, dynamic=dynamic)
+                        projects=projects or {}, dynamic=dynamic, dates=IssueDates(db, access.uid))
     return controls + _column_picker(available, selected), fields
 
 
@@ -287,7 +288,9 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             return WriteResponse(409)
         base = f"/projects/{pid}" if pid else ""
         time = kind == "TimeEntryQuery"
-        issue_filters = FILTERS | {"author_id"} if browser else FILTERS
+        issue_filters = FILTERS | {"issue_id"}
+        if browser:
+            issue_filters.add("author_id")
         custom = time_filters.names(params, issue=not time)
         if any(QUERY_FIELD.fullmatch(k) and k not in custom and not (time and k == "project.status")
                for k in params):
