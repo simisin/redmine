@@ -6,10 +6,12 @@ from html import escape
 
 import python_core_project_filters as project_filters
 import python_core_time_filters as custom
+from python_core_date_controls import past_date_input
 from python_core_issue_columns import _preferences
 from python_core_issue_list import _column_picker, _select
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import saved_filters, saved_sort
+from python_core_ranges import QueryDates
 from python_core_time_columns import choices
 from python_core_time_entries import DEFAULT_SORT, DIRECT, GROUPS, SORTS, _condition, _expression, _order
 from python_tracker_xml_route import _text
@@ -98,9 +100,10 @@ def _filters(db, access, params, pid, fields):
         if dates:
             op = "><" if len(dates) == 2 else ">=" if params.get("from") else "<="
             filters["spent_on"] = (op, dates)
+        calendar = QueryDates(db, access.uid)
         for key, (op, values) in filters.items():
             if key != "subproject_id":
-                _condition(key, op, values, [], access.uid)
+                _condition(key, op, values, [], calendar)
         filters.update(custom.form_filters(db, access, fields, params))
     except (ValueError, OverflowError) as error:
         raise InvalidProjectQuery from error
@@ -145,6 +148,9 @@ def options(db, access, pid, params, *, projects):
         if key == "project.status" and not custom.project_status_available(db, pid):
             continue
         if key == "issue.category_id" and not pid:
+            continue
+        if key == "spent_on":
+            controls.append(past_date_input(key, title, params))
             continue
         kind = "date" if key in ("from", "to") else "text"
         controls.append(f'<label>{title}<input type="{kind}" name="{key}" maxlength="256" '

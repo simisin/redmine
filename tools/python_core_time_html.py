@@ -12,6 +12,7 @@ from python_core_issue_list import SCRIPT, _column_picker, _select as dropdown
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE, choice_buttons
 from python_core_projects import global_permission
 from python_core_queries import query_page
+from python_core_date_controls import past_date_input
 from python_core_query_writes import rights
 from python_core_time_form import log_projects
 from python_core_time_queries import GROUP_MENU, ISSUE_LABELS, LABELS
@@ -52,11 +53,13 @@ def time_controls(db, access, pid, params):
     if custom.project_status_available(db, pid):
         value = escape(params.get("project.status", ""))
         status = f'<label>{LABELS["project.status"]}<input type="text" name="project.status" value="{value}"></label>'
-    return status + issue_controls(pid, params) + custom.controls(custom.available(db, access, pid, params), params)
+    dates = past_date_input("spent_on", LABELS["spent_on"], params)
+    return (dates + "<small>Leave the date filter empty when using From or To.</small>"
+            + status + issue_controls(pid, params) + custom.controls(custom.available(db, access, pid, params), params))
 
 
 def retained_filters(params, excluded):
-    visible = set(ISSUE_LABELS) | custom.names(params) | {"project.status"} | excluded
+    visible = set(ISSUE_LABELS) | custom.names(params) | {"project.status", "spent_on"} | excluded
     return "".join(_hidden(key, value) for key, value in params.items() if key not in visible)
 
 

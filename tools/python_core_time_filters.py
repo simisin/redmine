@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Filter issues and spent time using the caller's current custom field grants."""
 
-from datetime import date
 from html import escape
 
 import python_core_issue_associations as associations
 import python_core_linked_fields as linked
 from python_core_queries import CUSTOM_FIELD, ISSUE_FILTER, TIME_CUSTOM_FIELD, custom_condition
-from python_core_ranges import IssueDates
+from python_core_ranges import QueryDates
 from python_core_users import principal_scope
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -138,7 +137,7 @@ def apply(db, access, fields, filters, clauses, args, *, issue=False, today=None
         clauses.append(f"(u.type='User' AND u.status=1 AND ({visible}))")
         args.extend(scope)
     if today is None:
-        today = IssueDates(db, access.uid) if issue else date.today()
+        today = QueryDates(db, access.uid)
     for key, value in filters.items():
         field = fields[key]
         if "association" in field:

@@ -23950,6 +23950,126 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    async def test_weekly_project_filters_apply_live_permissions_and_locale(self):
+        oauth, _ = self._directory_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='fr' WHERE id=21;
+            UPDATE user_preferences SET time_zone='Tokyo' WHERE user_id=21;
+            UPDATE projects SET created_on='2027-01-03 12:00:00' WHERE id=1;
+            UPDATE projects SET created_on='2027-01-04 12:00:00' WHERE id=6;
+            UPDATE custom_fields SET field_format='date' WHERE id=55;
+            UPDATE custom_values SET value='2027-01-11' WHERE custom_field_id=55;
+            INSERT INTO settings VALUES('default_language','en'),('force_default_language_for_loggedin','0');
+            INSERT INTO queries(id,type,name,user_id,visibility,filters)
+                VALUES(33,'ProjectQuery','New projects',23,2,'---\ncreated_on:\n  :operator: w\n  :values:\n  - ""\n');
+        """)
+        async with self._account_client(project_mode="oauth+api-key") as client:
+            async def projects(query, expected, total=None):
+                response = await client.get("/projects.json?" + query, headers=oauth)
+                self.assertEqual(200, response.status_code, query)
+                body = response.json()
+                self.assertEqual(len(expected) if total is None else total, body["total_count"], query)
+                self.assertEqual(expected, [p["id"] for p in body["projects"]], query)
+
+            with patch("python_core_ranges.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2027, 1, 3, 16, tzinfo=UTC)
+                await projects("created_on=w", [6])
+                await projects("query_id=33", [6])
+                await projects("cf_55=nw&name=~hil", [6])
+                await projects("query_id=30", [6])
+                self.db.executescript("""
+                    UPDATE settings SET value='1' WHERE name='force_default_language_for_loggedin';
+                    UPDATE custom_fields SET visible=0 WHERE id=55;
+                    UPDATE queries SET visibility=0 WHERE id=30;
+                """)
+                await projects("query_id=33&limit=1&offset=1&include=trackers", [6], total=2)
+                for query, code in (("query_id=30", 403), ("query_id=31", 403), ("created_on=nw", 400),
+                                    ("query_id=33&created_on=w", 400), ("cf_55=nw", 400)):
+                    self.assertEqual(code, (await client.get("/projects.json?" + query, headers=oauth)).status_code, query)
+
+    async def test_weekly_anonymous_project_filters_hide_private_parents_from_totals(self):
+        self.db.executescript("""
+            UPDATE projects SET updated_on=date('now','localtime','-10 days') WHERE id=6;
+            INSERT INTO queries(id,type,name,user_id,visibility,filters)
+                VALUES(33,'ProjectQuery','Recent',23,2,'---\nupdated_on:\n  :operator: l2w\n  :values:\n  - ""\n');
+        """)
+        for query in ("updated_on=l2w", "query_id=33", "parent_id=1"):
+            response = await self.client.get("/projects.json?" + query, headers={"Accept-Language": "fr"})
+            self.assertEqual(200, response.status_code, query)
+            self.assertEqual([6], [p["id"] for p in response.json()["projects"]])
+        self.db.executescript("UPDATE projects SET is_public=0 WHERE id=1;")
+        body = (await self.client.get("/projects.json?parent_id=1")).json()
+        self.assertEqual(0, body["total_count"])
+        self.assertEqual([], body["projects"])
+
+    async def test_weekly_project_cache_revalidates_language_on_year_boundary(self):
+        self.db.executescript("UPDATE projects SET created_on='2026-12-27 12:00:00' WHERE id=1;")
+        path = "/projects.json?created_on=w"
+        with patch("python_core_ranges.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2027, 1, 1, 12, tzinfo=UTC)
+            original = await self.client.get(path, headers={"Accept-Language": "en"})
+            self.assertEqual([1], [p["id"] for p in original.json()["projects"]])
+            self.assertEqual("Accept-Language", original.headers["vary"])
+            headers = {"If-None-Match": original.headers["etag"], "Accept-Language": "en"}
+            cached = await self.client.get(path, headers=headers)
+            self.assertEqual(304, cached.status_code)
+            self.assertEqual("Accept-Language", cached.headers["vary"])
+            headers["Accept-Language"] = "fr"
+            changed = await self.client.get(path, headers=headers)
+            self.assertEqual(200, changed.status_code)
+            self.assertEqual(0, changed.json()["total_count"])
+
+    async def test_weekly_browser_project_directories_and_exports(self):
+        password, _ = self._browser_project_login(admin=True)
+        self.db.executescript("UPDATE projects SET created_on=date('now','localtime','-10 days') WHERE id=6;")
+        async with self._browser(browser_project_mode="read", browser_project_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            for path in ("/projects", "/admin/projects"):
+                for query in ("created_on=l2w", "f[]=created_on&op[created_on]=l2w"):
+                    page = await client.get(path + "?display_type=list&" + query)
+                    self.assertEqual(200, page.status_code, (path, query))
+                    self.assertIn("Child", page.text)
+                    self.assertEqual(0 if "f[]" in query else 1, page.text.count('name="created_on"'))
+            csv = await client.get("/projects.csv?created_on=l2w&c[]=name&encoding=UTF-8")
+            self.assertIn("Child", csv.text)
+            self.assertNotIn("Cookbook", csv.text)
+            self.assertIn("Child", (await client.get("/projects.atom?created_on=l2w")).text)
+
+    async def test_weekly_spent_dates_survive_saving_reports_and_exports(self):
+        oauth, key = self._time_filter_credentials()
+        self.db.executescript("""
+            INSERT INTO user_preferences(user_id,time_zone,hide_mail) VALUES(21,'Tokyo',1);
+            UPDATE time_entries SET spent_on=date('now','+9 hours','-10 days') WHERE id=1;
+            UPDATE custom_values SET value=date('now','+9 hours','+7 days') WHERE custom_field_id=63;
+        """)
+        base = "/projects/1/time_entries"
+        async with self._time_query_client() as client:
+            response = await client.get(base + ".json?spent_on=l2w&cf_63=nw", headers=key)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual([1], [entry["id"] for entry in response.json()["time_entries"]])
+            self.assertEqual(400, (await client.get(base + ".json?spent_on=nw", headers=key)).status_code)
+            mixed = "?spent_on=l2w&from=2025-01-01"
+            self.assertEqual(400, (await client.get(base + mixed, headers=key)).status_code)
+            data = {"query[name]": "Recent", "type": "TimeEntryQuery", "spent_on": "l2w", "cf_63": "nw"}
+            saved = await client.post("/projects/1/queries", headers=oauth, data=data)
+            self.assertEqual(302, saved.status_code)
+            query = saved.headers["location"].split("?")[1]
+            edit = await client.get("/queries/" + query.split("=")[1] + "/edit", headers=oauth)
+            for url in (base, base + "/report"):
+                page = await client.get(url + "?spent_on=l2w", headers=key)
+                self.assertEqual(200, page.status_code)
+                for form in (page, edit):
+                    self.assertEqual(1, form.text.count('name="spent_on"'))
+                    self.assertIn('value="l2w"', form.text)
+            page = await client.get(base + "?" + query, headers=key)
+            self.assertIn('id="time-entry-1"', page.text)
+            self.assertNotIn('id="time-entry-2"', page.text)
+            for suffix, expected in ((".csv?", "Test & verify"), (".atom?", "<entry"),
+                                     ("/report.csv?criteria[]=project&columns=week&", "Cookbook,1.12,1.12")):
+                result = await client.get(base + suffix + query, headers=key)
+                self.assertEqual(200, result.status_code, suffix)
+                self.assertIn(expected, result.text, suffix)
+
     async def test_issue_periods_respect_viewer_week_and_number_bounds(self):
         _, key = self._gantt_credentials()
         self.db.executescript("""
@@ -23997,7 +24117,7 @@ import sqlite3
 import sys
 from datetime import UTC, datetime
 sys.path.insert(0, 'tools')
-from python_core_ranges import IssueDates
+from python_core_ranges import QueryDates
 db = sqlite3.connect(':memory:')
 db.executescript('''
     CREATE TABLE settings(name TEXT, value TEXT);
@@ -24007,9 +24127,9 @@ db.executescript('''
     INSERT INTO user_preferences VALUES(21, '');
 ''')
 instant = datetime(2027, 1, 4, 1, tzinfo=UTC)
-print(*IssueDates(db, 21, now=instant).week)
+print(*QueryDates(db, 21, now=instant).week)
 db.execute("UPDATE user_preferences SET time_zone='UTC'")
-print(*IssueDates(db, 21, now=instant).week)
+print(*QueryDates(db, 21, now=instant).week)
 db.close()
 """
         process = await asyncio.create_subprocess_exec(
@@ -28697,6 +28817,7 @@ db.close()
                         "created_on=2025-02-29", "start_date=><2025-01-01", "due_date=t-xyz",
                         "due_date=t&query_id=4", "cf_60=5&query_id=4"):
             self.assertEqual(400, (await self.client.get("/issues.json?" + invalid)).status_code, invalid)
+        self.db.executescript(SAVED_FIELDS)
         for path in ("/issues/1.xml", "/queries.xml", "/projects.json"):
             self.assertEqual(400, (await self.client.get(path + "?cf_60=Linux")).status_code)
 
@@ -29478,7 +29599,8 @@ print(*args, sep='|')
         self.assertNotIn("Cookbook", (await self.client.get("/projects.json")).text)
 
     async def test_unsupported_project_queries_are_not_silently_ignored(self):
-        for query in ("query_id=4", "page=a", "limit=2&limit=1", "include=users", "sort=unknown",
+        self.assertEqual(404, (await self.client.get("/projects.json?query_id=4")).status_code)
+        for query in ("query_id=4&status=1", "page=a", "limit=2&limit=1", "include=users", "sort=unknown",
                       "include=watchers", "include=allowed_statuses", "sort=name:other", "status=9",
                       "limit=99999999999999999999999"):
             result = await self.client.get("/projects.json?" + query)

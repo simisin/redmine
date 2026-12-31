@@ -29,7 +29,7 @@ def week_bounds(today: date, first: int, operator: str) -> tuple[date, date]:
 
 
 @dataclass
-class IssueDates:
+class QueryDates:
     """Resolve the query week once per snapshot, only when a week filter is present."""
 
     db: object
@@ -38,17 +38,22 @@ class IssueDates:
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @cached_property
+    def day(self) -> date:
+        from python_core_time_policy import local_zone
+
+        # A blank preference means server local time, including at a DST boundary.
+        zone = local_zone(self.db, self.uid, fallback=None) if self.uid else None
+        return self.now.astimezone(zone).date()
+
+    @cached_property
     def week(self) -> tuple[date, int]:
         from python_core_locale import anonymous_locale, caller_language, label, language_settings
-        from python_core_time_policy import local_zone
 
         settings = caller_language(self.db, self.uid, language_settings(self.db))
         locale = anonymous_locale(settings, self.language)
         # Rails Query uses the locale even if the calendar display has an override.
         first = int(label(locale, "general_first_day_of_week"))
-        # A blank preference means server local time, including at a DST boundary.
-        zone = local_zone(self.db, self.uid, fallback=None) if self.uid else None
-        return self.now.astimezone(zone).date(), first
+        return self.day, first
 
 
 def short_filter(kind: str, raw: str) -> tuple[str, list[str]]:
@@ -108,13 +113,13 @@ def _numeric(kind: str, column: str, operator: str, values: list[str], args: lis
     return column + (" >= ?" if operator == ">=" else " <= ?")
 
 
-def _days(operator: str, values: list[str], today: date | IssueDates) -> tuple[date | None, date | None]:
+def _days(operator: str, values: list[str], today: date | QueryDates) -> tuple[date | None, date | None]:
     if operator in WEEKS:
-        if values != [""] or not isinstance(today, IssueDates):
+        if values != [""] or not isinstance(today, QueryDates):
             raise ValueError("Invalid week filter")
         return week_bounds(*today.week, operator)
-    if isinstance(today, IssueDates):
-        today = today.now.astimezone().date()
+    if isinstance(today, QueryDates) and operator in PERIODS + OFFSETS:
+        today = today.day
     if operator in PERIODS:
         if values != [""]:
             raise ValueError("Unexpected period value")
@@ -145,7 +150,7 @@ def _days(operator: str, values: list[str], today: date | IssueDates) -> tuple[d
 
 
 def range_condition(kind: str, column: str, operator: str, values: list[str], args: list,
-                    today: date | IssueDates, *, custom: bool = False) -> str:
+                    today: date | QueryDates, *, custom: bool = False) -> str:
     if operator in ("*", "!*"):
         if values != [""]:
             raise ValueError("Unexpected presence value")

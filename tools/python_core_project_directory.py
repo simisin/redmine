@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from python_catalog import MAX_ROWS
 from python_core_activity import base, last_activity
+from python_core_date_controls import past_date_input
 from python_core_issue_bulk_form import page
 from python_core_issue_export import document, options
 from python_core_issue_list import _column_picker, _select
@@ -89,7 +90,7 @@ def _filters(result, params, *, admin=False):
     parts = [f'<form class="filters" action="{path}" method="get">', _hidden("set_filter", 1)]
     for key, value in params.items():
         if key in ("page", "set_filter", "without_default", "c[]", "display_type", "sort", "group_by",
-                   "status", "id", "is_public", "name", "name_match", "per_page"):
+                   "status", "id", "is_public", "name", "name_match", "per_page", "created_on", "updated_on"):
             continue
         for item in value if isinstance(value, list) else [value]:
             parts.append(_hidden(key, item))
@@ -100,6 +101,9 @@ def _filters(result, params, *, admin=False):
         value = escape(params.get("name", ""))
         parts.append(f'<label>Project name<input name="name" value="{value}" placeholder="Search by name"></label>')
         parts.append(_hidden("name_match", params.get("name_match", "exact" if params.get("name") else "contains")))
+    for name, title in (("created_on", "Created"), ("updated_on", "Updated")):
+        if name not in fields:
+            parts.append(past_date_input(name, title, params))
     default_status = "" if result.saved or "set_filter" in params or params.get("without_default") else "1"
     if admin and not result.saved:
         default_status = "" if "f[]" in params else "1"
@@ -304,7 +308,7 @@ def project_directory(path, credential, route, method, query, language, headers,
         settings = dict(db.execute("""SELECT name,value FROM settings WHERE name IN (
             'project_list_display_type','project_list_defaults','default_project_query',
             'feeds_limit','app_title')"""))
-        result = directory(db, caller, params, fmt, settings)
+        result = directory(db, caller, params, fmt, settings, language)
         if fmt == "atom":
             items = [dict(entry_id=base(row), url=base(row), title=row["name"],
                           description=bounded_text(row["description"], 48 * 1024),
