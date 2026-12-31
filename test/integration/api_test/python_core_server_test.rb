@@ -4699,6 +4699,44 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct directory query catalogs follow administrator changes and OAuth scopes' do
+    https!
+    @queries = :read
+    rows = []
+    user = User.generate!(:admin => true)
+    key = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => key.value}
+    [ProjectQuery, ProjectAdminQuery, UserQuery].each do |klass|
+      rows << klass.generate!(:name => 'Private search', :visibility => Query::VISIBILITY_PRIVATE)
+      rows << klass.generate!(:name => 'Visible & shared', :user => user, :visibility => Query::VISIBILITY_PUBLIC)
+    end
+    paths = %w[/queries.json?type=ProjectQuery /queries.xml?type=project_queries
+               /queries.json?type=ProjectAdminQuery /queries.xml?type=project_admin_query&offset=1
+               /queries.json?type=UserQuery&limit=1&page=2 /queries.xml?type=user_queries&nometa=1]
+    compare_reads(paths)
+    compare_reads(paths, headers)
+    application = Doorkeeper::Application.create!(
+      :name => 'Query catalog', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project admin'
+    )
+    %w[view_project admin].each do |scope|
+      token = Doorkeeper::AccessToken.create!(
+        :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+      )
+      compare_reads(paths, 'Authorization' => "Bearer #{token.plaintext_token}")
+    end
+    user.update_column(:admin, false)
+    compare_reads(paths, headers)
+  ensure
+    https!(false)
+    if application
+      Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+      application.destroy!
+    end
+    rows&.each(&:destroy!)
+    key&.destroy!
+    user&.destroy!
+  end
+
   test 'direct queries expose global and project reports and exports without mutation controls' do
     https!
     @queries = :read
