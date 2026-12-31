@@ -26,15 +26,15 @@ from python_core_time_html import TIME_STYLE, _hidden, _select as multi_select
 from python_core_user_deletion import change_status, check_removal_storage, remove_account
 from python_core_user_editor import admin_confirmation, edit_user, verify_admin
 from python_core_user_export import BASE, MAX_COLUMNS, user_export, user_table
-from python_core_user_query_forms import actions as query_actions
-from python_core_user_query import index_parameters, user_query
+from python_core_user_query_forms import Editor, STATES, actions as query_actions
+from python_core_queries import CUSTOM_FIELD
+from python_core_user_query import FILTERS, filter_pairs, index_parameters, user_query
 from python_core_users import admin_includes, memberships
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
 USER_ADMIN = re.compile(r"/users(?:(?P<csv>\.csv)|/bulk_(?P<action>lock|unlock|destroy)|/(?P<new>new)|/(?P<id>[1-9][0-9]{0,18})(?:(?P<edit>/edit)|"
                         r"(?P<roles>/memberships(?:/new|/(?P<mid>[1-9][0-9]{0,18})(?:/edit)?)?))?)?")
-STATES = {"1": "Active", "2": "Registered", "3": "Locked", "*": "All statuses"}
 SORTS = {"login": "Login", "lastname,firstname": "Last name", "created_on:desc": "Newest",
          "last_login_on:desc": "Last sign-in", "status,login": "Status"}
 COLUMNS = """
@@ -45,6 +45,11 @@ STYLE = TIME_STYLE + """
 header,.toolbar,.pages{display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap}
 header p{margin:0;font-size:.85rem;color:#3e5b70;font-weight:600}
 .filters{padding:1rem;background:#f1f6fb;border-radius:.6rem;align-items:end}
+.advanced,.applied{width:100%;overflow-wrap:anywhere}
+.advanced>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(14rem,100%),1fr));gap:.8rem;margin-top:.8rem}
+.advanced label,.advanced input,.advanced select{min-width:0;width:100%;box-sizing:border-box}
+.applied{display:flex;gap:.55rem;flex-wrap:wrap;align-items:center}
+.applied a{background:#dceae9;color:#145852;padding:.4rem .65rem;border-radius:.5rem;max-width:100%}
 .export{margin:1rem 0}.export summary{width:fit-content}.export p{font-size:.9rem}
 .export select[multiple]{height:8rem}.export label{min-width:0}.export select{max-width:100%}
 .filters label:first-child{flex:1 1 14rem}.filters input{max-width:none}
@@ -222,27 +227,51 @@ def _review_button(action, title, session):
     return f'<button{style} formaction="{path}"{field}>{title}</button>'
 
 
-def _filters(params):
+def _conditions(params, explicit):
+    if not explicit:
+        return '<div class="applied">All statuses</div>'
+    links = ['<div class="applied" aria-label="Applied filters">']
+    base = [(k, v) for k, v in params.items() if k not in ("page", "offset")]
+    for field, (op, values) in explicit.items():
+        rest = {k: v for k, v in explicit.items() if k != field}
+        url = "/users?" + urlencode([*base, *filter_pairs(rest)])
+        text = f"{field} {op} {', '.join(values)}".strip()
+        links.append(f'<a aria-label="Remove {escape(text)}" href="{escape(url)}">{escape(text)} ×</a>')
+    return "".join(links) + "</div>"
+
+
+def _filters(params, explicit, editor):
     parts = ['<form class="filters" action="/users" method="get">',
              f'<label>Name, login or email<input type="search" name="name" value="{escape(params.get("name", ""))}"></label>']
-    if "query_id" not in params:
+    if explicit is not None:
+        parts.append(_conditions(params, explicit))
+        parts.extend(_hidden(key, value) for key, value in filter_pairs(explicit))
+    elif "query_id" not in params:
         state = params.get("status", "1")
         parts.append(_select("status", "Status", {**STATES, **({state: state} if state not in STATES else {})}, state))
     sort = params.get("sort", "" if "query_id" in params else "login")
     options = dict(SORTS)
     options.setdefault(sort, sort or "Saved order")
     parts.append(_select("sort", "Order by", options, sort))
-    parts.extend(_hidden(key, value) for key, value in params.items()
-                 if key not in ("name", "sort", "status", "offset", "page"))
+    visible = {"name", "sort", "status", "offset", "page"}
+    if editor and explicit is None:
+        advanced = {k for k in params if k in FILTERS or CUSTOM_FIELD.fullmatch(k)} - visible
+        visible.update(advanced)
+        opened = " open" if advanced else ""
+        parts.append(_hidden("set_filter", "1"))
+        parts.append(f'<details class="advanced"{opened}><summary>Advanced filters</summary><div>'
+                     f'{editor.filter_controls(params)}</div></details>')
+    parts.extend(_hidden(key, value) for key, value in params.items() if key not in visible)
     parts.append('<button type="submit">Apply</button><a href="/users">Reset</a></form>')
     return "".join(parts)
 
 
-def _export_form(db, params, total):
+def _export_form(db, params, explicit, total):
     parts = ['<details class="export"><summary>Export CSV</summary>',
              f'<p>Download all matching users ({total}), including other pages.</p>',
              '<form class="filters" method="get" action="/users.csv">']
     parts.extend(_hidden(key, value) for key, value in params.items() if key not in ("limit", "offset", "page"))
+    parts.extend(_hidden(key, value) for key, value in filter_pairs(explicit))
     if "query_id" not in params:
         options = {"all_inline": "All inline columns"}
         options.update({key: label("en", "field_" + key.split(".")[0]) for key in BASE})
@@ -281,10 +310,11 @@ def _saved_rows(table, uid, selectable, writable, projects, session):
     yield "</tbody></table>"
 
 
-def _listing(db, caller, params, language, status, remove, imports, writable, directory, projects, session):
+def _listing(db, caller, query, language, status, remove, imports, writable, directory, projects, session):
+    params, _, explicit = index_parameters(query, "html")
     if not params.get("sort"):
         params.pop("sort", None)
-    where, args, order = user_query(db, caller, params, language)
+    where, args, order = user_query(db, caller, params, language, explicit=explicit)
     offset, limit = pagination(params)
     total = db.execute("SELECT count(*)" + where, args).fetchone()[0]
     table = saved = None
@@ -307,9 +337,10 @@ def _listing(db, caller, params, language, status, remove, imports, writable, di
     parts.append("</header>")
     if saved and saved["description"]:
         parts.append(f'<p>{escape(saved["description"])}</p>')
+    editor = Editor(db, caller, language, filters_only=True) if session and not saved else None
     if session:
-        parts.append(query_actions(db, caller, params, saved, session.query_writes))
-    parts.extend([_filters(params), _export_form(db, params, total)])
+        parts.append(query_actions(db, caller, params, saved, session.query_writes, editor, explicit))
+    parts.extend([_filters(params, explicit, editor), _export_form(db, params, explicit, total)])
     selectable = (status or remove) and any(row["id"] != caller.uid for row in rows)
     if selectable:
         parts.append('<form action="/users" method="post" id="selection"><div class="toolbar">'
@@ -334,10 +365,11 @@ def _listing(db, caller, params, language, status, remove, imports, writable, di
         parts.append("</form>")
     parts.append('<nav class="pages" aria-label="User pages">')
     parts.append(f'<span>{offset + 1}–{offset + len(rows)} of {total}</span>' if rows else f'<span>{total} total</span>')
-    filters = {k: v for k, v in params.items() if k not in ("page", "offset")}
+    filters = [(k, v) for k, v in params.items() if k not in ("page", "offset")]
+    filters.extend(filter_pairs(explicit))
     for title, start in (("Previous", max(0, offset - limit)), ("Next", offset + limit)):
         if start != offset and (start < offset or start < total):
-            url = "/users?" + urlencode(dict(filters, offset=start))
+            url = "/users?" + urlencode([*filters, ("offset", start)])
             parts.append(f'<a href="{escape(url)}">{title}</a>')
     parts.append("</nav>")
     if not selectable:
@@ -474,8 +506,7 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
                 return page([_start("Users", STYLE), '<p role="alert">The export is too large. '
                              'Narrow the filters or select fewer columns.</p><a href="/users">Back to users</a>'], 422)
         if not action:
-            params = index_parameters(query)
-            return _listing(db, caller, params, language, status, remove, imports, writable, directory, projects, session)
+            return _listing(db, caller, query, language, status, remove, imports, writable, directory, projects, session)
         if not ids:
             return page([_start("Users", STYLE), '<p role="alert">Select at least one user.</p>'
                          '<a href="/users">Back to users</a>'], 422)

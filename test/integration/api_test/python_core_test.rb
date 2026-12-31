@@ -5455,6 +5455,29 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'authenticated structured user filters match Rails lists and overrides' do
+    https!
+    admin = User.generate!(:admin => true)
+    token = Token.create!(:user => admin, :action => 'api')
+    paths = %w[
+      /users.json?set_filter=1&f[]=status&op[status]=%3D&v[status][]=1&v[status][]=3&limit=2&page=2
+      /users.xml?fields[]=login&operators[login]=%3D&values[login][]=jsmith&values[login][]=admin
+      /users.json?f[]=name&op[name]=~&v[name][]=jsmith&name=admin&nometa=1
+      /users.xml?f[]=is_member_of_group&op[is_member_of_group]=!*&group_id=10
+      /users.json?f[]=last_login_on&op[last_login_on]=!*&sort=login:desc
+      /users.xml?f[]=created_on&op[created_on]=%3E%3C&v[created_on][]=2000-01-01&v[created_on][]=2020-01-01
+      /users.json?f[]=admin&op[admin]=%3D&v[admin][]=0&f[]=status&op[status]=!&v[status][]=3
+      /users.xml?f[]=&include=auth_source
+    ]
+    headers = {'X-Redmine-API-Key' => token.value}
+    assert_authenticated_parity(paths, headers)
+    admin.update_column(:admin, false)
+    assert_authenticated_denial(paths, headers, 403)
+  ensure
+    https!(false)
+    admin&.destroy!
+  end
+
   test 'authenticated user query dates follow local boundaries in Rails' do
     https!
     admin = User.generate!(:admin => true)
@@ -6687,6 +6710,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       '/users.csv?name=smith&c[]=lastname&c[]=firstname&c[]=mail&query_name=Name+search',
       '/users.csv?group_id=10&sort=login:desc&c[]=login&c[]=admin&encoding=UTF-8',
       '/users.csv?f[]=status&op[status]=%3D&v[status][]=1&v[status][]=3&c[]=login&c[]=status',
+      '/users.csv?fields[]=login&operators[login]=%3D&values[login][]=jsmith&values[login][]=admin&c[]=login',
+      '/users.csv?f[]=&c[]=login&c[]=status',
       "/users.csv?query_id=#{query.id}&field_separator=%3B"
     ]
     %w(en fr ja).each do |locale|

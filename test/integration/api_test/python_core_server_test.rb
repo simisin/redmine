@@ -1524,6 +1524,26 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct structured user filters match Rails on committed rows' do
+    https!
+    @accounts = true
+    admin = User.generate!(:admin => true)
+    key = Token.create!(:user => admin, :action => 'api')
+    paths = %w[
+      /users.json?set_filter=1&f[]=status&op[status]=%3D&v[status][]=1&v[status][]=3&limit=2&page=2
+      /users.json?f[]=name&op[name]=~&v[name][]=jsmith&name=admin&nometa=1
+      /users.json?f[]=last_login_on&op[last_login_on]=!*&sort=login:desc
+      /users.json?f[]=admin&op[admin]=%3D&v[admin][]=0&f[]=status&op[status]=!&v[status][]=3
+      /users.xml?f[]=&include=auth_source
+    ]
+    compare_reads(paths, 'X-Redmine-API-Key' => key.value)
+    admin.update_column(:admin, false)
+    assert_equal 403, native([paths.first], {'X-Redmine-API-Key' => key.value}).first['status']
+  ensure
+    https!(false)
+    admin&.destroy!
+  end
+
   test 'direct browser user query editor saves Rails searches without account write access' do
     with_browser_user do |admin, password|
       @browser_modes = {'USER_ADMIN_MODE' => 'read', 'QUERY_MODE' => 'edit'}
