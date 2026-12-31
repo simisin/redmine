@@ -9242,6 +9242,43 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native issue membership and spent time match Rails direct and saved filters' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    project = Project.find(1)
+    user = User.find(2)
+    group = Group.generate!
+    group.users << user
+    role = Member.find_by!(:project => project, :user => user).roles.first
+    issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user, :assigned_to => user)
+    entry = TimeEntry.generate!(:issue => issue, :hours => 13.5, :user => user)
+    query = IssueQuery.generate!(
+      :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {'author.group' => {:operator => '=', :values => [group.id.to_s]},
+                   'author.role' => {:operator => '=', :values => [role.id.to_s]},
+                   'member_of_group' => {:operator => '=', :values => [group.id.to_s]},
+                   'assigned_to_role' => {:operator => '*', :values => ['']},
+                   'spent_time' => {:operator => '=', :values => ['13:30']}}
+    )
+    User.current = User.find(1)
+    assert_equal [issue.id], query.issues.map(&:id)
+    User.current = nil
+    paths = [
+      "/issues.json?query_id=#{query.id}", "/issues.xml?author.group=#{group.id}",
+      "/projects/1/issues.json?author.role=!#{role.id}", "/issues.xml?assigned_to_role=*",
+      "/issues.json?member_of_group=!*", "/issues.xml?member_of_group=#{group.id}",
+      "/issues.json?assigned_to_role=!#{role.id}", "/issues.json?spent_time=%3E%3D13:30",
+      "/projects/1/issues.xml?subproject_id=!*&spent_time=!*", "/issues.json?spent_time=%3E%3C1%7C14"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    query&.destroy!
+    entry&.destroy!
+    issue&.destroy!
+    group&.destroy!
+    token&.destroy!
+  end
+
   test 'native issue associations match Rails versions and visible custom fields' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     project = Project.find(1)

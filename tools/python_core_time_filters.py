@@ -84,7 +84,7 @@ def available(db, access, pid, requested=(), *, issue=False):
           AND EXISTS (SELECT 1 FROM projects p WHERE {scope})
     """, args, requested)
     targets = linked.target_fields(db, access, requested) if issue else None
-    fields = associations.fields(targets, pid, project_status_available(db, pid)) if issue else {}
+    fields = associations.fields(targets, pid, project_status_available(db, pid), access) if issue else {}
     for row in rows:
         prefix = "" if issue and row["type"] == "IssueCustomField" else OWNERS[row["type"]][0]
         fields[prefix + "cf_" + str(_id(row["id"]))] = dict(row)
@@ -101,7 +101,7 @@ def issue_references(db, access, pid, conditions, clauses, args):
         fields = available(db, access, pid, keys, issue=True)
     else:
         status = "project.status" in keys and project_status_available(db, pid)
-        fields = associations.fields(linked.attributes(), pid, status)
+        fields = associations.fields(linked.attributes(), pid, status, access)
     # Plain scalar issue fields retain their original project and tracker semantics.
     selected = {k: conditions[k] for k in sorted(keys)
                 if not CUSTOM_FIELD.fullmatch(k) or k in fields and fields[k]["field_format"] in linked.RECORDS}
@@ -177,5 +177,8 @@ def controls(fields, params):
                      f'value="{escape(params.get(key, ""))}"></label>')
     if "fixed_version.status" in fields:
         parts.append("<p>Use open, locked or closed for version status and YYYY-MM-DD for dates.</p>")
+        parts.append("<p>Enter group and role IDs. For assignees, * matches any membership and !* matches none.</p>")
+    if "spent_time" in fields:
+        parts.append("<p>Use decimal hours or hours:minutes for visible time logged directly on each issue.</p>")
     parts.append("<p>Use ~ for text, | for alternatives, * for set or !* for empty.</p></details>")
     return "".join(parts)

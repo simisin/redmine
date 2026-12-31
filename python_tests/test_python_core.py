@@ -23947,6 +23947,94 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    async def test_issue_membership_filters_match_groups_inherited_roles_and_unassigned(self):
+        _, key = self._time_filter_credentials()
+        self.db.executescript("""
+            UPDATE issues SET author_id=21,assigned_to_id=21 WHERE id=1;
+            UPDATE issues SET author_id=23,assigned_to_id=22 WHERE id=5;
+            INSERT INTO member_roles VALUES(8,9,91,NULL);
+            INSERT INTO users(id,type,status,lastname) VALUES(45,'Group',1,'Elsewhere');
+            INSERT INTO groups_users VALUES(45,21),(45,23);
+        """)
+        async with self._query_editor_client() as client:
+            async def ids(query):
+                result = await client.get("/projects/1/issues.json?status_id=*&" + query, headers=key)
+                self.assertEqual(200, result.status_code, query)
+                body = result.json()
+                self.assertEqual(len(body["issues"]), body["total_count"])
+                return sorted(i["id"] for i in body["issues"])
+
+            for query in ("author.group=22", "author.role=8", "author.role=9", "assigned_to_role=9%7C12",
+                          "author.group=22%7C99&assigned_to_role=*"):
+                self.assertEqual([1], await ids(query), query)
+            for query in ("author.group=!22", "author.role=!8%7C9", "assigned_to_role=!9"):
+                self.assertEqual([5], await ids(query), query)
+            for query in ("member_of_group=*", "member_of_group=22", "assigned_to_role=8", "author.group=45"):
+                self.assertEqual([1, 5], await ids(query), query)
+            self.assertEqual([], await ids("member_of_group=!22"))
+            self.db.executescript("""
+                UPDATE issues SET assigned_to_id=NULL WHERE id=5;
+                UPDATE roles SET users_visibility='members_of_visible_projects' WHERE builtin=0;
+            """)
+            for query in ("member_of_group=!*", "member_of_group=!22", "assigned_to_role=!*", "assigned_to_role=!8"):
+                self.assertEqual([5], await ids(query), query)
+            self.assertEqual([], await ids("author.group=45"))
+            self.assertEqual([1], await ids("author.group=!45"))
+            self.assertEqual([], await ids("author.role=!9"))
+            for query in ("author.role=*", "author.group=!*", "author.group=me", "assigned_to_role=0",
+                          "member_of_group=!*1", "member_of_group=1%7C", "assigned_to_role=9999999999999999999"):
+                self.assertEqual(400, (await client.get("/issues.json?" + query, headers=key)).status_code, query)
+
+    async def test_issue_membership_and_spent_time_saved_filters_recheck_access(self):
+        _, key = self._time_filter_credentials()
+        self.db.executescript("""
+            UPDATE issues SET assigned_to_id=21 WHERE id=1;
+            UPDATE roles SET time_entries_visibility='own' WHERE id=9;
+            INSERT INTO time_entries(project_id,issue_id,user_id,hours) VALUES(1,1,23,7),(1,5,23,1),(2,1,21,3);
+        """)
+        mode = "oauth+api-key"
+        async with self._account_client(issue_mode=mode, time_entry_mode=mode, query_mode=mode,
+                                        query_write_mode=mode) as client:
+            path = "/projects/1/issues.json"
+            for value, expected in (("*", [1]), ("!*", [5]), ("0", [5]), ("1.13", [1]), ("1.130001", []),
+                                    ("><1:00|1:30", [1]), ("<=30m", [5]), (">=2", [])):
+                params = {"spent_time": value, "status_id": "*"}
+                response = await client.get(path, params=params, headers=key)
+                self.assertEqual(200, response.status_code, value)
+                self.assertEqual(expected, [i["id"] for i in response.json()["issues"]], value)
+            for value in ("!1", "><1", "1|2", "*1", "-1"):
+                response = await client.get(path, params={"spent_time": value}, headers=key)
+                self.assertEqual(400, response.status_code, value)
+
+            self.db.executescript("""
+                INSERT INTO member_roles VALUES(5,9,92,NULL);
+                DELETE FROM enabled_modules WHERE project_id=2 AND name='time_tracking';
+            """)
+            all_issues = "/issues.json?status_id=*"
+            visible = await client.get(all_issues, headers=key)
+            self.assertIn(3, [i["id"] for i in visible.json()["issues"]])
+            for value in ("!*", "0", "*", "<=9"):
+                result = await client.get(all_issues + "&spent_time=" + value, headers=key)
+                self.assertNotIn(3, [i["id"] for i in result.json()["issues"]], value)
+
+            params = {"query[name]": "Team effort", "member_of_group": "22", "assigned_to_role": "*",
+                      "author.role": "8|9", "author.group": "!45", "spent_time": ">=1:00"}
+            create = "/projects/1/queries"
+            invalid = await client.post(create, data={**params, "type": "TimeEntryQuery"}, headers=key)
+            self.assertEqual(400, invalid.status_code)
+            response = await client.post(create, data=params, headers=key)
+            self.assertEqual(302, response.status_code)
+            url = response.headers["location"].replace("?", ".json?")
+            self.assertEqual(1, (await client.get(url, headers=key)).json()["total_count"])
+            self.db.executescript("DELETE FROM groups_users WHERE group_id=22;")
+            self.assertEqual(0, (await client.get(url, headers=key)).json()["total_count"])
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='time_tracking' AND project_id=1;")
+            self.assertEqual(503, (await client.get(url, headers=key)).status_code)
+            self.assertEqual(400, (await client.get(path + "?spent_time=!*", headers=key)).status_code)
+            page = await client.get("/projects/1/issues", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn('name="spent_time"', page.text)
+
     async def test_issue_association_filters_scope_missing_values_and_visibility(self):
         key = self._linked_credentials()
         self.db.executescript("""
