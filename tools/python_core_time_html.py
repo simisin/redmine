@@ -52,7 +52,7 @@ def time_controls(db, access, pid, params):
     if custom.project_status_available(db, pid):
         value = escape(params.get("project.status", ""))
         status = f'<label>{LABELS["project.status"]}<input type="text" name="project.status" value="{value}"></label>'
-    return status + issue_controls(pid, params) + custom.controls(custom.available(db, access, pid), params)
+    return status + issue_controls(pid, params) + custom.controls(custom.available(db, access, pid, params), params)
 
 
 def retained_filters(params, excluded):

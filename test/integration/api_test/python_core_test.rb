@@ -9242,6 +9242,42 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native linked filters select issues by version and its custom values' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    field = IssueCustomField.generate!(:field_format => 'version', :is_filter => true, :is_for_all => true,
+                                        :tracker_ids => [1])
+    site = VersionCustomField.generate!(:field_format => 'string', :is_filter => true)
+    release = Version.generate!(:project_id => 1, :effective_date => '2026-01-02',
+                                :custom_field_values => {site.id.to_s => 'London'})
+    issue = Issue.generate!(:project_id => 1, :tracker_id => 1,
+                            :custom_field_values => {field.id.to_s => release.id.to_s})
+    key = "cf_#{field.id}"
+    attribute = "#{key}.cf_#{site.id}"
+    query = IssueQuery.generate!(
+      :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {attribute => {:operator => '~', :values => ['ond']},
+                   "#{key}.status" => {:operator => '=', :values => ['open']}}
+    )
+    User.current = User.find(1)
+    assert_equal [issue.id], query.issues.map(&:id)
+    User.current = nil
+    paths = [
+      "/issues.json?query_id=#{query.id}",
+      "/projects/1/issues.xml?#{key}.due_date=2026-01-02",
+      "/issues.json?#{attribute}=London",
+      "/issues.json?#{key}=#{release.id}"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    query&.destroy!
+    issue&.destroy!
+    release&.destroy!
+    site&.destroy!
+    field&.destroy!
+    token&.destroy!
+  end
+
   test 'native time custom filters match Rails direct and saved queries' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     field = TimeEntryCustomField.create!(:name => 'Review points', :field_format => 'int', :is_filter => true)

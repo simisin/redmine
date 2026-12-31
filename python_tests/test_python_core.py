@@ -23944,6 +23944,126 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    def _linked_credentials(self):
+        _, key = self._time_filter_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_filter,is_for_all) VALUES
+                (71,1,'IssueCustomField','Release','version',1,1,1,1),
+                (72,1,'TimeEntryCustomField','Billing','version',1,1,1,0),
+                (73,1,'VersionCustomField','Site <code>','string',1,0,1,0),
+                (74,2,'IssueCustomField','Reviewer','user',1,1,1,1),
+                (75,2,'TimeEntryCustomField','Manager','user',1,1,1,0),
+                (76,3,'TimeEntryCustomField','Urgency','enumeration',1,0,1,0);
+            INSERT INTO custom_field_enumerations (id,custom_field_id,active,name) VALUES(15,76,1,'Soon');
+            INSERT INTO custom_fields_trackers VALUES(71,1),(74,1);
+            UPDATE versions SET effective_date='2026-01-02',status='locked' WHERE id=9;
+            INSERT INTO custom_values VALUES(NULL,'Issue',1,71,'9'),(NULL,'Issue',1,71,'11'),
+                (NULL,'TimeEntry',1,72,'9'),(NULL,'TimeEntry',2,72,'11'),(NULL,'TimeEntry',2,72,'broken'),
+                (NULL,'Version',9,73,'London'),(NULL,'Version',11,73,'Private'),
+                (NULL,'Issue',1,74,'21'),(NULL,'TimeEntry',1,75,'21'),(NULL,'TimeEntry',1,76,'15');
+        """)
+        return key
+
+    async def test_linked_filters_validate_target_scope_types_and_exclusions(self):
+        key = self._linked_credentials()
+        mode = "oauth+api-key"
+        async with self._account_client(issue_mode=mode, time_entry_mode=mode) as client:
+            async def ids(resource, query):
+                response = await client.get("/" + resource + ".json?" + query, headers=key)
+                self.assertEqual(200, response.status_code, query)
+                rows = response.json()
+                self.assertEqual(len(rows[resource]), rows["total_count"])
+                return [row["id"] for row in rows[resource]]
+
+            for resource, release, person in (("issues", "cf_71", "cf_74"), ("time_entries", "cf_72", "cf_75")):
+                for query in (release + "=9", release + "=*", release + ".status=locked",
+                              release + ".due_date=2026-01-02", release + ".cf_73=~ond",
+                              person + "=me", person + ".cf_41=B"):
+                    self.assertEqual([1], await ids(resource, query), query)
+                for query in (release + "=11", release + ".cf_73=Private", release + ".status=open",
+                              person + ".cf_41=!B&" + person + "=*", release + "=!9&" + release + ".status=locked"):
+                    self.assertEqual([], await ids(resource, query), query)
+                for query in (release + ".status=bad", release + "=me", release + ".due_date=2026-02-30",
+                              release + ".cf_41=B", person + ".cf_42=*", person + ".status=open",
+                              person + ".cf_41.cf_42=B", person + "=0"):
+                    response = await client.get("/" + resource + ".json?" + query, headers=key)
+                    self.assertEqual(400, response.status_code, query)
+            self.assertEqual([1], await ids("time_entries", "cf_76=15"))
+            self.assertEqual([2, 4], await ids("time_entries", "cf_72=!*"))
+            self.db.executescript("""
+                UPDATE custom_fields SET visible=0 WHERE id=71;
+                INSERT INTO custom_fields_roles VALUES(71,9);
+            """)
+            self.assertEqual([1], await ids("issues", "cf_71.status=locked"))
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=71;")
+            self.assertEqual(400, (await client.get("/issues.json?cf_71.status=!open", headers=key)).status_code)
+
+    async def test_linked_filters_recheck_version_owner_grants_and_retain_explicit_fields(self):
+        key = self._linked_credentials()
+        self.db.executescript("""
+            UPDATE custom_fields SET visible=0 WHERE id=73;
+            INSERT INTO custom_fields_roles VALUES(73,9);
+            INSERT INTO versions(id,project_id,sharing,name) VALUES(18,6,'system','Shared');
+            INSERT INTO custom_values VALUES(NULL,'Issue',1,71,'18'),(NULL,'Version',18,73,'Remote');
+        """)
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_filter,is_for_all)
+                VALUES(?,0,'IssueCustomField','Additional','version',1,0,1,1)
+            """, ((i,) for i in range(201, 270)))
+        mode = "oauth+api-key"
+        async with self._account_client(issue_mode=mode, query_mode=mode, query_write_mode=mode) as client:
+            path = "/projects/1/issues"
+            params = "?cf_71.cf_73=London&cf_61=A"
+            page = await client.get(path + params, headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('name="cf_71.cf_73" maxlength="256" value="London"', page.text)
+            self.assertIn('name="cf_61" maxlength="256" value="A"', page.text)
+            self.assertNotIn('name="cf_268"', page.text)
+            remote = path + ".json?cf_71.cf_73=Remote"
+            self.assertEqual([], (await client.get(remote, headers=key)).json()["issues"])
+            self.db.executescript("""
+                INSERT INTO members(id,user_id,project_id) VALUES(91,21,6);
+                INSERT INTO member_roles(member_id,role_id,id) VALUES(91,9,91);
+            """)
+            self.assertEqual(1, (await client.get(remote, headers=key)).json()["total_count"])
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=73;")
+            self.assertEqual(400, (await client.get(remote, headers=key)).status_code)
+            excess = "&".join(f"cf_{i}=*" for i in range(201, 218))
+            regular = "status_id=*&tracker_id=1&author_id=me&limit=2&page=1&offset=0&nometa=1&sort=id&priority_id=1"
+            for query in (excess, regular):
+                self.assertEqual(400, (await client.get(path + ".json?" + query, headers=key)).status_code)
+
+    async def test_linked_filters_round_trip_in_issue_and_time_forms(self):
+        key = self._linked_credentials()
+        mode = "oauth+api-key"
+        async with self._account_client(issue_mode=mode, time_entry_mode=mode, query_mode=mode,
+                                        query_write_mode=mode) as client:
+            for resource, kind, release in (("issues", "IssueQuery", "cf_71"),
+                                            ("time_entries", "TimeEntryQuery", "cf_72")):
+                path = "/projects/1/" + resource
+                field = release + ".cf_73"
+                page = await client.get(path + "?" + field + "=~ond&" + release + "=", headers=key)
+                self.assertEqual(200, page.status_code)
+                self.assertIn('Site &lt;code&gt;', page.text)
+                self.assertNotIn(".cf_42", page.text)
+                data = {"query[name]": "Rollout", "type": kind, field: "~ond", release + ".status": "locked"}
+                result = await client.post("/projects/1/queries", data=data, headers=key)
+                self.assertEqual(302, result.status_code)
+                url = result.headers["location"]
+                member = "/queries/" + url.split("=")[-1]
+                edit = await client.get(member + "/edit", headers=key)
+                self.assertIn(f'name="{field}" maxlength="256" value="~ond"', edit.text)
+                replay = await client.get(url.replace("?", ".json?"), headers=key)
+                self.assertEqual(200, replay.status_code)
+                self.assertEqual([1], [row["id"] for row in replay.json()[resource]])
+                self.db.executescript("UPDATE custom_fields SET visible=0 WHERE id=73;")
+                self.assertEqual(503, (await client.get(url, headers=key)).status_code)
+                edit = await client.get(member + "/edit", headers=key)
+                self.assertIn('name="keep_definition"', edit.text)
+                self.assertNotIn("~ond", edit.text)
+                self.db.executescript("UPDATE custom_fields SET visible=1 WHERE id=73;")
+
     def _time_filter_credentials(self):
         credentials = self._time_query_credentials()
         self.db.executescript("""

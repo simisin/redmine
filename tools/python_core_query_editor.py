@@ -16,7 +16,7 @@ from python_core_issue_includes import _rows
 from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
 from python_core_issues import GROUPS, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
-from python_core_queries import TIME_CUSTOM_FIELD, saved_query
+from python_core_queries import ISSUE_FILTER, TIME_CUSTOM_FIELD, saved_query
 from python_core_query_writes import current, definition, read_definition, remove, rights, save
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -93,6 +93,12 @@ def _options(db, access, pid, params, *, schedule, browser, projects):
         raise InvalidProjectQuery
     trackers, available, selected, _ = choices(db, access, pid, params)
     controls = filter_controls(db, params, trackers, editor=True)
+    records = time_filters.available(db, access, pid, params, issue=True)
+    try:
+        dynamic = time_filters.form_filters(db, access, records, params, issue=True)
+    except (ValueError, OverflowError) as error:
+        raise InvalidProjectQuery from error
+    controls += time_filters.controls(records, params)
     if schedule:
         controls += chart.schedule_controls(params)
     if schedule == "gantt":
@@ -107,7 +113,7 @@ def _options(db, access, pid, params, *, schedule, browser, projects):
     # Rails stores the default order as nil so future site changes still apply.
     defaults = _selection(db, pid, {}, available)
     fields = definition(params, selected, use_defaults=list(selected) == list(defaults), schedule=schedule,
-                        projects=projects or {})
+                        projects=projects or {}, dynamic=dynamic)
     return controls + _column_picker(available, selected), fields
 
 
@@ -122,7 +128,7 @@ def _definition(db, access, pid, params, time, schedule, browser):
 
 def _draft(db, access, pid, row, time, schedule, browser, search):
     params = time_queries.read_definition(db, access, row, browser=browser) if time else read_definition(
-        row, schedule=schedule, browser=browser, search=search
+        db, access, row, schedule=schedule, browser=browser, search=search
     )
     if params is not None:
         try:
@@ -281,9 +287,9 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         time = kind == "TimeEntryQuery"
         issue_filters = FILTERS | {"author_id"} if browser else FILTERS
         custom = time_filters.names(params)
-        if custom and not time:
+        if not time and any(not ISSUE_FILTER.fullmatch(k) for k in custom):
             raise InvalidProjectQuery
-        filters = time_queries.DIRECT | custom if time else issue_filters
+        filters = (time_queries.DIRECT if time else issue_filters) | custom
         if time:
             if params.keys() & (search_filters.FIELDS - {"project_scope"}):
                 raise InvalidProjectQuery

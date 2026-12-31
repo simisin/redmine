@@ -19,7 +19,8 @@ from python_core_issue_includes import _rows
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery
-from python_core_queries import query_page
+from python_core_queries import ISSUE_FILTER, query_page
+import python_core_time_filters as record_filters
 from python_core_query_writes import rights
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -140,7 +141,12 @@ def filter_controls(db, params, trackers, *, editor=False):
     return "".join(parts)
 
 
-def _controls(db, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total):
+def record_controls(db, access, pid, params):
+    fields = record_filters.available(db, access, pid, params, issue=True)
+    return record_filters.controls(fields, params)
+
+
+def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total):
     parts = [f'<form method="get" action="{base}">']
     if "issue_id" in params:
         parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">'
@@ -151,6 +157,7 @@ def _controls(db, base, params, limit, group, page_sizes, trackers, available, s
         sorts = {"": "Saved order", **SORT}
     else:
         parts.append(filter_controls(db, params, trackers))
+        parts.append(record_controls(db, access, pid, params))
         for field, label in REPORT_FILTERS.items():
             if field in params:
                 value = params[field]
@@ -227,7 +234,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     schedules = session.schedules if session else "author_id" not in params
     if schedules and not report_filters and ("query_id" not in params or queries_enabled):
-        filters = {k: v for k, v in params.items() if k in FILTERS | search_filters.FIELDS | {"query_id", "issue_id", "author_id"}}
+        filters = {k: v for k, v in params.items() if ISSUE_FILTER.fullmatch(k)
+                   or k in FILTERS | search_filters.FIELDS | {"query_id", "issue_id", "author_id"}}
         if schedule_allowed(db, access, pid, "calendar"):
             suffix = "?" + escape(urlencode(filters)) if filters else ""
             parts.append(f'<a href="{base}/calendar{suffix}">Calendar</a>')
@@ -259,7 +267,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if queries_enabled:
         parts.append(saved_links(db, access, pid, base))
     trackers, available, selected, custom = choices(db, access, pid, params)
-    parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available,
+    parts.append(_controls(db, access, pid, base, params, metadata["limit"], group, page_sizes, trackers, available,
                            selected, save_action, metadata["total_count"]))
     parts.append(totals.summary(db, access, params, available, custom, *selection))
     parts.append(_navigation(base, params, **metadata))
@@ -328,7 +336,8 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
                     delete_enabled=False, downloads=False, actions_enabled=True, session=None, navigation=None):
     fmt = route["format"]
-    params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, search=session and session.search)
+    params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, dynamic=ISSUE_FILTER, search=session and session.search)
+    record_filters.strip_empty(params)
     for name in (*REPORT_FILTERS, "author_id"):
         if params.get(name) == "":
             del params[name]
@@ -337,6 +346,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     if bypass not in (None, "1") or reset not in (None, "1"):
         raise InvalidProjectQuery
     selection = FILTERS | search_filters.FIELDS | REPORT_FILTERS.keys() | {"query_id", "issue_id", "author_id"}
+    selection |= record_filters.names(params)
     explicit = params.keys() & selection
     csv_options = export.options(params) if fmt == "csv" else None
     title = params.pop("query_name", "").strip()
@@ -385,7 +395,9 @@ def list_query(route, params, *, dashboard=False, profiles=False):
         params["limit"] = params.pop("per_page")
     if "set_filter" in params and (params.pop("set_filter") != "1" or "issue_id" not in params):
         raise InvalidProjectQuery
-    if "query_id" in params and params.keys() & (FILTERS | REPORT_FILTERS.keys() | {"issue_id", "author_id"}):
+    record_filters.strip_empty(params)
+    if "query_id" in params and params.keys() & (FILTERS | REPORT_FILTERS.keys() | {"issue_id", "author_id"}
+                                               | record_filters.names(params)):
         raise InvalidProjectQuery
     for name in ("assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":

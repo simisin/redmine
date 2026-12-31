@@ -13,6 +13,7 @@ from python_core_issue_list import LIST_EXTRA, _parameters, list_query
 from python_core_issues import ordered_issue_ids
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
+from python_core_queries import ISSUE_FILTER
 from python_core_search_filters import filters
 
 
@@ -123,7 +124,7 @@ class IssueNavigation:
         if not entry or entry.uid != access.uid:
             return "", None
         try:
-            params = _parameters(entry.query, extra=LIST_EXTRA, search=session.search)
+            params = _parameters(entry.query, extra=LIST_EXTRA, dynamic=ISSUE_FILTER, search=session.search)
             params.pop("without_default", None)
             project = str(entry.project) if entry.project else None
             _, query, selected = list_query({"key": project}, params, dashboard=True, profiles=session.user_directory)

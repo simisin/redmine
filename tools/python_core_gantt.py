@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import python_core_search_filters as search_filters
+from python_core_queries import ISSUE_FILTER
 from python_catalog import MAX_VALUES, WriteOperation
 from python_core_field_forms import StaleField, revision
 from python_core_gantt_export import schedule_label
@@ -22,7 +23,7 @@ from python_core_gantt_schedule import project_dates, project_tree, version_sche
 from python_core_issue_bulk_form import page
 from python_core_issue_columns import _cell, _extras, choices
 from python_core_issue_includes import _rows
-from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query, saved_links
+from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query, record_controls, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import (_marks, done_ratio, editor_snapshot, gantt_allowed, project_access, project_scope,
@@ -266,6 +267,7 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
         if "issue_id" in params:
             parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
         parts.append(filter_controls(db, params, trackers))
+        parts.append(record_controls(db, access, pid, params))
         parts.append(schedule_controls(chart.ranges))
     parts.append('</div></details><details class="section" id="options"><summary>Options</summary><div>')
     parts.append(picker)
@@ -579,7 +581,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
 
 def _chart_query(route, query, queries_enabled, *, browser=False, search=False):
     extra = (*OPTIONS, *RANGE_INPUTS, *DISPLAY)
-    params = _parameters(query, extra=extra + ("author_id",) if browser else extra, search=search)
+    params = _parameters(query, dynamic=ISSUE_FILTER, extra=extra + ("author_id",) if browser else extra, search=search)
     ranges = extract_ranges(params)
     display = display_inputs(params)
     for name in display:
