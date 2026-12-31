@@ -3542,7 +3542,13 @@ Blank hours and comments skip time logging. Rails also skips logging without the
 
 Issue descriptions, notes and Wiki content use Redmine mention boundaries, including punctuation next to login names. The scanner skips quoted CRLF lines and the configured CommonMark fences or Textile preformatted blocks. Edits compare the new and previous login strings before looking up active users visible to the author. The limit is 100 distinct login names per text. Issue mail workers recheck recipient access, private notes and notification preferences before delivery.
 
-Keep plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+#### Multiple attachments on an issue update
+
+Before upgrading a standalone copy, stop writers and workers. Run `python3 tools/python_core_webhooks.py init "$DATABASE"` on SQLite or `python3 tools/python_core_server_queues.py init` as the provisioning account on PostgreSQL or MySQL. This adds a nullable `issue_snapshot` column to the Python webhook queue. Existing events keep their delivery checks. Upgrade the queue before exporting an older SQLite copy with webhooks.
+
+An ordinary issue edit records uploads in request order and removals by creation time and ID. The first removal saves pending field changes. With a private note, later removals belong to the private journal. When the issue row itself does not change, expect an `issue.updated` webhook for each removal and one more on commit. Three removals alone produce four events with 1, 2, 3 and 3 details. The worker checks intermediate events against the final journal visible to the subscriber and skips changed snapshots. This differs from deleting an attachment directly.
+
+Keep plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template parity still needs comparison. Default routing remains on Rails.
 
 #### Parent and child issues
 

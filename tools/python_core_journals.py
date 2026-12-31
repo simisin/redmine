@@ -50,12 +50,15 @@ def record_journal(db, issue, uid, stamp, notes, private, details):
     return jid
 
 
-def journal_update(db, caller, stamp, iid, assigned, details, notes="", private=False):
+def journal_update(db, caller, stamp, iid, assigned, details, notes="", private=False, *, later_removals=()):
     uid = caller.user["id"]
     journals = []
     if private and details:
         journals.append(record_journal(db, iid, uid, stamp, None, False, details))
         details = []
+    # Rails splits private notes on creation only. Subsequent callbacks append to that journal.
+    if later_removals:
+        details = [*details, *later_removals]
     if details or notes and notes.strip():
         journals.append(record_journal(db, iid, uid, stamp, notes, private, details))
     if not journals:

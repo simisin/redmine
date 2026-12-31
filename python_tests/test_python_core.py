@@ -4738,6 +4738,57 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(204, (await client.post("/issues/1/edit", headers=auth, json=clear)).status_code)
             self.assertEqual(b"shared", shared.read_bytes())
 
+    async def test_issue_update_attachment_callbacks_are_atomic_and_bound_to_the_final_journal(self):
+        oauth, _, root = self._update_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='---\n- issue_attachment_added\n' WHERE name='notified_events';
+            ALTER TABLE python_webhook_deliveries DROP COLUMN issue_snapshot;
+        """)
+        path = "/issues/1.json"
+        async with self._account_client(files=root, issue_update_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key") as client:
+            uploads = [await self._binary(client, oauth, b"shared", f"file{i}.txt") for i in range(4)]
+            add = {"issue": {"uploads": [{"token": f["token"]} for f in uploads]}}
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=add)).status_code)
+            self.assertEqual([(23,)], self.db.execute("SELECT user_id FROM python_issue_updates").fetchall())
+            webhooks.initialize(self.path)
+            with patch("python_core_webhook_http.post", return_value="sent"):
+                self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+            ids = [f["id"] for f in uploads]
+            disk = self._disk_file(root, ids[0])
+            remove = {"issue": {"deleted_attachment_ids": ids[::-1]}}
+            self.db.executescript("""
+                CREATE TRIGGER reject_commit BEFORE INSERT ON python_webhook_deliveries
+                    WHEN NEW.issue_snapshot IS NULL BEGIN SELECT RAISE(ABORT, 'Queue unavailable'); END;
+            """)
+            self.assertEqual(503, (await client.patch(path, headers=oauth, json=remove)).status_code)
+            self.assertEqual(b"shared", disk.read_bytes())
+            self.assertTrue(all(self._disk_file(root, aid) == disk for aid in ids))
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries WHERE state='pending'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_attachment_removals").fetchone())
+            self.db.executescript("DROP TRIGGER reject_commit;")
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=remove)).status_code)
+        self.assertFalse(disk.exists())
+        self.assertEqual([(23,)], self.db.execute("SELECT user_id FROM python_issue_updates").fetchall())
+        rows = self.db.execute("""
+            SELECT id,payload FROM python_webhook_deliveries WHERE state='pending' ORDER BY id
+        """).fetchall()
+        journals = [json.loads(payload)["data"]["journal"] for _, payload in rows]
+        self.assertEqual([1, 2, 3, 4, 4], [len(j["details"]) for j in journals])
+        self.assertEqual([str(aid) for aid in ids], [d["prop_key"] for d in journals[-1]["details"]])
+        with patch("python_core_webhook_http.post", return_value="sent") as post:
+            self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+            self.assertEqual(rows[0][1], post.call_args.args[2])
+            with self.db:
+                self.db.execute("UPDATE python_webhook_deliveries SET payload=? WHERE id=?", (rows[0][1], rows[1][0]))
+            self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+            with self.db:
+                self.db.execute("UPDATE journal_details SET old_value='changed' WHERE journal_id=? AND prop_key=?",
+                                (journals[-1]["id"], str(ids[-1])))
+            self.assertEqual(["skipped"] * 3, [webhooks.deliver_next(self.path, None) for _ in range(3)])
+            self.assertEqual("empty", webhooks.deliver_next(self.path, None))
+            post.assert_called_once()
+
     async def test_issue_update_attachment_history_and_owner_checks(self):
         oauth, key, root = self._update_credentials()
         async with self._account_client(files=root, issue_update_mode="oauth+api-key",

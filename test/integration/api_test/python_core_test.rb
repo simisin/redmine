@@ -1761,6 +1761,73 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'issue attachment batches match Rails removal callbacks and private note splitting' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en', :admin => true)
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :use_webhooks])
+    User.add_to_project(reader, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    hook = Webhook.new(:user => reader, :events => %w[issue.updated], :active => true, :url => 'https://receiver.example/file')
+    hook.save!(:validate => false)
+    hook.projects << project
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1') do
+        headers = {'X-Redmine-API-Key' => token.value}
+        %w[remove single notes private mixed mixed_private add].each do |mode|
+          issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :subject => 'Initial')
+          seed = []
+          files = Array.new(5) do |index|
+            data = SecureRandom.hex(16)
+            input = mock_file_with_options(:original_filename => "doc#{index}.txt", :content_type => 'text/plain',
+                                           :content => data, :size => data.bytesize)
+            file = Attachment.create!(:author => user, :file => input, :container => (issue if index < 3))
+            seed << [file.id, data]
+            file
+          end
+          files[1].update_column(:created_on, 2.hours.ago)
+          issue.update_column(:updated_on, 1.hour.ago)
+          attrs = {}
+          attrs[:deleted_attachment_ids] = files.take(mode == 'single' ? 1 : 3).reverse.map(&:id) unless mode == 'add'
+          if mode.start_with?('mixed') || mode == 'add'
+            attrs[:uploads] = files.last(2).reverse.map {|file| {:token => file.token}}
+          end
+          attrs[:notes] = 'Note' if mode == 'notes' || mode.end_with?('private')
+          attrs[:private_notes] = true if mode.end_with?('private')
+          attrs[:subject] = 'Changed' if mode.start_with?('mixed')
+          clear_enqueued_jobs
+          before = ActionMailer::Base.deliveries.size
+          steps = [[:patch, "/issues/#{issue.id}.json", attrs, 204]]
+          assert_resource_writes(steps, headers, :issue, [], :seed => seed) do |_, result|
+            ISSUE_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+              assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{mode} #{sql}"
+            end
+            digests = files.filter_map {|file| Digest::SHA256.file(file.diskfile).hexdigest if File.exist?(file.diskfile)}
+            assert_equal digests.sort, result.fetch('disk_digests'), mode
+            jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+            assert_equal jobs.pluck(:args), result.fetch('hooks'), mode
+            perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+            messages = ActionMailer::Base.deliveries.drop(before)
+            assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail'), mode
+          end
+          Attachment.where(:id => files.map(&:id), :container_id => nil).destroy_all
+        end
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    set_fixtures_attachments_directory
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
+
   test 'issue attachment changes compare journals notifications and file removal with Rails' do
     https!
     set_tmp_attachments_directory

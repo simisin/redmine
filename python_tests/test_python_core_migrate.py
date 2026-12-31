@@ -363,7 +363,8 @@ class DataCopyTest(unittest.TestCase):
             "INSERT INTO python_attachment_removals VALUES(1,'','file','x',0,0,0,0)",
             "INSERT INTO python_project_deletions VALUES(1,1,1,0,'[]','now',NULL,NULL,NULL,NULL,NULL)",
             "INSERT INTO python_issue_notifications VALUES(1,1,'t',1,1,1,'a','m','sending','now',NULL)",
-            "INSERT INTO python_webhook_deliveries VALUES(1,1,1,1,x'00','u',x'00','uncertain','now',NULL,NULL,NULL)",
+            "INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,payload,state) "
+            "VALUES(1,1,1,x'00','u',x'00','uncertain')",
             "INSERT INTO python_forum_notifications VALUES(1,1,1,1,1,1,'t',1,1,'a','m','failed','now',NULL)",
             "UPDATE python_attachment_storage SET inode=0",
             "DROP TABLE python_issue_updates", "DROP TRIGGER protect", "CREATE TABLE python_other(id)",

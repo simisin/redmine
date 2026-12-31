@@ -1351,6 +1351,37 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'direct issue attachment removals deliver each callback and the committed journal' do
+    skip 'Requires a separate worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
+
+    enable_files
+    admin = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    @headers = {'X-Redmine-API-Key' => Token.create!(:user => admin, :action => 'api').value}
+    files = %w[first.txt second.txt].map {|name| stage_file(admin, name, name)}
+    attrs = {:project_id => project.id, :subject => 'Attachments', :tracker_id => 1,
+             :uploads => files.map {|file| {:token => file.token}}}
+    assert_save 201, 'POST', '/issues.json', :issue => attrs
+    issue = project.issues.first
+    hook = Webhook.new(:user => admin, :events => %w[issue.updated], :active => true, :url => 'https://receiver.example/remove')
+    hook.save!(:validate => false)
+    hook.projects << project
+    with_settings(:webhooks_enabled => '1') do
+      removal = {:deleted_attachment_ids => files.reverse.map(&:id)}
+      assert_save 204, 'PATCH', "/issues/#{issue.id}.json", :issue => removal
+      assert_equal %w[first.txt second.txt], issue.reload.journals.last.details.map(&:old_value)
+      files.each {|file| assert_not File.exist?(stored_path(file))}
+      assert_equal 3, queued('python_webhook_deliveries', 'webhook_id', hook.id, admin.id)
+      assert_equal [1, 2, 2], native([], @headers, :method => 'ATTACHMENT_EVENTS')
+      assert_equal 0, queued('python_webhook_deliveries', 'webhook_id', hook.id, admin.id)
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    project&.reload&.destroy!
+    admin&.destroy!
+  end
+
   test 'direct files on issues preserve ownership and rollback failed edits' do
     enable_files
     user = User.generate!(:language => 'en')
@@ -8168,7 +8199,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
               print(json.dumps([clean_one(app.database, app.files) for _ in range(2)]))
               return
           if method in ("WORKERS", "CREATION_MAIL", "MENTION_MAIL", "FILE_MAIL", "DELETE_EVENTS", "WIKI_EVENTS",
-                        "CONTENT_EVENTS", "FORUM_EVENTS"):
+                        "CONTENT_EVENTS", "FORUM_EVENTS", "ATTACHMENT_EVENTS"):
               from unittest.mock import patch
               from python_core_issue_mail import queue, updates
               from python_core_webhooks import deliver_next
@@ -8183,6 +8214,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       notice = notices.deliver_next(app.database, 1234)
                       hook = deliver_next(app.database, None)
                       print(json.dumps([notice, hook, relay.return_value.send_message.call_count, post.call_count]))
+                      return
+                  if method == "ATTACHMENT_EVENTS":
+                      assert [deliver_next(app.database, None) for _ in range(4)] == ["sent"] * 3 + ["empty"]
+                      print(json.dumps([len(json.loads(call.args[2])["data"]["journal"]["details"])
+                                        for call in post.call_args_list]))
                       return
                   if method == "DELETE_EVENTS":
                       outcomes = [deliver_next(app.database, None) for _ in range(3)]
