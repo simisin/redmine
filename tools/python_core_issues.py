@@ -305,7 +305,7 @@ def _principal_filter(field: str, value: str, args: list, access: Access) -> str
 
 
 def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None:
-    for field in sorted(FILTERS | {"issue_id", "category_id"}):
+    for field in sorted(FILTERS | {"issue_id"}):
         value = params.get(field, "open" if field == "status_id" else None)
         if value is None:
             continue
@@ -314,7 +314,7 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
                 clauses.append("s.is_closed=?")
                 args.append(value.startswith("c"))
             continue
-        if field in ("assigned_to_id", "category_id") and value in ("*", "!*"):
+        if field == "assigned_to_id" and value in ("*", "!*"):
             clauses.append(f"i.{field} IS " + ("NULL" if value == "!*" else "NOT NULL"))
             continue
         if field in ("author_id", "assigned_to_id", "watcher_id"):
@@ -680,7 +680,7 @@ def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search)
     key = str(project_id) if project_id else None
     if project_scope(db, key, access) != project_id:
         raise ProjectUnavailable
-    params = _issue_parameters(query, PARAMS | CONDITIONS | {"category_id"}, 10)
+    params = _issue_parameters(query, PARAMS | CONDITIONS, 10)
     visible, args = access.visible()
     clauses = [visible]
     params, group, field, _, _ = _collection_scope(
@@ -701,8 +701,6 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     # Browser schedules can combine six list filters, the current author and four ranges.
     listing = render_list or render_feed
-    if listing:
-        allowed = allowed | {"category_id"}
     fields = 10 if render_calendar or listing else 8
     if session and (gantt or render_calendar):
         fields = 11
@@ -712,7 +710,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
-    if "query_id" in params and (direct or params.keys() & (FILTERS | {"issue_id", "subproject_id", "category_id"})):
+    if "query_id" in params and (direct or params.keys() & (FILTERS | {"issue_id", "subproject_id"})):
         raise InvalidProjectQuery
     metadata = {}
     group = group_field = None

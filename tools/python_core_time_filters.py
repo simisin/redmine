@@ -178,6 +178,12 @@ def controls(fields, params):
     if "fixed_version.status" in fields:
         parts.append("<p>Use open, locked or closed for version status and YYYY-MM-DD for dates.</p>")
         parts.append("<p>Enter group and role IDs. For assignees, * matches any membership and !* matches none.</p>")
+        parts.append("<p>Use comma-separated issue IDs for direct links. Prefix a parent or child ID with ~ "
+                     "to include deeper levels. For relations, use *o for open issues and !o for none open. "
+                     "Use =p3 for project 3, =!p3 for other projects or !p3 for no links to project 3.</p>")
+    if "category_id" in fields:
+        parts.append("<p>For category history, use ev for ever, !ev for never or cf for changed from, "
+                     "followed by category IDs.</p>")
     if "spent_time" in fields:
         parts.append("<p>Use decimal hours or hours:minutes for visible time logged directly on each issue.</p>")
     parts.append("<p>Use ~ for text, | for alternatives, * for set or !* for empty.</p></details>")

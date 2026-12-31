@@ -3,6 +3,7 @@
 
 import re
 
+import python_core_issue_links as links
 import python_core_linked_fields as linked
 from python_core_projects import VERSION_SHARING
 from python_core_queries import custom_condition
@@ -23,6 +24,7 @@ MEMBERSHIPS = {
 
 def fields(targets, pid, project_status, access):
     options = {"fixed_version_id": {"association": "fixed_version", "name": "ID", "field_format": "list"}}
+    options.update(links.fields(pid))
     for key, (owner, name) in MEMBERSHIPS.items():
         options[key] = {"association": owner, "name": name, "field_format": "list"}
     projects = access.show_hours & access.trackers.keys()
@@ -121,6 +123,8 @@ def _spent_time(access, op, values, args, today):
 
 def predicate(db, access, key, field, value, args, today):
     op, values = linked.expression(field, value) if isinstance(value, str) else value
+    if field["field_format"] in links.OPERATORS:
+        return links.predicate(access, key, op, values, args)
     if key in MEMBERSHIPS:
         return _membership(db, access, key, op, values, args)
     if key == "spent_time":
