@@ -16,7 +16,7 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, project_visibility,
     query_parameters, resource_snapshot, timestamp,
 )
-from python_core_user_query import INDEX_PARAMETERS, user_query
+from python_core_user_query import index_parameters, user_query
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -161,7 +161,7 @@ def read_user_index(path: Path, extension: str, query: bytes, nometa: bool, avat
             raise LoginRequired
         if not caller.admin:
             raise ProjectUnavailable
-        params = query_parameters(query, INDEX_PARAMETERS, max_fields=len(INDEX_PARAMETERS))
+        params = index_parameters(query, api=True)
         if params.get("include", "") not in ("", "auth_source"):
             raise InvalidProjectQuery
         offset, limit = pagination(params)

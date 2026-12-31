@@ -5455,6 +5455,20 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'authenticated user query dates follow local boundaries in Rails' do
+    https!
+    admin = User.generate!(:admin => true)
+    admin.pref.update!(:time_zone => 'Tokyo')
+    admin.update_column(:created_on, Time.utc(2026, 12, 31, 15, 0, 0))
+    token = Token.create!(:user => admin, :action => 'api')
+    paths = %w[/users.json?created_on=2026-12-31 /users.xml?created_on=2027-01-01]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    https!(false)
+    token&.destroy!
+    admin&.destroy!
+  end
+
   test 'native profiles match public user fields and membership grants' do
     assert_catalog_parity(
       %w[/users/1.json /users/2.xml /users/3.json /users/2.json?include=memberships
@@ -10582,7 +10596,6 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_time_new
       import python_core_time_report
       import python_core_time_writes
-      import python_core_user_query
       import python_core_user_mail
       import python_core_user_writes
       import python_core_version_writes
@@ -10606,7 +10619,6 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_issue_bulk_copy.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
       python_core_relation_writes.datetime = QueryClock
-      python_core_user_query.datetime = QueryClock
       python_core_user_writes.datetime = QueryClock
       python_core_activity.datetime = QueryClock
       python_core_calendar.datetime = QueryClock

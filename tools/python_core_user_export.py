@@ -173,16 +173,27 @@ def user_export(db, caller, query, language):
     if len(title) > 255 or any(not char.isprintable() for char in title):
         raise InvalidProjectQuery
     filename = re.sub(r"[^\w-]+", "_", _titleize(title).lower()).strip("_")[:120] or "users"
+    _, _, header, cells, locale = user_table(db, caller, language, selected, where, args, order)
+    return csv_document(header, cells, locale, params.get("encoding", "").lower(),
+                        filename=filename + ".csv", separator=params.get("field_separator"))
+
+
+def user_table(db, caller, language, selected, where, args, order, *, page=None):
+    """Render saved columns from one authorized snapshot, paging only browser reads."""
     settings = dict(db.execute("SELECT name,value FROM settings WHERE name IN ('user_format','twofa','time_format')"))
     locale = anonymous_locale(caller_language(db, caller.uid, language_settings(db)), language)
     selected, custom = _columns(db, selected, settings)
-    rows = _bounded(db, """
+    sql = """
         SELECT u.id,u.login,u.firstname,u.lastname,u.admin,u.created_on,u.updated_on,u.last_login_on,
                u.passwd_changed_on,u.status,u.twofa_scheme,
                (SELECT name FROM auth_sources WHERE id=u.auth_source_id) AS "auth_source.name",
                (SELECT address FROM email_addresses WHERE user_id=u.id AND is_default=TRUE) AS mail,
                (SELECT count(*) FROM email_addresses WHERE user_id=u.id AND is_default=TRUE) AS addresses
-    """ + where + f" ORDER BY {order},u.id", args)
+    """ + where + f" ORDER BY {order},u.id"
+    if page is None:
+        rows = _bounded(db, sql, args)
+    else:
+        rows = db.execute(sql + " LIMIT ? OFFSET ?", (*args, *page)).fetchall()
     if any(row["addresses"] > 1 for row in rows):
         raise ValueError("Ambiguous primary email")
     day, moment = date_cells(db, caller.uid, settings, locale)
@@ -207,5 +218,4 @@ def user_export(db, caller, query, language):
     header = [custom[key]["name"] if key in custom else label(locale, "field_" + key.split(".")[0])
               for key in selected]
     cells = ([cell(row, key) for key in selected] for row in rows)
-    return csv_document(header, cells, locale, params.get("encoding", "").lower(),
-                        filename=filename + ".csv", separator=params.get("field_separator"))
+    return rows, selected, header, cells, locale

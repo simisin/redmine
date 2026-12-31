@@ -1365,7 +1365,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 INSERT INTO user_preferences(user_id,time_zone) VALUES(23,'Tokyo');
                 UPDATE queries SET filters='---\nunsupported:\n  :operator: "="\n  :values:\n  - "1"\n' WHERE id=9;
             """)
-            for query in ("twofa_scheme=*", "sort=twofa_scheme", "created_on=t", "query_id=9"):
+            for query in ("twofa_scheme=*", "sort=twofa_scheme", "created_on=nw", "query_id=9"):
                 self.assertEqual(400, (await client.get("/users.json?" + query, headers=key)).status_code)
 
     async def test_authenticated_user_query_obeys_forced_week_start(self):
@@ -1376,8 +1376,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             INSERT INTO settings VALUES('default_language','en'),('force_default_language_for_loggedin','0');
         """)
         async with self._account_client(user_index_mode="oauth+api-key") as client:
-            with patch("python_core_user_query.datetime") as clock:
-                clock.now.return_value.date.return_value = date(2026, 12, 21)
+            with patch("python_core_ranges.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 21, 12, tzinfo=UTC)
                 for forced, expected in (("0", []), ("1", [21])):
                     with self.db:
                         self.db.execute("UPDATE settings SET value=? WHERE name='force_default_language_for_loggedin'",
@@ -22602,6 +22602,167 @@ Last & final' WHERE id=1;
             self.assertTrue(self.db.execute("SELECT 1 FROM member_roles WHERE inherited_from=40").fetchone())
             self.db.executescript("INSERT INTO groups_users VALUES(40,21)")
             self.assertEqual("/login", (await client.get("/groups")).headers["location"])
+
+    def _user_query_login(self, admin=True):
+        password, key = self._browser_user_admin(admin=admin)
+        self.db.executescript("""
+            ALTER TABLE queries ADD COLUMN description TEXT;
+            ALTER TABLE queries ADD COLUMN options TEXT;
+            CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
+            UPDATE custom_fields SET is_filter=1,name='Skills <team>' WHERE id=41;
+            INSERT INTO groups_users VALUES(40,23);
+            INSERT INTO users(id,type,status,admin,login) VALUES(24,'User',3,0,'locked');
+            INSERT INTO queries(id,type,name,user_id,visibility,filters) VALUES
+                (30,'UserQuery','Visible to admins',23,0,'--- {}\n');
+        """)
+        return password, key
+
+    async def test_user_query_editor_grants_and_type_isolation(self):
+        password, key = self._user_query_login(admin=False)
+        new = "/queries/new?type=UserQuery"
+        opts = {"browser_user_admin_mode": "read", "browser_query_mode": "edit"}
+        async with self._browser(**opts) as client:
+            self.assertEqual(302, (await client.get(new)).status_code)
+            await self._sign_in(client, password)
+            for path in (new, "/queries/30/edit", "/users?query_id=30", "/users.csv?query_id=30"):
+                self.assertEqual(403, (await client.get(path)).status_code, path)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(404, (await client.get("/projects/1" + new)).status_code)
+            self.assertEqual(404, (await client.get("/queries/new?type=ProjectQuery")).status_code)
+            self.assertEqual(404, (await client.get("/queries/1/edit")).status_code)
+            self.assertEqual(404, (await client.get(new, headers=key)).status_code)
+            fields = self._query_form_fields(await client.get(new))
+            origin = {"Origin": "https://redmine.example"}
+            self.assertEqual("UserQuery", fields["type"])
+            for change, code in (({"type": "IssueQuery"}, 403), ({"authenticity_token": "wrong"}, 403),
+                                 ({"group_by": "status"}, 400), ({"status": "9"}, 400), ({"sort": "bad"}, 400),
+                                 ({"c[]": ["login", "password"]}, 400), ({"cf_42": "0"}, 400),
+                                 ({"created_on": "nw"}, 400), ({"query[visibility]": "1"}, 422)):
+                response = await client.post("/queries", data=fields | {"query[name]": "Denied"} | change, headers=origin)
+                self.assertEqual(code, response.status_code, change)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post("/queries", data=fields, headers=origin)).status_code)
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM queries WHERE type='UserQuery'").fetchone()[0])
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+        async with self._browser(browser_user_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            listing = await client.get("/users?query_id=30")
+            self.assertIn("Visible to admins", listing.text)
+            self.assertNotIn("Edit query", listing.text)
+            self.assertEqual(404, (await client.get(new)).status_code)
+        async with self._browser(browser_query_mode="edit", browser_project_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(new)).status_code)
+            self.assertEqual(404, (await client.get("/queries/30/edit")).status_code)
+
+    async def test_user_query_editor_saved_columns_roles_and_csv(self):
+        password, _ = self._user_query_login()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_user_admin_mode="edit", browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            listing = await client.get("/users?name=test&status=*&sort=mail:desc")
+            self.assertIn("type=UserQuery&amp;name=~test", listing.text)
+            self.assertIn("Visible to admins", listing.text)
+            new = await client.get("/queries/new?type=UserQuery&name=~test")
+            self.assertIn("Skills &lt;team&gt;", new.text)
+            self.assertIn('name="sort" maxlength="256" value="login"', new.text)
+            fields = self._query_form_fields(new)
+            attrs = {"query[name]": "Members <A>", "query[description]": "Search & export", "name": "~test",
+                     "status": "*", "cf_41": "A", "sort": "auth_source.name:desc,login",
+                     "c[]": ["cf_41", "mail", "login"], "query[visibility]": "1", "query[role_ids][]": ["9"]}
+            response = await client.post("/queries", data=fields | attrs, headers=origin)
+            self.assertEqual(302, response.status_code)
+            url = response.headers["location"]
+            self.assertTrue(url.startswith("/users?query_id="))
+            qid = int(url.split("=")[1])
+            path = f"/queries/{qid}"
+            page = await client.get(url)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Members &lt;A&gt;", page.text)
+            self.assertIn("Search &amp; export", page.text)
+            self.assertIn("<th>Skills &lt;team&gt;</th><th>Email</th><th>Login</th>", page.text)
+            self.assertIn('id="user-21"', page.text)
+            self.assertNotIn('id="user-23"', page.text)
+            self.assertNotIn('id="user-24"', page.text)
+            csv = await client.get(url.replace("?", ".csv?") + "&encoding=UTF-8")
+            self.assertEqual('Skills <team>,Email,Login\n"A, B",Test@example.test,test\n', csv.content.decode("utf-8-sig"))
+            edit = self._query_form_fields(await client.get(path + "/edit"))
+            self.assertNotIn("keep_definition", edit)
+            changed = attrs | edit | {"cf_41": "", "name": "", "is_member_of_group": "40", "query[visibility]": "0",
+                                      "c[]": ["mail", "status"]}
+            self.assertEqual(302, (await client.post(path, data=changed, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(path, data=changed, headers=origin)).status_code)
+            page = await client.get(url)
+            self.assertIn('id="user-23"', page.text)
+            self.assertIn('name="ids[]" value="23"', page.text)
+            self.assertIn('href="/users/23/edit"', page.text)
+            self.assertNotIn('id="user-21"', page.text)
+            self.assertEqual([], self.db.execute("SELECT role_id FROM queries_roles WHERE query_id=?", (qid,)).fetchall())
+            delete = self._query_form_fields(await client.get(path + "/edit"), delete=True)
+            wrong = delete | {"authenticity_token": edit["authenticity_token"]}
+            self.assertEqual(403, (await client.post(path, data=wrong, headers=origin)).status_code)
+            self.assertEqual("/users", (await client.post(path, data=delete, headers=origin)).headers["location"])
+            self.assertEqual(404, (await client.get(url)).status_code)
+
+    async def test_user_query_editor_keeps_literal_name_separator(self):
+        password, _ = self._user_query_login()
+        self.db.executescript("UPDATE users SET firstname='One|Two' WHERE id=21;")
+        async with self._browser(browser_user_admin_mode="read", browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            blank = await client.get("/users?name=%20")
+            self.assertIn('href="/queries/new?type=UserQuery">Save query', blank.text)
+            listing = await client.get("/users?name=One%7CTwo")
+            self.assertIn("type=UserQuery&amp;name=~One%7CTwo", listing.text)
+            new = await client.get("/queries/new?type=UserQuery&name=~One%7CTwo")
+            fields = self._query_form_fields(new) | {"query[name]": "Literal", "name": "~One|Two"}
+            response = await client.post("/queries", data=fields, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(302, response.status_code)
+            url = response.headers["location"]
+            saved = await client.get(url)
+            for page in (listing, saved):
+                self.assertIn('id="user-21"', page.text)
+                self.assertNotIn('id="user-23"', page.text)
+            edit = await client.get(f"/queries/{url.split('=')[1]}/edit")
+            self.assertIn('value="~One|Two"', edit.text)
+            self.assertNotIn("keep_definition", edit.text)
+
+    async def test_user_query_editor_protects_unsupported_options_and_columns(self):
+        password, _ = self._user_query_login()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_user_admin_mode="read", browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            for options, columns in (("---\n:plugin: 1\n", None), (None, "---\n- :cf_999\n")):
+                with self.db:
+                    self.db.execute("UPDATE queries SET options=?,column_names=? WHERE id=30", (options, columns))
+                edit = self._query_form_fields(await client.get("/queries/30/edit"))
+                self.assertEqual("1", edit["keep_definition"])
+                attrs = edit | {"query[name]": "Updated"}
+                reject = await client.post("/queries/30", data=attrs | {"status": "1"}, headers=origin)
+                self.assertEqual(409, reject.status_code)
+                self.assertEqual(302, (await client.post("/queries/30", data=attrs, headers=origin)).status_code)
+                result = self.db.execute("SELECT options,column_names FROM queries WHERE id=30").fetchone()
+                self.assertEqual((options, columns), result)
+
+    async def test_user_query_viewer_zone_timestamp_and_custom_days(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE users SET created_on='2027-01-03 15:00:00' WHERE id=21;
+            UPDATE users SET created_on='2027-01-03 14:59:59',language='fr' WHERE id=23;
+            INSERT INTO user_preferences(user_id,time_zone,hide_mail) VALUES(23,'Tokyo',1);
+            INSERT INTO custom_fields(id,name,type,field_format,is_filter,visible,multiple)
+                VALUES(90,'Follow up','UserCustomField','date',1,1,0);
+            INSERT INTO custom_values VALUES(NULL,'Principal',21,90,'2027-01-04');
+        """)
+        async with self._account_client(user_index_mode="oauth+api-key") as client:
+            with patch("python_core_ranges.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2027, 1, 3, 16, tzinfo=UTC)
+                for query in ("created_on=t", "created_on=w", "created_on=2027-01-04", "cf_90=w"):
+                    response = await client.get("/users.json?" + query, headers=key)
+                    self.assertEqual(200, response.status_code, query)
+                    self.assertEqual([21], [u["id"] for u in response.json()["users"]], query)
+                    csv = await client.get("/users.csv?c[]=login&" + query, headers=oauth)
+                    self.assertEqual(200, csv.status_code, query)
+                    self.assertEqual(["test"], csv.content.decode("utf-8-sig").splitlines()[1:], query)
 
     async def test_browser_user_admin_directory_detail_and_export(self):
         password, key = self._browser_user_admin()

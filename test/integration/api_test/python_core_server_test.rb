@@ -1524,6 +1524,43 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser user query editor saves Rails searches without account write access' do
+    with_browser_user do |admin, password|
+      @browser_modes = {'USER_ADMIN_MODE' => 'read', 'QUERY_MODE' => 'edit'}
+      admin.update_column(:admin, true)
+      browser_login(admin, password)
+      assert browse('/users').at_css('a[href*="type=UserQuery"]')
+      fields = browser_fields('/queries/new?type=UserQuery', '/queries')
+      attrs = {'query[name]' => 'Account selection', 'login' => admin.login, 'status' => '1',
+               'sort' => 'auth_source.name,login:desc', 'c[]' => %w[login mail status], 'query[visibility]' => '2'}
+      browse('/queries', fields.merge(attrs), :status => 302)
+      saved = UserQuery.find_by!(:user => admin, :name => 'Account selection')
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal [:login, :mail, :status], saved.column_names
+      assert_equal [%w[auth_source.name asc], %w[login desc]], saved.sort_criteria
+      assert_equal [admin.id], saved.results_scope.map(&:id)
+      path = "/queries/#{saved.id}"
+      listing = browse("/users?query_id=#{saved.id}")
+      assert_equal ["user-#{admin.id}"], listing.css('tbody tr').pluck('id')
+      assert listing.at_css("a[href='#{path}/edit']")
+      assert_nil listing.at_css("a[href='/users/#{admin.id}/edit']")
+      assert_includes browse("/users.csv?query_id=#{saved.id}&encoding=UTF-8", :raw => true), admin.login
+      edit = browser_fields("#{path}/edit", path)
+      change = edit.merge(attrs).merge('query[name]' => 'Revised selection', 'query[visibility]' => '0')
+      browse(path, change, :status => 302)
+      assert_equal 'Revised selection', saved.reload.name
+      browse(path, change, :status => 409)
+      deletion = browser_fields("#{path}/edit", path, 'delete')
+      admin.update_column(:admin, false)
+      browse(path, deletion, :status => 403)
+      admin.update_column(:admin, true)
+      browse(path, deletion, :status => 302)
+      assert_not Query.exists?(saved.id)
+    ensure
+      saved.destroy! if saved && Query.exists?(saved.id)
+    end
+  end
+
   test 'direct browser user administration persists accounts and reviews bulk actions without REST' do
     skip 'Requires a separate notification worker' unless ENV['REDMINE_SERVER_TEST_WORKER']
 

@@ -5,13 +5,11 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from datetime import UTC, datetime
 
 from python_core_auth import Caller
-from python_core_locale import anonymous_locale, caller_language, label, language_settings
-from python_core_projects import InvalidProjectQuery
+from python_core_projects import InvalidProjectQuery, query_parameters
 from python_core_queries import CUSTOM_FIELD, custom_condition, saved_filters, saved_query, saved_sort
-from python_core_ranges import range_condition, short_filter, week_bounds
+from python_core_ranges import QueryDates, range_condition, short_filter
 from python_core_text import text_expression, text_match
 
 STRINGS = {"login", "firstname", "lastname", "mail"}
@@ -24,6 +22,11 @@ COLUMNS = {name: "u." + name for name in (
     "last_login_on", "passwd_changed_on", "twofa_scheme",
 )}
 COLUMNS.update({"auth_source.name": "a.name", "mail": "e.address"})
+
+
+def index_parameters(query, *, api=False):
+    allowed = INDEX_PARAMETERS if api else INDEX_PARAMETERS - {"include", "nometa"}
+    return query_parameters(query, allowed, extra=CUSTOM_FIELD, max_fields=len(allowed) + 16)
 
 
 def _order(sort: str) -> tuple[str, str]:
@@ -105,23 +108,6 @@ def _string_filter(field: str, op: str, values: list[str], args: list) -> str:
     return clause
 
 
-def _date_filter(db: sqlite3.Connection, uid: int, language: bytes, field: str, op: str, values: list[str],
-                 args: list) -> str:
-    today = datetime.now(UTC).date()
-    if op not in ("*", "!*"):
-        zone = db.execute("SELECT time_zone FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
-        if zone is None:
-            zone = db.execute("SELECT value FROM settings WHERE name='default_users_time_zone'").fetchone()
-        if zone and zone[0] not in (None, "", "UTC", "Etc/UTC"):
-            raise ValueError("User date filtering requires UTC")
-    if op in ("w", "lw", "l2w") and values == [""]:
-        settings = caller_language(db, uid, language_settings(db))
-        first = int(label(anonymous_locale(settings, language), "general_first_day_of_week"))
-        values = [day.isoformat() for day in week_bounds(today, first, op)]
-        op = "><"
-    return range_condition("date_past", "u." + field, op, values, args, today)
-
-
 def _short(field: str, value: str) -> tuple[str, list[str]]:
     if field in STRINGS:
         return text_expression(value, "string")
@@ -131,6 +117,7 @@ def _short(field: str, value: str) -> tuple[str, list[str]]:
 def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: bytes,
                *, explicit: dict | None = None) -> tuple[str, list, str]:
     """Apply saved or short filters, followed by UsersController's legacy overrides."""
+    dates = QueryDates(db, caller.uid, language)
     sort = "login"
     custom = {key: value for key, value in params.items() if CUSTOM_FIELD.fullmatch(key)}
     if (explicit is not None or "query_id" in params) and (custom or FILTERS & params.keys()):
@@ -173,7 +160,7 @@ def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: b
                 """, (match[1],)).fetchone()
                 if not definition:
                     raise InvalidProjectQuery
-                prefix, condition = custom_condition(definition, expression, args, datetime.now(UTC).date())
+                prefix, condition = custom_condition(definition, expression, args, dates)
                 clauses.append(f"""{prefix}EXISTS (
                     SELECT 1 FROM custom_fields f LEFT JOIN custom_values v ON v.custom_field_id=f.id
                       AND v.customized_type='Principal' AND v.customized_id=u.id
@@ -185,7 +172,7 @@ def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: b
             elif field in LISTS:
                 clauses.append(_list_filter(field, op, values, args))
             elif field in DATES:
-                clauses.append(_date_filter(db, caller.user["id"], language, field, op, values, args))
+                clauses.append(range_condition("date_past", "u." + field, op, values, args, dates, timestamp=True))
             else:
                 raise InvalidProjectQuery
     except (ValueError, OverflowError) as error:

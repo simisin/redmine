@@ -11,6 +11,7 @@ import python_core_project_query_forms as project_forms
 import python_core_search_filters as search_filters
 import python_core_time_filters as time_filters
 import python_core_time_queries as time_queries
+import python_core_user_query_forms as user_forms
 from python_catalog import WriteOperation
 from python_core_issue_columns import _selection, choices
 from python_core_issue_includes import _rows
@@ -72,6 +73,7 @@ legend{font-weight:650}fieldset label{display:inline-flex;align-items:center;mar
 """
 GROUPS_MENU = {"": "No grouping", **{key: key.replace("_", " ").capitalize() for key in sorted(GROUPS)}}
 ROLE_FIELD = "query[role_ids][]"
+DIRECTORIES = {**project_forms.TARGETS, "UserQuery": ("users", "Users")}
 GANTT_FIELDS = {*chart.RANGE_INPUTS, *chart.DISPLAY}
 
 
@@ -144,17 +146,17 @@ def _draft(db, access, pid, row, time, schedule, browser, search):
     return None, (None, None)
 
 
-def _action(path, time, schedule, deleting, project_kind=None):
+def _action(path, time, schedule, deleting, directory_kind=None):
     # Save and delete share a URL, as do multiple query types and views.
-    view = project_kind or ("time" if time else schedule or "issues")
+    view = directory_kind or ("time" if time else schedule or "issues")
     return f"{path}?view={view}&action={'delete' if deleting else 'save'}"
 
 
-def _form(base, row, revision, params, roles, controls, error, time, schedule, session, project_kind=None):
+def _form(base, row, revision, params, roles, controls, error, time, schedule, session, directory_kind=None):
     def token(deleting):
         if session is None:
             return ""
-        value = session.form_token(_action(action, time, schedule, deleting, project_kind))
+        value = session.form_token(_action(action, time, schedule, deleting, directory_kind))
         return f'<input type="hidden" name="authenticity_token" value="{value}">'
 
     title = "Edit query" if row else "New query"
@@ -168,9 +170,9 @@ def _form(base, row, revision, params, roles, controls, error, time, schedule, s
         lock += f'<input type="hidden" name="{schedule}" value="1">'
     if time:
         lock += '<input type="hidden" name="type" value="TimeEntryQuery">'
-    if project_kind:
-        target, caption = project_forms.TARGETS[project_kind]
-        lock += f'<input type="hidden" name="type" value="{project_kind}">'
+    if directory_kind:
+        target, caption = DIRECTORIES[directory_kind]
+        lock += f'<input type="hidden" name="type" value="{directory_kind}">'
     parts = [_start(title, STYLE + EDITOR_STYLE), session.workspace_nav() if session else "",
              f'<a href="{base}/{target}">{caption}</a><h1>{title}</h1>',
              f'<form method="post" action="{action}" id="query-form">{token(False)}{lock}']
@@ -241,11 +243,18 @@ def _metadata(params, roles):
     return name, description, visibility, chosen, error
 
 
-def _project_editor(db, caller, session, kind, row, params, writing, deleting, language):
+def _directory_editor(db, caller, session, kind, row, params, writing, deleting, language):
     admin = kind == "ProjectAdminQuery"
-    if not project_forms.editable(db, caller, admin, row):
+    if kind == "UserQuery":
+        if not session.user_directory:
+            raise ProjectNotFound
+        if not caller.admin:
+            raise ProjectUnavailable
+    elif not session.project_links:
+        raise ProjectNotFound
+    elif not project_forms.editable(db, caller, admin, row):
         raise ProjectUnavailable
-    target = "/" + project_forms.TARGETS[kind][0]
+    target = "/" + DIRECTORIES[kind][0]
     revision = None
     if row:
         role_ids, revision = query_revision(db, row)
@@ -256,7 +265,8 @@ def _project_editor(db, caller, session, kind, row, params, writing, deleting, l
             return WriteResponse(302, location=target.encode())
 
     roles = _roles(db, caller.admin)
-    editor = project_forms.Editor(db, caller, admin, language)
+    editor = (user_forms.Editor(db, caller, language) if kind == "UserQuery"
+              else project_forms.Editor(db, caller, admin, language))
     original = editor.restore(row) if row else {}
     if row:
         if not writing:
@@ -307,10 +317,15 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             extra.update({"authenticity_token", project_filters.VALUES})
     if not writing and not route["id"]:
         extra.update(chart.OPTIONS)
-    project_extra = project_forms.INPUTS - extra - FILTERS if browser and session.project_links else set()
-    params = _parameters(body if writing else query, form=writing, extra=extra | project_extra, dynamic=QUERY_FIELD)
-    project_kind = params.get("type") if params.get("type") in project_forms.TARGETS else None
-    if not project_kind and params.keys() & project_extra:
+    directory_fields = set()
+    if browser and session.project_links:
+        directory_fields.update(project_forms.INPUTS)
+    if browser and session.user_directory:
+        directory_fields.update(user_forms.INPUTS)
+    directory_fields -= extra | FILTERS
+    params = _parameters(body if writing else query, form=writing, extra=extra | directory_fields, dynamic=QUERY_FIELD)
+    directory_kind = params.get("type") if params.get("type") in DIRECTORIES else None
+    if not directory_kind and params.keys() & directory_fields:
         raise InvalidProjectQuery
     schedules = params.keys() & {"gantt", "calendar"}
     schedule = next(iter(schedules), None)
@@ -329,8 +344,8 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             if key in params and not re.fullmatch(r"[0-9]{1,4}", params.pop(key)):
                 raise InvalidProjectQuery
     requested = params.pop("type", None)
-    if project_kind:
-        if not browser or not session.project_links or route["key"] or schedule:
+    if directory_kind:
+        if not browser or route["key"] or schedule:
             raise ProjectNotFound
     elif requested not in (None, "IssueQuery", "TimeEntryQuery") or (schedule and requested == "TimeEntryQuery"):
         raise InvalidProjectQuery
@@ -339,7 +354,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         raise InvalidProjectQuery
     deleting = method == "DELETE" or override == "delete"
     if browser and writing:
-        action = _action(route.string, requested == "TimeEntryQuery", schedule, deleting, project_kind)
+        action = _action(route.string, requested == "TimeEntryQuery", schedule, deleting, directory_kind)
         session.check_form_token(action, params.pop("authenticity_token", ""))
     if deleting and (not route["id"] or params.keys() != {"revision"}):
         raise InvalidProjectQuery
@@ -348,24 +363,24 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         operation = WriteOperation.UPDATE_QUERY if route["id"] else WriteOperation.CREATE_QUERY
         if deleting:
             operation = WriteOperation.DELETE_QUERY
-        elif project_kind and route["id"]:
+        elif directory_kind in project_forms.TARGETS and route["id"]:
             operation = WriteOperation.UPDATE_PROJECT_QUERY
         elif gantt and route["id"]:
             operation = WriteOperation.UPDATE_GANTT_QUERY
     with editor_snapshot(path, credential, session, operation) as (db, caller):
         row = stored_query(db, route["id"]) if route["id"] else None
-        if row and row["type"] in project_forms.TARGETS:
-            if not browser or not session.project_links or schedule:
+        if row and row["type"] in DIRECTORIES:
+            if not browser or schedule:
                 raise ProjectNotFound
-            if (writing or requested) and project_kind != row["type"]:
+            if (writing or requested) and directory_kind != row["type"]:
                 raise InvalidProjectQuery
-            project_kind = row["type"]
-        if project_kind:
-            if row and (row["type"] != project_kind or row["project_id"] is not None):
+            directory_kind = row["type"]
+        if directory_kind:
+            if row and (row["type"] != directory_kind or row["project_id"] is not None):
                 raise ProjectNotFound
-            if project_kind == "ProjectAdminQuery" and not management:
+            if directory_kind == "ProjectAdminQuery" and not management:
                 raise ProjectNotFound
-            return _project_editor(db, caller, session, project_kind, row, params, writing, deleting, language)
+            return _directory_editor(db, caller, session, directory_kind, row, params, writing, deleting, language)
         access = project_access(db, caller=caller)
         revision = None
         if row:

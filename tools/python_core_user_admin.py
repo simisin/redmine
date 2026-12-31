@@ -14,6 +14,7 @@ from python_core_activity import LABELS, events, scope
 from python_core_issues import _marks, editor_snapshot, project_access
 from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
+from python_core_issue_columns import _preferences
 from python_core_member_admin import user_projects
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_project_pages import _timeline
@@ -24,8 +25,9 @@ from python_core_time_policy import local_zone
 from python_core_time_html import TIME_STYLE, _hidden, _select as multi_select
 from python_core_user_deletion import change_status, check_removal_storage, remove_account
 from python_core_user_editor import admin_confirmation, edit_user, verify_admin
-from python_core_user_export import BASE, MAX_COLUMNS, user_export
-from python_core_user_query import INDEX_PARAMETERS, user_query
+from python_core_user_export import BASE, MAX_COLUMNS, user_export, user_table
+from python_core_user_query_forms import actions as query_actions
+from python_core_user_query import index_parameters, user_query
 from python_core_users import admin_includes, memberships
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
@@ -107,8 +109,8 @@ def _account(row):
     return escape(" ".join(filter(None, (row["firstname"], row["lastname"]))))
 
 
-def _row(row, uid, selectable, writable, projects, session):
-    login = escape(row["login"])
+def _account_links(row, uid, selectable, writable, projects, session, *, show_login=True):
+    login = escape(row["login"]) if show_login else ""
     if row["id"] == uid:
         login += " <small>(you)</small>"
     elif selectable:
@@ -120,6 +122,11 @@ def _row(row, uid, selectable, writable, projects, session):
         login += f' <a href="/users/{row["id"]}/edit" aria-label="Edit {escape(row["login"])}">Edit</a>'
     if projects:
         login += f' <a href="/users/{row["id"]}/edit?tab=memberships">Projects</a>'
+    return login
+
+
+def _row(row, uid, selectable, writable, projects, session):
+    login = _account_links(row, uid, selectable, writable, projects, session)
     state = str(row["status"])
     if state not in ("1", "2", "3"):
         raise ValueError("Invalid account status")
@@ -256,21 +263,53 @@ def _export_form(db, params, total):
     return "".join(parts)
 
 
+def _saved_rows(table, uid, selectable, writable, projects, session):
+    rows, columns, header, cells, _ = table
+    extra = "login" not in columns and (session or selectable or writable or projects)
+    if extra:
+        header = [*header, "Actions"]
+    yield '<table aria-label="Users"><thead><tr>' + "".join(f"<th>{escape(h)}</th>" for h in header) + "</tr></thead><tbody>"
+    for row, values in zip(rows, cells, strict=True):
+        items = [escape(value or "") for value in values]
+        if "login" in columns or extra:
+            links = _account_links(row, uid, selectable, writable, projects, session, show_login=not extra)
+            if extra:
+                items.append(links)
+            else:
+                items[columns.index("login")] = links
+        yield f'<tr id="user-{row["id"]}">' + "".join(f"<td>{item}</td>" for item in items) + "</tr>"
+    yield "</tbody></table>"
+
+
 def _listing(db, caller, params, language, status, remove, imports, writable, directory, projects, session):
     if not params.get("sort"):
         params.pop("sort", None)
     where, args, order = user_query(db, caller, params, language)
     offset, limit = pagination(params)
     total = db.execute("SELECT count(*)" + where, args).fetchone()[0]
-    rows = db.execute(COLUMNS + where + f" ORDER BY {order},u.id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
-    parts = [_start("Users", STYLE), '<header><div><p>Administration</p><h1>Users</h1></div>']
+    table = saved = None
+    if "query_id" in params:
+        # The reader above has checked the type, administrator and global scope.
+        saved = db.execute("SELECT * FROM queries WHERE id=?", (params["query_id"],)).fetchone()
+        table = user_table(db, caller, language, _preferences(saved["column_names"]), where, args, order,
+                           page=(limit, offset))
+        rows = table[0]
+    else:
+        rows = db.execute(COLUMNS + where + f" ORDER BY {order},u.id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
+    title = saved["name"] if saved else "Users"
+    parts = [_start(title, STYLE), f'<header><div><p>Administration</p><h1>{escape(title)}</h1></div>']
     if directory:
         parts.append('<a href="/groups">Groups</a>')
     if writable:
         parts.append('<a href="/users/new">New user</a>')
     if imports:
         parts.append('<a href="/users/imports/new">Import CSV</a>')
-    parts.extend(["</header>", _filters(params), _export_form(db, params, total)])
+    parts.append("</header>")
+    if saved and saved["description"]:
+        parts.append(f'<p>{escape(saved["description"])}</p>')
+    if session:
+        parts.append(query_actions(db, params, saved, session.query_writes))
+    parts.extend([_filters(params), _export_form(db, params, total)])
     selectable = (status or remove) and any(row["id"] != caller.uid for row in rows)
     if selectable:
         parts.append('<form action="/users" method="post" id="selection"><div class="toolbar">'
@@ -282,7 +321,9 @@ def _listing(db, caller, params, language, status, remove, imports, writable, di
         if remove:
             parts.append(_review_button("destroy", "Review deletion", session))
         parts.append('</div></div>')
-    if rows:
+    if rows and table:
+        parts.extend(_saved_rows(table, caller.uid, selectable, writable, projects, session))
+    elif rows:
         parts.append('<table aria-label="Users"><thead><tr><th>Login</th><th>Name</th><th>Email</th>'
                      '<th>Access</th><th>Status</th><th>Last sign-in</th></tr></thead><tbody>')
         parts.extend(_row(row, caller.uid, selectable, writable, projects, session) for row in rows)
@@ -433,7 +474,7 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
                 return page([_start("Users", STYLE), '<p role="alert">The export is too large. '
                              'Narrow the filters or select fewer columns.</p><a href="/users">Back to users</a>'], 422)
         if not action:
-            params = query_parameters(query, INDEX_PARAMETERS - {"include", "nometa"}, max_fields=len(INDEX_PARAMETERS))
+            params = index_parameters(query)
             return _listing(db, caller, params, language, status, remove, imports, writable, directory, projects, session)
         if not ids:
             return page([_start("Users", STYLE), '<p role="alert">Select at least one user.</p>'
