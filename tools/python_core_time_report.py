@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl, urlencode
 
 import python_core_time_filters as custom
 from python_catalog import MAX_ROWS
+from python_core_filter_arrays import browser_parameters, take_arrays
 from python_core_locale import anonymous_locale, caller_language, label
 from python_core_projects import InvalidProjectQuery
 from python_core_time_columns import ENCODINGS, csv_document, custom_fields, detail_rows, field_values
@@ -35,7 +36,14 @@ def time_report(path, route, query, language, credential, session=None):
     except ValueError as error:
         raise InvalidProjectQuery from error
     criteria = list(dict.fromkeys(v for k, v in pairs if k == "criteria[]" and v))
-    filters = unique_fields([(k, v) for k, v in pairs if k != "criteria[]"])
+    pairs = [(k, v) for k, v in pairs if k != "criteria[]"]
+    if any(k in ("f[]", "fields[]") for k, _ in pairs):
+        options = {"columns", "encoding", "project_id", "page", "offset", "limit", "sort"}
+        filters = browser_parameters(query, pairs, options, columns=False)
+        arrays = take_arrays(filters)
+    else:
+        filters = unique_fields(pairs)
+        arrays = {}
     custom.strip_empty(filters)
     columns = filters.pop("columns", "month")
     encoding = filters.pop("encoding", "").lower()
@@ -44,7 +52,7 @@ def time_report(path, route, query, language, credential, session=None):
     render = partial(_report, requested=criteria, columns=columns if columns in PERIODS else "month",
                      csv=route["suffix"].endswith(".csv"), encoding=encoding, language=language, session=session)
     return read_time_entries(path, route, urlencode(filters).encode(), False, language, credential,
-                             report=render, session=session)
+                             report=render, session=session, browser_arrays=arrays)
 
 
 def _period(day, columns):
@@ -138,9 +146,11 @@ def _report(db, access, pid, params, settings, where, args, *, requested, column
     base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
     filters = {k: v for k, v in params.items() if k not in ("project_id", "page", "offset", "limit")}
     parts = _home("Spent time report", session)
-    parts.append(f'<a href="{base}?{escape(urlencode(filters))}">Details</a>')
+    parts.append(f'<a href="{base}?{escape(urlencode(filters, doseq=True))}">Details</a>')
     parts.append(f'<form method="get" class="filters" action="{base}/report">')
-    if "query_id" not in filters:
+    if "f[]" in filters:
+        parts.append(time_controls(db, access, pid, filters))
+    elif "query_id" not in filters:
         for key in ("from", "to"):
             parts.append(f'<label>{key.title()}<input type="date" name="{key}" value="{escape(filters.get(key, ""))}"></label>')
         parts.append(time_controls(db, access, pid, filters))

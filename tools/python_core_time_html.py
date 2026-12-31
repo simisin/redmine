@@ -5,6 +5,7 @@ import secrets
 from html import escape
 from urllib.parse import urlencode
 
+import python_core_filter_arrays as arrays
 import python_core_time_filters as custom
 from python_core_issue_bulk_form import STYLE, page
 from python_core_issue_fields import custom_html
@@ -49,6 +50,8 @@ td::before{content:attr(data-label);font-weight:600;color:#42566e}td:first-child
 
 
 def time_controls(db, access, pid, params):
+    if "f[]" in params:
+        return arrays.controls(params)
     status = ""
     if custom.project_status_available(db, pid):
         value = escape(params.get("project.status", ""))
@@ -60,6 +63,7 @@ def time_controls(db, access, pid, params):
 
 def retained_filters(params, excluded):
     visible = set(ISSUE_LABELS) | custom.names(params) | {"project.status", "spent_on"} | excluded
+    visible.update(arrays.array_keys(params))
     return "".join(_hidden(key, value) for key, value in params.items() if key not in visible)
 
 
@@ -106,7 +110,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
     params = {k: v for k, v in params.items() if k not in ("project_id", "page", "offset")}
     filters = {k: v for k, v in params.items() if k != "limit"}
     report_filters = {k: v for k, v in filters.items() if k not in ("c[]", "group_by")}
-    tail = "?" + urlencode(report_filters) if report_filters else ""
+    tail = "?" + urlencode(report_filters, doseq=True) if report_filters else ""
     report = base + "/report" + tail
     download = base + ".csv?" + urlencode(dict(filters, encoding="UTF-8"), doseq=True)
     if saved:
@@ -133,7 +137,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
         parts.append(f'<a href="{base}">Clear query</a>')
     else:
         parts.append(f'<form class="filters" action="{base}" method="get">')
-        filters = {"issue_id": "Issue ID", "from": "From", "to": "To"}
+        filters = {} if "f[]" in params else {"issue_id": "Issue ID", "from": "From", "to": "To"}
         for name, label in filters.items():
             kind = "text" if name == "issue_id" else "date"
             parts.append(f'<label>{label}<input type="{kind}" name="{name}" '
@@ -143,7 +147,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
         parts.append(retained_filters(params, filters.keys() | {"c[]", "group_by"}))
         parts.append(_column_picker(available, selected, include_id=False))
         parts.append('<button type="submit">Apply</button>')
-        if query_writes and rights(db, access, pid, time=True)[0]:
+        if "f[]" not in params and query_writes and rights(db, access, pid, time=True)[0]:
             action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
             parts.append(f'<button type="submit" formaction="{action}" name="type" value="TimeEntryQuery">Save query</button>')
         parts.append(f'<a href="{base}">Reset</a></form>')

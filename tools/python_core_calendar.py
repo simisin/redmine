@@ -10,6 +10,7 @@ from functools import partial
 from html import escape
 from urllib.parse import urlencode
 
+import python_core_filter_arrays as arrays
 import python_core_search_filters as search_filters
 from python_core_queries import ISSUE_FILTER
 from python_catalog import MAX_ROWS
@@ -221,18 +222,18 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
     target = base + "/calendar"
     selection = params | ranges
     window = {"year": current.year, "month": current.month}
-    suffix = "?" + escape(urlencode(params)) if params else ""
+    suffix = "?" + escape(urlencode(params, doseq=True)) if params else ""
     caption = "Issue list without schedule filters" if ranges else "Issue list"
     parts = [f'<a href="{base}{suffix}">{caption}</a>']
     if current.year <= 9997 and gantt_allowed(db, access, pid):
-        parts.append(f'<a href="{base}/gantt?{escape(urlencode(selection | window))}">Gantt</a>')
+        parts.append(f'<a href="{base}/gantt?{escape(urlencode(selection | window, doseq=True))}">Gantt</a>')
     save = ""
     if queries_enabled and query_writes:
         if query:
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and schedule_allowed(db, access, scope, "calendar"):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?calendar=1">Edit query</a>')
-        elif not bulk_selection(params) and rights(db, access, pid)[0]:
+        elif "f[]" not in params and not bulk_selection(params) and rights(db, access, pid)[0]:
             new = f"/projects/{pid}/queries/new" if pid else "/queries/new"
             save = f'<button type="submit" name="calendar" value="1" formaction="{new}">Save query</button>'
     parts.append("</header>")
@@ -262,7 +263,7 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
         if month and not 1901 <= month.year <= 9998:
             continue
         view = dict(selection, year=month.year, month=month.month) if month else selection
-        suffix = "?" + escape(urlencode(view)) if view else ""
+        suffix = "?" + escape(urlencode(view, doseq=True)) if view else ""
         parts.append(f'<a href="{target}{suffix}">{heading}</a>')
     return "".join(parts) + "</nav>"
 
@@ -309,7 +310,8 @@ def _render(db, access, pid, settings, clauses, args, language, scope, owners, *
 def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
                   query_writes=False, roadmap_enabled=False, actions_enabled=True, session=None):
     extra = ("year", "month", "calendar", *RANGE_INPUTS)
-    params = _parameters(query, dynamic=ISSUE_FILTER, extra=extra + ("author_id",) if session else extra, search=session and session.search)
+    params = _parameters(query, dynamic=ISSUE_FILTER, extra=extra + ("author_id",) if session else extra, search=session and session.search,
+                         array_options=set(extra))
     if params.pop("calendar", "1") != "1" or params.pop("set_filter", "1") != "1":
         raise InvalidProjectQuery
     if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:
@@ -326,4 +328,4 @@ def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, c
                      actions_enabled=actions_enabled, session=session)
     return read_issues(path, {"id": None, "key": key}, with_ranges(filters, ranges), False, origin, thumbnails,
                        language, credential=credential, issue_ids=ids, render_calendar=render, session=session,
-                       search=search_filters.filters(params))
+                       search=search_filters.filters(params), explicit=arrays.conditions(params))

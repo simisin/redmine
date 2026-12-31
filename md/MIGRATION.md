@@ -1848,6 +1848,11 @@ Each field needs one operator. Repeat the value parameter for multiple operands.
 
 Keep sort, pagination, metadata and issue includes outside the arrays. Do not combine arrays with short filters, duplicate aliases, `from`, `to` or a saved query ID. Requests with arrays accept up to 8,192 encoded bytes, 300 parameter pairs and 100 values per field. Detail endpoints do not take filter arrays.
 
+Authenticated issue and time entry pages accept the same arrays. Each operand appears in a separate input. Apply keeps the operator and the order of the values. Reset returns to the ordinary controls. Array selections bypass default issue queries. Use the page URL to share a selection. The saved query editor cannot store arbitrary arrays from these forms.
+
+- Issue pages carry the selection through paging, previous and next issue links, Atom feeds, CSV, PDF, calendar and Gantt. Schedule bounds can narrow a different field. A bound that repeats an array field returns 400.
+- Time entry pages carry it through paging, grouping, CSV, Atom and the report. For example, `/time_entries/report?criteria[]=project&f[]=hours&op[hours]=%3E%3C&v[hours][]=1&v[hours][]=2` totals visible entries between one and two hours per project.
+
 Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_id`, `priority_id`, `author_id`, `assigned_to_id` and `fixed_version_id`. Separate numeric alternatives with `|` and prefix exclusions with `!`. Sort by up to three fields from `id`, `subject`, `project`, `tracker`, `status`, `priority`, `created_on`, `updated_on`, `start_date`, `due_date`, `category`, `done_ratio` and `estimated_hours`.
 
 Use `issue_id=12,34` for a list of up to 100 IDs. Use `>=12`, `<=34` or `><12|34` for inclusive bounds. For example, `/issues.json?issue_id=%3E%3C12%7C34` selects visible issues numbered 12 through 34. Use `*` for any ID and `!*` for none. In the browser, a plain list of IDs keeps the bulk selection. Enter `=12,34` in the Issue ID box to save an editable list.

@@ -41,7 +41,7 @@ def feed(origin, target, language, db, access, pid, params, settings, where, arg
     locale = anonymous_locale(caller_language(db, access.uid, settings), language)
     people = access.resolve_names(db, settings, language)({r["user"] for r in rows})
     # Only validated list parameters can appear in a link. Credentials stay in headers.
-    tail = "?" + urlencode(params) if params else ""
+    tail = "?" + urlencode(params, doseq=True) if params else ""
     root = Element("feed", xmlns="http://www.w3.org/2005/Atom")
     SubElement(root, "title").text = label(locale, "label_spent_time")
     SubElement(root, "link", rel="self", href=origin + target + ".atom" + tail)

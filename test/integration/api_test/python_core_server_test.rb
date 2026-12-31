@@ -713,6 +713,52 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser filter arrays match Rails issues and charts' do
+    with_issue_browser('ISSUE_MODE' => 'read+schedule') do |user, project, base|
+      User.current = user
+      attrs = {:project => project, :tracker_id => 1, :author => user, :start_date => '2026-01-03', :due_date => '2026-01-04'}
+      first = Issue.generate!(attrs.merge(:subject => 'Selected issue'))
+      other = Issue.generate!(attrs.merge(:subject => 'Omitted issue'))
+      values = [first.id.to_s, first.id.to_s]
+      query = IssueQuery.new(:name => 'Issue range', :project => project, :filters => {})
+      query.add_filter('issue_id', '><', values)
+      assert query.valid?, query.errors.full_messages.join(', ')
+      assert_equal [first.id], query.issues.map(&:id)
+      fields = "fields[]=issue_id&operators[issue_id]=%3E%3C&values[issue_id][]=#{first.id}&values[issue_id][]=#{first.id}"
+      page = browse("#{base}?#{fields}")
+      assert_equal ["issue-#{first.id}"], page.css('tr.ticket').pluck('id')
+      %w[gantt calendar].each do |view|
+        chart = browse("#{base}/#{view}?year=2026&month=1&#{fields}")
+        assert_includes chart.text, first.subject
+        assert_not_includes chart.text, other.subject
+      end
+    ensure
+      User.current = nil
+    end
+  end
+
+  test 'direct browser filter arrays match Rails time entries and grouped totals' do
+    with_time_browser do |user, project|
+      User.current = user
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user)
+      entry = TimeEntry.generate!(:issue => issue, :user => user, :hours => 1.25)
+      TimeEntry.generate!(:issue => issue, :user => user, :hours => 3.5)
+      query = TimeEntryQuery.new(:name => 'Hours range', :project => project, :filters => {})
+      query.add_filter('hours', '><', %w[1 2])
+      assert query.valid?, query.errors.full_messages.join(', ')
+      assert_equal [entry.id], query.results_scope.map(&:id)
+      base = "/projects/#{project.id}/time_entries"
+      fields = 'f[]=hours&op[hours]=%3E%3C&v[hours][]=1&v[hours][]=2'
+      page = browse("#{base}?#{fields}")
+      assert_equal ["time-entry-#{entry.id}"], page.css('tr.time-entry').pluck('id')
+      report = browse("#{base}/report.csv?criteria[]=project&#{fields}", nil, :raw => true)
+      assert_includes report, ',1.25,1.25'
+      assert_not_includes report, '3.50'
+    ensure
+      User.current = nil
+    end
+  end
+
   test 'direct browser issue membership and spent time round trip through Rails' do
     with_issue_browser('ISSUE_MODE' => 'read+schedule', 'QUERY_MODE' => 'edit') do |user, project, base|
       role = Role.find(1)

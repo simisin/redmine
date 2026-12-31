@@ -5642,6 +5642,25 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native browser filter arrays match Rails issue and time entry selections' do
+    log_user('jsmith', 'jsmith')
+    paths = %w[
+      /projects/1/issues?set_filter=1&f[]=tracker_id&op[tracker_id]=%3D&v[tracker_id][]=1&v[tracker_id][]=2
+      /issues?set_filter=1&f[]=issue_id&op[issue_id]=%3E%3C&v[issue_id][]=1&v[issue_id][]=5
+      /time_entries?set_filter=1&f[]=spent_on&op[spent_on]=%3E%3C&v[spent_on][]=2007-03-12&v[spent_on][]=2007-03-23
+    ]
+    paths.zip(browser_reads(paths)).each do |path, result|
+      get path
+      assert_response :success
+      assert_equal 200, result['status'], path
+      time = path.start_with?('/time_entries')
+      native = Nokogiri::HTML(result.fetch(time ? 'time_html' : 'issue_html'))
+      expected = response.parsed_body.css(time ? 'tr.time-entry' : 'tr.issue').pluck('id').sort
+      assert_not_empty expected, path
+      assert_equal expected, native.css(time ? 'tr.time-entry' : 'tr.ticket').pluck('id').sort, path
+    end
+  end
+
   test 'native issue navigation follows the Rails project query across pages' do
     with_settings :display_subprojects_issues => '0' do
       log_user('jsmith', 'jsmith')
@@ -6940,7 +6959,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       '/projects/ecookbook/time_entries/report.csv?columns=month&criteria[]=project&criteria[]=user&criteria[]=cf_10',
       '/time_entries/report.csv?columns=week&criteria[]=issue&criteria[]=activity',
       '/projects/ecookbook/time_entries/report.csv?columns=day&criteria[]=tracker&criteria[]=status',
-      '/time_entries/report.csv?columns=year&criteria[]=activity&criteria[]=project'
+      '/time_entries/report.csv?columns=year&criteria[]=activity&criteria[]=project',
+      '/time_entries/report.csv?columns=month&criteria[]=project&set_filter=1&f[]=hours&op[hours]=%3E%3D&v[hours][]=4'
     ]
     results = native_responses(paths, :auth_headers => headers)
     paths.zip(results, browser_reads(paths)).each do |path, result, browser|

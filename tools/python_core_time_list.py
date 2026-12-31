@@ -7,6 +7,7 @@ from functools import partial
 from urllib.parse import urlencode
 
 import python_core_time_filters as custom
+from python_core_filter_arrays import take_arrays
 from python_core_issue_list import _parameters
 from python_core_queries import TIME_CUSTOM_FIELD
 from python_core_locale import anonymous_locale, caller_language, label
@@ -26,7 +27,9 @@ from python_trackers_route import _id
 def time_list(path, route, query, language, credential, *, host, session=None, **modes):
     csv = route["suffix"] == ".csv"
     params = _parameters(query, fmt="csv" if csv else None, extra=DIRECT | {"offset", "group_by"},
-                         dynamic=TIME_CUSTOM_FIELD)
+                         dynamic=TIME_CUSTOM_FIELD,
+                         array_options={"page", "offset", "limit", "per_page", "sort", "group_by"})
+    arrays = take_arrays(params)
     custom.strip_empty(params)
     filename = params.pop("query_name", "").strip()
     if len(filename) > 255 or filename and not filename.isprintable():
@@ -47,11 +50,11 @@ def time_list(path, route, query, language, credential, *, host, session=None, *
         target = f"/projects/{route['key']}/time_entries" if route["key"] else "/time_entries"
         origin = "https://" + host.decode("ascii")
         return read_time_entries(path, route, urlencode(params).encode(), False, language, credential,
-                                 report=partial(feed, origin, target, language), session=session)
+                                 report=partial(feed, origin, target, language), session=session, browser_arrays=arrays)
     render = partial(_table, language=language, csv=csv, options=options, filename=filename,
                      columns=columns, modes=dict(modes, session=session))
     return read_time_entries(path, route, urlencode(params).encode(), False, language, credential,
-                             render_list=render, session=session)
+                             render_list=render, session=session, browser_arrays=arrays)
 
 
 def _parents(db, access, rows):
