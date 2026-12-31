@@ -13,7 +13,7 @@ from python_core_projects import (
     ALL_PROJECTS, PROJECT_FIELD, PROJECT_FIELDS, SELECT, SORT_COLUMNS,
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_visibility,
 )
-from python_core_queries import custom_condition, saved_filters, saved_query, saved_sort
+from python_core_queries import custom_condition, custom_expression, saved_filters, saved_query, saved_sort
 from python_core_ranges import QueryDates, range_condition, short_filter
 from python_core_search import _bookmarks
 from python_core_text import text_expression, text_match
@@ -138,18 +138,24 @@ def _filters(params, saved, fields, admin):
     return filters
 
 
-def _condition(key, expr, args, today, fields, mine, bookmarks, statuses):
+def expression(key, raw, fields):
     if key in fields:
-        prefix, condition = custom_condition(fields[key], expr, args, today)
+        return custom_expression(fields[key]["field_format"], raw)
+    if key in ("name", "description"):
+        return text_expression(raw, "text")
+    return short_filter("date_past" if key in ("created_on", "updated_on") else "list", raw)
+
+
+def _condition(key, expr, args, today, fields, mine, bookmarks, statuses):
+    op, values = expression(key, expr, fields) if isinstance(expr, str) else expr
+    if key in fields:
+        prefix, condition = custom_condition(fields[key], (op, values), args, today)
         return (f"{prefix}EXISTS (SELECT 1 FROM custom_values v WHERE v.customized_type='Project' "
                 f"AND v.customized_id=p.id AND v.custom_field_id=? AND ({condition}))")
     if key in ("name", "description"):
-        op, values = text_expression(expr, "text") if isinstance(expr, str) else expr
         return text_match("p." + key, op, values, args)
     if key in ("created_on", "updated_on"):
-        op, values = short_filter("date_past", expr) if isinstance(expr, str) else expr
         return range_condition("date_past", "p." + key, op, values, args, today)
-    op, values = short_filter("list", expr) if isinstance(expr, str) else expr
     column = "parent.id" if key == "parent_id" else "p." + key
     if key == "parent_id" and op in ("*", "!*"):
         return "parent.id IS NOT NULL" if op == "*" else "parent.id IS NULL"
@@ -205,6 +211,7 @@ class Directory:
     bookmarks: set
     queries: dict
     saved: object
+    filters: dict
 
 
 def _fields(db):
@@ -279,9 +286,12 @@ def directory(db, caller, params, fmt, settings, language, *, admin=False):
     statuses = ("1", "5", "9", "10") if admin else ("1", "5")
     conditions = [visible] if admin else [visible, "p.status IN (1,5)"]
     today = QueryDates(db, caller.uid, language)
+    filters = _filters(params, saved, fields, admin)
     try:
-        for key, expr in _filters(params, saved, fields, admin).items():
-            conditions.append(_condition(key, expr, args, today, fields, mine, bookmarks, statuses))
+        for key, expr in filters.items():
+            if isinstance(expr, str):
+                filters[key] = expression(key, expr, fields)
+            conditions.append(_condition(key, filters[key], args, today, fields, mine, bookmarks, statuses))
     except ValueError as exc:
         raise InvalidProjectQuery from exc
     if len(args) > MAX_VALUES:
@@ -311,4 +321,4 @@ def directory(db, caller, params, fmt, settings, language, *, admin=False):
             raise ValueError("Excessive project directory data")
         rows.append(row)
     return Directory(rows, total, page, limit, per_page, display, group, sort,
-                     available, selected, mine, bookmarks, queries, saved)
+                     available, selected, mine, bookmarks, queries, saved, filters)

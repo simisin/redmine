@@ -3103,11 +3103,30 @@ retrying a batch edit or copy.
 
 ### Browser saved queries
 
-Enable [browser issue reads](#browser-issue-reads) or [browser time tracking](#browser-time-tracking)
+Enable [browser issue reads](#browser-issue-reads), [browser time tracking](#browser-time-tracking) or [browser projects](#direct-browser-projects)
 on a dedicated HTTPS origin. Set `REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE=edit`
 and restart the Python service. The default is `off`. Users can save their
 filters without enabling REST, issue changes or time entry changes.
 
+- On **Projects**, apply your filters and choose **Save query**. The editor
+  opens with the applied filters, display, grouping, sort and columns.
+  Use `~text` for a partial name, `mine` or `bookmarks` for dynamic project
+  selection, and `!*` for projects with no visible parent. Use the field
+  labels to enter project custom field filters. Select **Site default** and
+  **Use site columns** to follow future site changes. Clear **Use site columns**
+  to save a specific selection instead. Choose **Edit query** on
+  a saved search to change it or confirm deletion. Unsupported definitions
+  allow metadata changes while preserving the stored definition.
+- On **Manage projects**, administrators can save separate list searches
+  that include archived projects and projects scheduled for deletion.
+  This requires the browser project administration mode to be enabled.
+  These searches never appear in the regular project directory or REST list.
+- Both project query types use browser sessions and global `/queries`
+  routes. Grant `CREATE_QUERY`, `UPDATE_PROJECT_QUERY` and `DELETE_QUERY`
+  for server databases. A regular user needs `save_queries` or
+  `manage_public_queries` to maintain their own private project searches.
+  Only administrators may share global searches. A changed record or
+  role assignment returns 409. Reload the editor before resubmitting.
 - Choose **Save query** on an issue or time list. Schedule queries also
   require `read+schedule`. The issue editor keeps **Reported by me** and
   up to three supported sort fields from the dashboard. Gantt and calendar

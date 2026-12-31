@@ -528,6 +528,7 @@ class WriteOperation(Enum):
         "name", "description", "visibility", "filters", "sort_criteria", "column_names", "group_by",
     )})
     UPDATE_GANTT_QUERY = UPDATE_QUERY | {(sqlite3.SQLITE_UPDATE, "queries", "options")}
+    UPDATE_PROJECT_QUERY = UPDATE_GANTT_QUERY - {(sqlite3.SQLITE_UPDATE, "projects", "default_issue_query_id")}
     DELETE_QUERY = frozenset({
         (sqlite3.SQLITE_DELETE, "queries_roles", None), (sqlite3.SQLITE_DELETE, "queries", None),
         (sqlite3.SQLITE_UPDATE, "projects", "default_issue_query_id"),
@@ -1210,7 +1211,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                      WriteOperation.CREATE_TIME_ENTRY_UPLOAD, WriteOperation.UPDATE_TIME_ENTRY_UPLOAD,
                      WriteOperation.CREATE_RELATION, WriteOperation.DELETE_RELATION,
                      WriteOperation.CREATE_QUERY, WriteOperation.UPDATE_QUERY, WriteOperation.UPDATE_GANTT_QUERY,
-                     WriteOperation.DELETE_QUERY, WriteOperation.CREATE_PROJECT, WriteOperation.UPDATE_PROJECT,
+                     WriteOperation.UPDATE_PROJECT_QUERY, WriteOperation.DELETE_QUERY,
+                     WriteOperation.CREATE_PROJECT, WriteOperation.UPDATE_PROJECT,
                      WriteOperation.SAVE_PROJECT_PREFERENCES, WriteOperation.PROJECT_STATUS,
                      WriteOperation.COPY_PROJECT, WriteOperation.SCHEDULE_PROJECT, WriteOperation.CREATE_MEMBERSHIP,
                      WriteOperation.UPDATE_MEMBERSHIP, WriteOperation.DELETE_MEMBERSHIP,

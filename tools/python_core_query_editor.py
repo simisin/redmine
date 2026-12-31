@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Authenticated saved issue and time entry query forms and actions for the Python core."""
+"""Authenticated saved query forms and actions for the Python core."""
 
 import re
 import secrets
@@ -7,6 +7,7 @@ from html import escape
 
 import python_core_gantt_query as chart
 import python_core_project_filters as project_filters
+import python_core_project_query_forms as project_forms
 import python_core_search_filters as search_filters
 import python_core_time_filters as time_filters
 import python_core_time_queries as time_queries
@@ -19,7 +20,9 @@ from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker,
 from python_core_issues import GROUPS, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_queries import QUERY_FIELD, saved_query
-from python_core_query_writes import current, definition, read_definition, remove, rights, save
+from python_core_query_writes import (
+    current, definition, query_revision, read_definition, remove, rights, save, stored_query,
+)
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
@@ -141,17 +144,17 @@ def _draft(db, access, pid, row, time, schedule, browser, search):
     return None, (None, None)
 
 
-def _action(path, time, schedule, deleting):
+def _action(path, time, schedule, deleting, project_kind=None):
     # Save and delete share a URL, as do multiple query types and views.
-    view = "time" if time else schedule or "issues"
+    view = project_kind or ("time" if time else schedule or "issues")
     return f"{path}?view={view}&action={'delete' if deleting else 'save'}"
 
 
-def _form(base, row, revision, params, roles, controls, error, time, schedule, session):
+def _form(base, row, revision, params, roles, controls, error, time, schedule, session, project_kind=None):
     def token(deleting):
         if session is None:
             return ""
-        value = session.form_token(_action(action, time, schedule, deleting))
+        value = session.form_token(_action(action, time, schedule, deleting, project_kind))
         return f'<input type="hidden" name="authenticity_token" value="{value}">'
 
     title = "Edit query" if row else "New query"
@@ -165,6 +168,9 @@ def _form(base, row, revision, params, roles, controls, error, time, schedule, s
         lock += f'<input type="hidden" name="{schedule}" value="1">'
     if time:
         lock += '<input type="hidden" name="type" value="TimeEntryQuery">'
+    if project_kind:
+        target, caption = project_forms.TARGETS[project_kind]
+        lock += f'<input type="hidden" name="type" value="{project_kind}">'
     parts = [_start(title, STYLE + EDITOR_STYLE), session.workspace_nav() if session else "",
              f'<a href="{base}/{target}">{caption}</a><h1>{title}</h1>',
              f'<form method="post" action="{action}" id="query-form">{token(False)}{lock}']
@@ -206,7 +212,83 @@ def _form(base, row, revision, params, roles, controls, error, time, schedule, s
     return WikiDocument(content, "html", None, policy, status=422 if error else 200)
 
 
-def query_editor(path, route, method, credential, query, headers, body, *, host, issues, times, session=None):
+def _roles(db, share):
+    roles = None
+    if share:
+        roles = {str(_id(r["id"])): _text(r["name"], required=True) for r in
+                 _rows(db, "SELECT id,name FROM roles WHERE builtin=0 ORDER BY position,id", ())}
+    return roles
+
+
+def _metadata(params, roles):
+    name = params.get("query[name]", "").strip()
+    description = params.get("query[description]", "")
+    visibility = params.get("query[visibility]", "0")
+    chosen = params.get(ROLE_FIELD, [])
+    _validate_text(params.get("query[name]", ""))
+    _validate_text(description)
+    if visibility not in ("0", "1", "2"):
+        raise InvalidProjectQuery
+    if roles is None and (visibility != "0" or chosen):
+        raise ProjectUnavailable
+    if chosen and any(key not in roles for key in chosen):
+        raise InvalidProjectQuery
+    error = None
+    if not name or max(len(name), len(description)) > 255:
+        error = "Enter a name and limit each field to 255 characters."
+    elif visibility == "1" and not chosen:
+        error = "Select at least one role."
+    return name, description, visibility, chosen, error
+
+
+def _project_editor(db, caller, session, kind, row, params, writing, deleting, language):
+    admin = kind == "ProjectAdminQuery"
+    if not project_forms.editable(db, caller, admin, row):
+        raise ProjectUnavailable
+    target = "/" + project_forms.TARGETS[kind][0]
+    revision = None
+    if row:
+        role_ids, revision = query_revision(db, row)
+        if writing and params.pop("revision", None) != revision:
+            return WriteResponse(409)
+        if deleting:
+            remove(db, row)
+            return WriteResponse(302, location=target.encode())
+
+    roles = _roles(db, caller.admin)
+    editor = project_forms.Editor(db, caller, admin, language)
+    original = editor.restore(row) if row else {}
+    if row:
+        if not writing:
+            params = dict(original or {})
+            params.update({"query[name]": row["name"], ROLE_FIELD: role_ids})
+        params.setdefault("query[description]", row["description"] or "")
+        params.setdefault("query[visibility]", str(row["visibility"]))
+
+    metadata = {"query[name]", "query[description]", "query[visibility]", ROLE_FIELD}
+    if original is None:
+        if writing and (params.pop("keep_definition", None) != "1" or params.keys() - metadata):
+            return WriteResponse(409)
+        controls = fields = options = None
+    else:
+        if row and writing and not (original.keys() - {"c[]", "default_columns"}) <= params.keys():
+            raise InvalidProjectQuery
+        definition_params = {k: v for k, v in params.items() if k not in metadata}
+        controls, fields, options = editor.definition(definition_params)
+
+    error = None
+    if writing:
+        name, description, visibility, chosen, error = _metadata(params, roles)
+        if not error:
+            qid = save(db, caller, None, row, name, description, int(visibility), chosen, fields, kind, options=options)
+            if fields is not None:
+                target += f"?query_id={qid}"
+            return WriteResponse(302, location=target.encode())
+    return _form("", row, revision, params, roles, controls, error, False, None, session, kind)
+
+
+def query_editor(path, route, method, credential, query, headers, body, *, host, issues, times,
+                 session=None, management=False, language=b""):
     browser = session is not None
     writing = method not in ("GET", "HEAD")
     if writing:
@@ -225,7 +307,11 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             extra.update({"authenticity_token", project_filters.VALUES})
     if not writing and not route["id"]:
         extra.update(chart.OPTIONS)
-    params = _parameters(body if writing else query, form=writing, extra=extra, dynamic=QUERY_FIELD)
+    project_extra = project_forms.INPUTS - extra - FILTERS if browser and session.project_links else set()
+    params = _parameters(body if writing else query, form=writing, extra=extra | project_extra, dynamic=QUERY_FIELD)
+    project_kind = params.get("type") if params.get("type") in project_forms.TARGETS else None
+    if not project_kind and params.keys() & project_extra:
+        raise InvalidProjectQuery
     schedules = params.keys() & {"gantt", "calendar"}
     schedule = next(iter(schedules), None)
     if len(schedules) > 1 or (schedule and params.pop(schedule) != "1"):
@@ -243,14 +329,17 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             if key in params and not re.fullmatch(r"[0-9]{1,4}", params.pop(key)):
                 raise InvalidProjectQuery
     requested = params.pop("type", None)
-    if requested not in (None, "IssueQuery", "TimeEntryQuery") or (schedule and requested == "TimeEntryQuery"):
+    if project_kind:
+        if not browser or not session.project_links or route["key"] or schedule:
+            raise ProjectNotFound
+    elif requested not in (None, "IssueQuery", "TimeEntryQuery") or (schedule and requested == "TimeEntryQuery"):
         raise InvalidProjectQuery
     override = params.pop("_method", None)
     if override is not None and (method != "POST" or override != "delete"):
         raise InvalidProjectQuery
     deleting = method == "DELETE" or override == "delete"
     if browser and writing:
-        action = _action(route.string, requested == "TimeEntryQuery", schedule, deleting)
+        action = _action(route.string, requested == "TimeEntryQuery", schedule, deleting, project_kind)
         session.check_form_token(action, params.pop("authenticity_token", ""))
     if deleting and (not route["id"] or params.keys() != {"revision"}):
         raise InvalidProjectQuery
@@ -259,13 +348,28 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         operation = WriteOperation.UPDATE_QUERY if route["id"] else WriteOperation.CREATE_QUERY
         if deleting:
             operation = WriteOperation.DELETE_QUERY
+        elif project_kind and route["id"]:
+            operation = WriteOperation.UPDATE_PROJECT_QUERY
         elif gantt and route["id"]:
             operation = WriteOperation.UPDATE_GANTT_QUERY
     with editor_snapshot(path, credential, session, operation) as (db, caller):
+        row = stored_query(db, route["id"]) if route["id"] else None
+        if row and row["type"] in project_forms.TARGETS:
+            if not browser or not session.project_links or schedule:
+                raise ProjectNotFound
+            if (writing or requested) and project_kind != row["type"]:
+                raise InvalidProjectQuery
+            project_kind = row["type"]
+        if project_kind:
+            if row and (row["type"] != project_kind or row["project_id"] is not None):
+                raise ProjectNotFound
+            if project_kind == "ProjectAdminQuery" and not management:
+                raise ProjectNotFound
+            return _project_editor(db, caller, session, project_kind, row, params, writing, deleting, language)
         access = project_access(db, caller=caller)
-        row = revision = None
-        if route["id"]:
-            row, role_ids, revision, share = current(db, access, route["id"], issues=issues, times=times)
+        revision = None
+        if row:
+            role_ids, revision, share = current(db, access, row, issues=issues, times=times)
             kind = row["type"]
             if browser and writing and kind != (requested or "IssueQuery"):
                 raise InvalidProjectQuery
@@ -324,10 +428,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             remove(db, row)
             return WriteResponse(302, location=target.encode())
 
-        roles = None
-        if share:
-            roles = {str(_id(r["id"])): _text(r["name"], required=True) for r in
-                     _rows(db, "SELECT id,name FROM roles WHERE builtin=0 ORDER BY position,id", ())}
+        roles = _roles(db, share)
         if row:
             original, (controls, fields) = _draft(db, access, pid, row, time, schedule, browser, search)
             if not writing:
@@ -356,29 +457,13 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         if not writing:
             return _form(base, row, revision, params, roles, controls, None, time, schedule, session)
 
-        name = params.get("query[name]", "").strip()
-        description = params.get("query[description]", "")
-        visibility = params.get("query[visibility]", "0")
-        chosen = params.get(ROLE_FIELD, [])
-        _validate_text(params.get("query[name]", ""))
-        _validate_text(description)
-        if visibility not in ("0", "1", "2"):
-            raise InvalidProjectQuery
-        if roles is None and (visibility != "0" or chosen):
-            raise ProjectUnavailable
-        if chosen and any(key not in roles for key in chosen):
-            raise InvalidProjectQuery
-        error = None
-        if not name or max(len(name), len(description)) > 255:
-            error = "Enter a name and limit each field to 255 characters."
-        elif visibility == "1" and not chosen:
-            error = "Select at least one role."
+        name, description, visibility, chosen, error = _metadata(params, roles)
         if error:
             return _form(base, row, revision, params, roles, controls, error, time, schedule, session)
         options = None
         if gantt and fields is not None:
             options = chart.serialize_display(row["options"] if row else None, params)
-        qid = save(db, access, pid, row, name, description, int(visibility), chosen, fields, kind, options=options)
+        qid = save(db, caller, pid, row, name, description, int(visibility), chosen, fields, kind, options=options)
         if fields is None:
             return WriteResponse(302, location=target.encode())
         try:

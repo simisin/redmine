@@ -794,6 +794,42 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser project query editor preserves Rails filters, display, roles and revisions' do
+    with_project_browser('QUERY_MODE' => 'edit', 'PROJECT_ADMIN_MODE' => 'read') do |user, project|
+      [ProjectQuery, ProjectAdminQuery].each do |kind|
+        admin = kind == ProjectAdminQuery
+        index = admin ? '/admin/projects' : '/projects'
+        fields = browser_fields("/queries/new?type=#{kind.name}", '/queries')
+        attrs = {'query[name]' => "Browser #{kind.name}", 'query[visibility]' => '1', 'query[role_ids][]' => ['1'],
+                 'id' => project.id.to_s, 'status' => '1', 'display_type' => 'list', 'group_by' => 'is_public',
+                 'sort' => 'name:desc', 'c[]' => %w[name identifier], 'created_on' => 'w'}
+        browse('/queries', fields.merge(attrs), :status => 302)
+        saved = kind.find_by!(:user => user, :name => attrs['query[name]'])
+        assert_equal kind, saved.class
+        assert saved.valid?, saved.errors.full_messages.join(', ')
+        assert_equal [1], saved.role_ids
+        assert_equal 'list', saved.display_type
+        assert_equal [:name, :identifier], saved.column_names
+        assert_equal [%w[name desc]], saved.sort_criteria
+        assert_equal 'w', saved.filters['created_on'][:operator]
+        assert_equal [project.id], saved.results_scope.map(&:id)
+        path = "/queries/#{saved.id}"
+        assert browse("#{index}?query_id=#{saved.id}").at_css("a[href='#{path}/edit']")
+        edit = browser_fields("#{path}/edit", path)
+        update = attrs.merge(edit).merge('query[visibility]' => '0', 'display_type' => admin ? 'list' : 'board')
+        browse(path, update, :status => 302)
+        assert_empty saved.reload.role_ids
+        assert_equal update['display_type'], saved.options[:display_type]
+        browse(path, update, :status => 409)
+        deletion = browser_fields("#{path}/edit", path, 'delete')
+        browse(path, deletion, :status => 302)
+        assert_not Query.exists?(saved.id)
+      ensure
+        saved.destroy! if saved && Query.exists?(saved.id)
+      end
+    end
+  end
+
   test 'direct browser weekly filters select recent projects and spent time' do
     with_project_browser('TIME_MODE' => 'read') do |user, project|
       recent = TimeEntry.generate!(:project => project, :user => user, :spent_on => user.today - 10)

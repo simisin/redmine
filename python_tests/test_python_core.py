@@ -23950,6 +23950,154 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    async def test_project_query_editor_owner_permissions_and_revision(self):
+        password, _ = self._browser_project_login()
+        origin = {"Origin": "https://redmine.example"}
+        new = "/queries/new?type=ProjectQuery"
+        async with self._browser(browser_project_mode="read", browser_query_mode="edit") as client:
+            self.assertEqual(302, (await client.get(new)).status_code)
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(new)).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :save_queries\n' WHERE id=9;")
+            self.assertIn("Save query", (await client.get("/projects")).text)
+            self.assertEqual(404, (await client.get("/projects/1" + new)).status_code)
+            self.assertEqual(404, (await client.get("/queries/new?type=ProjectAdminQuery")).status_code)
+            self.assertEqual(403, (await client.get("/queries/30/edit")).status_code)
+            self.assertEqual(403, (await client.get("/queries/31/edit")).status_code)
+            self.assertEqual(404, (await client.get("/queries/1/edit")).status_code)
+            page = await client.get(new + "&status=1&name=~hil&cf_55=West")
+            self.assertIn('value="~hil"', page.text)
+            self.assertNotIn('name="query[visibility]"', page.text)
+            fields = self._query_form_fields(page)
+            self.assertEqual("ProjectQuery", fields["type"])
+            attrs = {"query[name]": "Recent <projects>", "name": "~hil", "status": "1", "cf_55": "West",
+                     "group_by": "is_public", "display_type": "list", "sort": "name:desc", "c[]": ["name", "cf_55"]}
+
+            async def submit(data):
+                return await client.post("/queries", data=fields | attrs | data, headers=origin)
+
+            changed = await client.post("/queries", data=fields | {"type": "IssueQuery"}, headers=origin)
+            self.assertEqual(403, changed.status_code)
+            for data, code in (({"authenticity_token": "invalid"}, 403),
+                               ({"query[visibility]": "2"}, 403), ({"query[name]": " "}, 422),
+                               ({"status": "9"}, 400), ({"display_type": "other"}, 400), ({"cf_56": "x"}, 400),
+                               ({"sort": "id:desc"}, 400), ({"group_by": "status"}, 400), ({"issue_id": "1"}, 400)):
+                self.assertEqual(code, (await submit(data)).status_code, data)
+            response = await submit({})
+            self.assertEqual(302, response.status_code)
+            url = response.headers["location"]
+            self.assertTrue(url.startswith("/projects?query_id="))
+            listing = await client.get(url)
+            self.assertIn("Recent &lt;projects&gt;", listing.text)
+            self.assertIn("Child", listing.text)
+            self.assertNotIn("Cookbook", listing.text)
+            self.assertIn("Edit query", listing.text)
+            path = "/queries/" + url.split("=")[-1]
+            edit = await client.get(path + "/edit")
+            self.assertIn('value="West"', edit.text)
+            change = self._query_form_fields(edit)
+            self.assertNotIn("keep_definition", change)
+            data = change | attrs | {"display_type": "board", "query[name]": "Board"}
+            self.assertEqual(302, (await client.post(path, data=data, headers=origin)).status_code)
+            self.assertIn('class="board"', (await client.get(url)).text)
+            self.assertEqual(409, (await client.post(path, data=data, headers=origin)).status_code)
+            delete = self._query_form_fields(await client.get(path + "/edit"), delete=True)
+            wrong = delete | {"authenticity_token": change["authenticity_token"]}
+            self.assertEqual(403, (await client.post(path, data=wrong, headers=origin)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            self.assertEqual(403, (await client.post(path, data=delete, headers=origin)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :save_queries\n' WHERE id=9;")
+            self.assertEqual(302, (await client.post(path, data=delete, headers=origin)).status_code)
+            self.assertEqual(404, (await client.get(path + "/edit")).status_code)
+
+    async def test_project_query_editor_admin_boundaries_and_roles(self):
+        password, _ = self._browser_project_login(admin=True)
+        origin = {"Origin": "https://redmine.example"}
+        new = "/queries/new?type=ProjectAdminQuery"
+        async with self._browser(browser_project_mode="read", browser_project_admin_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(new)).status_code)
+            self.assertNotIn("Save query", (await client.get("/admin/projects")).text)
+        async with self._browser(browser_project_mode="read", browser_project_admin_mode="read",
+                                 browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/admin/projects?status=9")
+            self.assertIn("type=ProjectAdminQuery", page.text)
+            fields = self._query_form_fields(await client.get(new))
+            data = fields | {"query[name]": "Archived", "status": "9", "sort": "name", "display_type": "list",
+                             "group_by": "", "query[visibility]": "1", "query[role_ids][]": ["9"]}
+            for invalid, code in (({"type": "ProjectQuery"}, 403), ({"display_type": "board"}, 400),
+                                  ({"query[role_ids][]": "999"}, 400), ({"query[role_ids][]": ""}, 422)):
+                result = await client.post("/queries", data=data | invalid, headers=origin)
+                self.assertEqual(code, result.status_code, invalid)
+            response = await client.post("/queries", data=data, headers=origin)
+            self.assertEqual(302, response.status_code)
+            url = response.headers["location"]
+            self.assertTrue(url.startswith("/admin/projects?query_id="))
+            self.assertIn("Archive", (await client.get(url)).text)
+            self.assertEqual(404, (await client.get(url.removeprefix("/admin"))).status_code)
+            qid = int(url.split("=")[1])
+            path = f"/queries/{qid}"
+            edit = self._query_form_fields(await client.get(path + "/edit"))
+            self.db.executescript(f"DELETE FROM queries_roles WHERE query_id={qid};")
+            self.assertEqual(409, (await client.post(path, data=data | edit, headers=origin)).status_code)
+            edit = self._query_form_fields(await client.get(path + "/edit"))
+            self.assertEqual(302, (await client.post(path, data=data | edit, headers=origin)).status_code)
+            delete = self._query_form_fields(await client.get(path + "/edit"), delete=True)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21;")
+            self.assertEqual(403, (await client.post(path, data=delete, headers=origin)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(302, (await client.post(path, data=delete, headers=origin)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM queries_roles WHERE query_id=?", (qid,)).fetchone())
+
+    async def test_project_query_editor_keeps_inherited_display_and_columns(self):
+        password, _ = self._browser_project_login(admin=True)
+        self.db.executescript("""
+            INSERT INTO settings VALUES('project_list_display_type','list'),
+                ('project_list_defaults','---\n:column_names:\n- :name\n- :identifier\n');
+        """)
+        async with self._browser(browser_project_mode="read", browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/queries/31/edit")
+            self.assertIn('name="default_columns" value="1" checked', page.text)
+            self.assertIn('<option value="" selected>Site default</option>', page.text)
+            data = self._query_form_fields(page) | {
+                "query[name]": "Inherited", "group_by": "", "sort": "", "status": "", "display_type": "",
+                "default_columns": "1", "c[]": ["name", "identifier"],
+            }
+            result = await client.post("/queries/31", data=data, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(302, result.status_code)
+            url = result.headers["location"]
+            self.assertIn('class="directory"', (await client.get(url)).text)
+            self.db.executescript("""
+                UPDATE settings SET value='board' WHERE name='project_list_display_type';
+                UPDATE settings SET value='---\n:column_names:\n- :name\n- :status\n' WHERE name='project_list_defaults';
+            """)
+            updated = await client.get(url)
+            self.assertIn('class="board"', updated.text)
+            self.assertIn('name="c[]" value="status" checked', updated.text)
+            self.assertNotIn('name="c[]" value="identifier" checked', updated.text)
+
+    async def test_project_query_editor_preserves_advanced_definitions(self):
+        password, _ = self._browser_project_login(admin=True)
+        path = "/queries/30"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read", browser_query_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path + "/edit")
+            self.assertIn('value="bookmarks"', page.text)
+            for column, value in (("options", "---\n:custom: true\n"), ("column_names", "---\n- :cf_999\n"),
+                                  ("column_names", "---\n- :all_inline\n")):
+                with self.db:
+                    self.db.execute("UPDATE queries SET options=NULL WHERE id=30")
+                    self.db.execute(f"UPDATE queries SET {column}=? WHERE id=30", (value,))
+                edit = self._query_form_fields(await client.get(path + "/edit"))
+                self.assertEqual("1", edit["keep_definition"])
+                attrs = edit | {"query[name]": "Keep settings"}
+                self.assertEqual(409, (await client.post(path, data=attrs | {"status": "1"}, headers=origin)).status_code)
+                self.assertEqual(302, (await client.post(path, data=attrs, headers=origin)).status_code)
+                self.assertEqual(value, self.db.execute(f"SELECT {column} FROM queries WHERE id=30").fetchone()[0])
+
     async def test_weekly_project_filters_apply_live_permissions_and_locale(self):
         oauth, _ = self._directory_credentials()
         self.db.executescript("""

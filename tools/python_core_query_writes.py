@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Permissions, literal Rails serialization and transactional issue and time query changes."""
+"""Permissions, literal Rails serialization and transactional saved query changes."""
 
 import hashlib
 import json
@@ -40,21 +40,29 @@ def rights(db, access, pid, row=None, *, time=False):
     return manage, manage
 
 
-def current(db, access, raw_id, *, issues, times):
+def stored_query(db, raw_id):
     row = db.execute("SELECT * FROM queries WHERE id=?", (identifier(raw_id),)).fetchone()
-    if row and not {"IssueQuery": issues, "TimeEntryQuery": times}.get(row["type"]):
-        raise ProjectNotFound
     if not row:
+        raise ProjectNotFound
+    return row
+
+
+def current(db, access, row, *, issues, times):
+    if not {"IssueQuery": issues, "TimeEntryQuery": times}.get(row["type"]):
         raise ProjectNotFound
     allowed, share = rights(db, access, row["project_id"], row, time=row["type"] == "TimeEntryQuery")
     if not allowed:
         raise ProjectUnavailable
+    return (*query_revision(db, row), share)
+
+
+def query_revision(db, row):
     roles = [str(role[0]) for role in _rows(
         db, "SELECT role_id FROM queries_roles WHERE query_id=? ORDER BY role_id", (row["id"],)
     )]
     # Queries have no lock_version. Compare the complete stored record and membership on submit.
     revision = hashlib.sha256(json.dumps([dict(row), roles], sort_keys=True).encode()).hexdigest()
-    return row, roles, revision, share
+    return roles, revision
 
 
 def read_definition(db, access, row, *, schedule=None, browser=False, search=False):
@@ -176,13 +184,13 @@ def remove(db, row):
     db.execute("DELETE FROM queries WHERE id=? AND type=?", (qid, row["type"]))
 
 
-def save(db, access, pid, row, name, description, visibility, role_ids, fields, kind, *, options=None):
+def save(db, caller, pid, row, name, description, visibility, role_ids, fields, kind, *, options=None):
     if row is None:
         qid = db.execute("""
             INSERT INTO queries(type,project_id,user_id,name,description,visibility,filters,sort_criteria,
                                 column_names,group_by,options)
             VALUES(?,?,?,?,?,?,?,?,?,?,?)
-        """, (kind, pid, access.uid, name, description, visibility, *fields, options)).lastrowid
+        """, (kind, pid, caller.uid, name, description, visibility, *fields, options)).lastrowid
     else:
         qid = row["id"]
         db.execute("UPDATE queries SET name=?,description=?,visibility=? WHERE id=?",
