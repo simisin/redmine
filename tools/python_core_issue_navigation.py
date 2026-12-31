@@ -126,7 +126,7 @@ class IssueNavigation:
             return "", None
         try:
             params = _parameters(entry.query, extra=LIST_EXTRA, dynamic=ISSUE_FILTER,
-                                 search=session.search, array_options=LIST_OPTIONS)
+                                 search=session.search, array_options=LIST_OPTIONS | {"project_id"})
             params.pop("without_default", None)
             project = str(entry.project) if entry.project else None
             _, query, selected = list_query({"key": project}, params, dashboard=True, profiles=session.user_directory)

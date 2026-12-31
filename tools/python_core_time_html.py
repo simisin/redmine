@@ -147,7 +147,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
         parts.append(retained_filters(params, filters.keys() | {"c[]", "group_by"}))
         parts.append(_column_picker(available, selected, include_id=False))
         parts.append('<button type="submit">Apply</button>')
-        if "f[]" not in params and query_writes and rights(db, access, pid, time=True)[0]:
+        if (session or "f[]" not in params) and query_writes and rights(db, access, pid, time=True)[0]:
             action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
             parts.append(f'<button type="submit" formaction="{action}" name="type" value="TimeEntryQuery">Save query</button>')
         parts.append(f'<a href="{base}">Reset</a></form>')

@@ -28,7 +28,7 @@ def time_list(path, route, query, language, credential, *, host, session=None, *
     csv = route["suffix"] == ".csv"
     params = _parameters(query, fmt="csv" if csv else None, extra=DIRECT | {"offset", "group_by"},
                          dynamic=TIME_CUSTOM_FIELD,
-                         array_options={"page", "offset", "limit", "per_page", "sort", "group_by"})
+                         array_options={"project_id", "page", "offset", "limit", "per_page", "sort", "group_by"})
     arrays = take_arrays(params)
     custom.strip_empty(params)
     filename = params.pop("query_name", "").strip()

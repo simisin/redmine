@@ -11,7 +11,7 @@ from python_core_locale import label
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import CUSTOM_FIELD, custom_expression, query_scope, saved_filters, saved_sort
-from python_core_query_writes import directory_definition
+from python_core_query_writes import literal_definition
 from python_core_text import text_expression
 from python_core_user_export import BASE, MAX_COLUMNS, _columns
 from python_core_user_query import FILTERS, _short, user_query
@@ -144,7 +144,7 @@ class Editor:
             # Reuse the actual predicate builder so editor and result validation stay aligned.
             user_query(self.db, self.caller, {"sort": sort}, self.language, explicit=filters)
             defaults = "default_columns" in params or columns == self.defaults
-            fields = directory_definition(filters, sort, None if defaults else columns)
+            fields = literal_definition(filters, sort, None if defaults else columns)
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
         return self._controls(params, columns), fields, None

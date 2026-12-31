@@ -172,7 +172,7 @@ def definition(params, selected, *, use_defaults, schedule=None, projects, dynam
     return text, sort, columns, params.get("group_by") or None
 
 
-def directory_definition(filters, sort, columns, group=None):
+def literal_definition(filters, sort, columns, group=None, *, time=False):
     # Only validated keys and sort columns reach this writer. Quote every filter value.
     text = "---\n" if filters else "--- {}\n"
     for key, (op, values) in filters.items():
@@ -185,7 +185,7 @@ def directory_definition(filters, sort, columns, group=None):
             key, _, direction = term.partition(":")
             order += f"- - {key}\n  - {direction or 'asc'}\n"
     names = "---\n" + "".join(f"- :{key}\n" for key in columns) if columns else None
-    if saved_filters(text) != filters:
+    if saved_filters(text, time_entries=time) != filters:
         raise InvalidProjectQuery
     return text, order, _text(names), group or None
 

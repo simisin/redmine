@@ -12,7 +12,7 @@ from python_core_issue_list import _column_picker, _select
 from python_core_project_query import FIELDS, _columns, _condition, _fields, expression
 from python_core_projects import PROJECT_FIELD, InvalidProjectQuery, global_permission, project_order
 from python_core_queries import saved_filters, saved_sort
-from python_core_query_writes import directory_definition
+from python_core_query_writes import literal_definition
 from python_core_ranges import QueryDates
 
 TARGETS = {"ProjectQuery": ("projects", "Projects"), "ProjectAdminQuery": ("admin/projects", "Manage projects")}
@@ -130,7 +130,7 @@ class Editor:
             _condition(key, filters[key], args, self.dates, self.fields, set(), (), statuses)
         if len(args) > MAX_VALUES or sum(bool(PROJECT_FIELD.fullmatch(k)) for k in filters) > 16:
             raise InvalidProjectQuery
-        fields = directory_definition(filters, sort, columns, group)
+        fields = literal_definition(filters, sort, columns, group)
         controls = self._controls(params, available, selected, display, group)
         options = f"---\n:display_type: {display}\n" if display else "--- {}\n"
         return controls, fields, options

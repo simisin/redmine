@@ -4,6 +4,7 @@
 import json
 from html import escape
 
+import python_core_filter_arrays as arrays
 import python_core_project_filters as project_filters
 import python_core_time_filters as custom
 from python_core_date_controls import past_date_input
@@ -11,9 +12,10 @@ from python_core_issue_columns import _preferences
 from python_core_issue_list import _column_picker, _select
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import saved_filters, saved_sort
+from python_core_query_writes import literal_definition
 from python_core_ranges import QueryDates
 from python_core_time_columns import choices
-from python_core_time_entries import DEFAULT_SORT, DIRECT, GROUPS, SORTS, _condition, _expression, _order
+from python_core_time_entries import DEFAULT_SORT, DIRECT, GROUPS, SORTS, _apply_filters, _condition, _expression, _order
 from python_tracker_xml_route import _text
 
 ISSUE_LABELS = {
@@ -132,17 +134,7 @@ def _definition(params, filters, selected, defaults):
     return text, sort, columns, params.get("group_by") or None
 
 
-def options(db, access, pid, params, *, projects):
-    group = params.get("group_by", "")
-    if group not in GROUP_MENU or params.get("default_columns", "1") != "1":
-        raise InvalidProjectQuery
-    order = params.get("sort", DEFAULT_SORT)
-    _order(order, group, {})
-    fields = custom.available(db, access, pid, params)
-    filters = _filters(db, access, params, pid, fields)
-    if projects is not None:
-        filters.update(projects)
-    available, selected, _, defaults = choices(db, access, pid, params)
+def _controls(db, pid, params, fields, projects):
     controls = []
     for key, title in LABELS.items():
         if key == "project.status" and not custom.project_status_available(db, pid):
@@ -161,10 +153,35 @@ def options(db, access, pid, params, *, projects):
     if pid and projects is None:
         controls.append(_select("subproject_id", "Subprojects", {"": "Site default", "*": "Include", "!*": "Exclude"},
                                 params.get("subproject_id", "")))
+    return controls
+
+
+def options(db, access, pid, params, *, projects, explicit=None):
+    group = params.get("group_by", "")
+    if group not in GROUP_MENU or params.get("default_columns", "1") != "1":
+        raise InvalidProjectQuery
+    order = params.get("sort", DEFAULT_SORT)
+    _order(order, group, {})
+    available, selected, _, defaults = choices(db, access, pid, params)
+    if explicit is not None:
+        # The time reader consumes custom field predicates while validating them.
+        predicates = explicit.copy()
+        project_filters.extract(predicates, pid, explicit=True)
+        _apply_filters(db, predicates, pid, [], [], access, False, QueryDates(db, access.uid))
+        controls = [arrays.controls(params)]
+        columns = None if defaults or "default_columns" in params else selected
+        result = literal_definition(explicit, order, columns, group, time=True)
+    else:
+        fields = custom.available(db, access, pid, params)
+        filters = _filters(db, access, params, pid, fields)
+        if projects is not None:
+            filters.update(projects)
+        controls = _controls(db, pid, params, fields, projects)
+        result = _definition(params, filters, selected, defaults)
     controls.append(_select("sort", "Sort by", SORT if order in SORT else {**SORT, order: order}, order))
     controls.append(_select("group_by", "Group by", GROUP_MENU, group))
     checked = " checked" if "default_columns" in params else ""
     controls.append(f'<label class="watch"><input type="checkbox" name="default_columns" value="1"{checked}>'
                     'Reset columns to site defaults on save</label>')
     controls.append(_column_picker(available, selected, include_id=False))
-    return "".join(controls), _definition(params, filters, selected, defaults)
+    return "".join(controls), result
