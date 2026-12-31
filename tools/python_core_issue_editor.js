@@ -191,7 +191,7 @@
     }
   }
 
-  async function refresh(control) {
+  async function refresh(control, watcherPage) {
     if (busy) return;
     busy = true;
     const query = new URLSearchParams();
@@ -205,6 +205,15 @@
           break;
         }
         if (selection[name]) query.set(name, selection[name]);
+      }
+    }
+    if (creating) {
+      const added = controls.filter(c => c.name === "issue[watcher_user_ids][]" && c.checked && changed(c));
+      if (added.length) query.set("watcher_ids", added.map(c => c.value).join(","));
+      if (watcherPage) {
+        const search = form.querySelector("#watcher-search");
+        query.set("watcher_q", search.value);
+        query.set("watcher_page", changed(search) ? "1" : watcherPage);
       }
     }
     message.classList.remove("error");
@@ -226,7 +235,7 @@
       bind(next, baseline);
       message.textContent = "Fields updated. Changes are unsaved.";
     } catch (error) {
-      if (control) control.value = initial.get(control);
+      if (control && !watcherPage) control.value = initial.get(control);
       message.classList.add("error");
       message.textContent = error.message;
     } finally {
@@ -270,6 +279,18 @@
     for (const name of selectors) {
       const control = form.elements["issue[" + name + "]"];
       control?.addEventListener("change", () => refresh(control));
+    }
+    const search = form.querySelector("#watcher-search");
+    if (search) {
+      search.addEventListener("keydown", event => {
+        if (event.key === "Enter" && !event.isComposing) {
+          event.preventDefault();
+          refresh(search, "1");
+        }
+      });
+      form.querySelectorAll("[data-watcher-page]").forEach(button => {
+        button.addEventListener("click", () => refresh(search, button.dataset.watcherPage));
+      });
     }
     form.querySelector("[data-reset]")?.addEventListener("click", () => refresh(null));
     form.querySelectorAll("[data-preview]").forEach(button => {
