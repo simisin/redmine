@@ -24,6 +24,7 @@ PRIMARY_FIELD = r"cf_[1-9][0-9]{0,17}(?:\.(?:status|due_date|cf_[1-9][0-9]{0,17}
 ISSUE_FILTER = re.compile(
     PRIMARY_FIELD + r"|(?:project|author|assigned_to|fixed_version)\.cf_[1-9][0-9]{0,17}"
     r"|fixed_version\.(?:due_date|status)|fixed_version_id|project\.status"
+    r"|author\.(?:group|role)|member_of_group|assigned_to_role|spent_time"
 )
 ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "watcher_id", "is_private"}
 CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()

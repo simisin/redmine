@@ -6,14 +6,28 @@ import re
 import python_core_linked_fields as linked
 from python_core_projects import VERSION_SHARING
 from python_core_queries import custom_condition
-from python_core_ranges import range_condition
+from python_core_ranges import parse_hours, range_condition
 from python_core_users import principal_scope
 
-LABELS = {"fixed_version": "Target version", "author": "Author", "assigned_to": "Assignee", "project": "Project"}
+LABELS = {
+    "fixed_version": "Target version", "author": "Author", "assigned_to": "Assignee",
+    "project": "Project", "issue": "Issue",
+}
+MEMBERSHIPS = {
+    "author.group": ("author", "Group ID"),
+    "author.role": ("author", "Role ID"),
+    "member_of_group": ("assigned_to", "Group ID"),
+    "assigned_to_role": ("assigned_to", "Role ID"),
+}
 
 
-def fields(targets, pid, project_status):
+def fields(targets, pid, project_status, access):
     options = {"fixed_version_id": {"association": "fixed_version", "name": "ID", "field_format": "list"}}
+    for key, (owner, name) in MEMBERSHIPS.items():
+        options[key] = {"association": owner, "name": name, "field_format": "list"}
+    projects = access.show_hours & access.trackers.keys()
+    if projects and (pid is None or pid in projects):
+        options["spent_time"] = {"association": "issue", "name": "Spent hours", "field_format": "hour"}
     if project_status:
         options["project.status"] = {"association": "project", "name": "Status (1 active, 5 closed)",
                                      "field_format": "list"}
@@ -55,8 +69,62 @@ def _custom(field, model, owner, expression, args, today):
         WHERE f.id=? AND ({comparison}))"""
 
 
+def _membership(db, access, key, op, values, args):
+    assignee = MEMBERSHIPS[key][0] == "assigned_to"
+    owner = "i.assigned_to_id" if assignee else "i.author_id"
+    presence = assignee and op in ("*", "!*") and values == [""]
+    if not presence and (op not in ("=", "!") or not all(re.fullmatch("[1-9][0-9]{0,17}", v) for v in values)):
+        raise ValueError("Invalid membership filter")
+
+    visible, bindings = principal_scope(db, access.caller)
+    args.extend(bindings)
+    allowed = f"EXISTS (SELECT 1 FROM users u WHERE u.id={owner} AND ({visible}))"
+    if key in ("author.group", "member_of_group"):
+        # A group can also be the assignee itself.
+        source = f"""users u WHERE u.type='Group' AND ({visible}) AND
+            (u.id={owner} OR EXISTS (SELECT 1 FROM groups_users gu
+             WHERE gu.group_id=u.id AND gu.user_id={owner}))"""
+        args.extend(bindings)
+        column = "u.id"
+    else:
+        source = "members m"
+        if not presence:
+            source += " JOIN member_roles mr ON mr.member_id=m.id"
+        source += f" WHERE m.project_id=i.project_id AND m.user_id={owner}"
+        column = "mr.role_id"
+    if not presence:
+        source += " AND " + _selection(column, "=", values, args, numeric=True)
+    match = f"EXISTS (SELECT 1 FROM {source})"
+    if op.startswith("!"):
+        return f"({owner} IS NULL OR ({allowed} AND NOT {match}))"
+    return f"({allowed} AND {match})"
+
+
+def _spent_time(access, op, values, args, today):
+    # A missing grant must never be interpreted as zero hours.
+    projects = sorted(access.show_hours & access.trackers.keys())
+    args.extend(projects)
+    eligible = f"i.project_id IN ({','.join('?' for _ in projects)})"
+    scope, bindings = access.time_scope()
+    args.extend(bindings)
+    hours = f"""COALESCE((SELECT ROUND(CAST(SUM(t.hours) AS DECIMAL(30,3)), 2)
+        FROM time_entries t WHERE t.issue_id=i.id AND t.project_id=i.project_id AND {scope}), 0)"""
+    if op in ("*", "!*") and values == [""]:
+        comparison = hours + (" > 0" if op == "*" else " = 0")
+    elif op == "=" and len(values) == 1:
+        args.append(parse_hours(values[0]))
+        comparison = hours + " = ?"
+    else:
+        comparison = range_condition("hour", hours, op, values, args, today)
+    return f"({eligible} AND {comparison})"
+
+
 def predicate(db, access, key, field, value, args, today):
     op, values = linked.expression(field, value) if isinstance(value, str) else value
+    if key in MEMBERSHIPS:
+        return _membership(db, access, key, op, values, args)
+    if key == "spent_time":
+        return _spent_time(access, op, values, args, today)
     if key == "fixed_version_id":
         if op in ("*", "!*") and values == [""]:
             return "i.fixed_version_id IS NULL" if op == "!*" else "i.fixed_version_id IS NOT NULL"
