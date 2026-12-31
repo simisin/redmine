@@ -79,19 +79,38 @@ def api_parameters(query, allowed, extra, limit):
     return params, explicit
 
 
-def browser_parameters(query, pairs, options, *, columns=True):
+def browser_parameters(query, pairs, options, *, columns=True, editor=False):
     """Keep canonical Rails names on links without flattening individual operands."""
-    if query.count(b"&") >= 300 or re.search(rb"%(?![0-9a-fA-F]{2})", query):
+    if query.count(b"&") >= (600 if editor else 300) or re.search(rb"%(?![0-9a-fA-F]{2})", query):
         raise InvalidProjectQuery
     if any("\r" in value or "\n" in value for _, value in pairs):
         raise InvalidProjectQuery
+    metadata = {}
+    if editor:
+        for key, value in pairs:
+            if key == "query[role_ids][]":
+                roles = metadata.setdefault(key, [])
+                if value in roles:
+                    raise InvalidProjectQuery
+                if value:
+                    roles.append(value)
+            elif key in ("query[name]", "query[description]", "query[visibility]"):
+                if key in metadata:
+                    raise InvalidProjectQuery
+                metadata[key] = value
+        pairs = [(key, value) for key, value in pairs if key not in metadata]
     params, selected, explicit = _list_pairs(pairs, options | {"set_filter"}, None, columns, None)
     if explicit is None:
         raise InvalidProjectQuery
     params.pop("set_filter", None)
     if selected:
         params["c[]"] = selected
-    params["f[]"] = list(explicit) or [""]
+    return params | metadata | inputs(explicit)
+
+
+def inputs(explicit):
+    """Use the same input names for a new selection and a stored Rails query."""
+    params = {"f[]": list(explicit) or [""]}
     for field, (operator, values) in explicit.items():
         params[f"op[{field}]"] = operator
         if values != [""]:

@@ -9672,6 +9672,30 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     saved&.each(&:destroy!)
   end
 
+  test 'native browser saved arrays preserve Rails filter values and results' do
+    fields = Query.column_names
+    state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Array selection'"]
+    User.current = User.find(2)
+    [[IssueQuery, 'issue_id', %w[1 5]], [TimeEntryQuery, 'hours', %w[1 5]]].each do |model, field, bounds|
+      data = {'type' => model.name, 'query[name]' => 'Array selection', 'f[]' => [field],
+              "op[#{field}]" => '><', "v[#{field}][]" => bounds}
+      result = browser_form_changes([["/queries/new?type=#{model.name}&f[]=", '/queries', data]], state).first
+      assert_equal 302, result['status']
+      saved = model.instantiate(fields.zip(result.fetch('stored_state').first.fetch(0)).to_h)
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal [field], saved.filters.keys
+      assert_equal bounds, saved.values_for(field)
+      expected = model.new(:name => 'Reference', :filters => {})
+      expected.add_filter(field, '><', bounds)
+      assert expected.valid?, expected.errors.full_messages.join(', ')
+      rows = lambda {|query| (model == IssueQuery ? query.issues : query.results_scope).map(&:id).sort}
+      assert_not_empty rows.call(expected)
+      assert_equal rows.call(expected), rows.call(saved)
+    end
+  ensure
+    User.current = nil
+  end
+
   test 'native browser project filters write Rails query values for issues and time entries' do
     fields = Query.column_names
     state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Project selection'"]

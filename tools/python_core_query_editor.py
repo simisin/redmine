@@ -5,6 +5,7 @@ import re
 import secrets
 from html import escape
 
+import python_core_filter_arrays as arrays
 import python_core_gantt_query as chart
 import python_core_project_filters as project_filters
 import python_core_project_query_forms as project_forms
@@ -13,16 +14,18 @@ import python_core_time_filters as time_filters
 import python_core_time_queries as time_queries
 import python_core_user_query_forms as user_forms
 from python_catalog import WriteOperation
-from python_core_issue_columns import _selection, choices
+from python_core_issue_columns import _preferences, _selection, choices
 from python_core_issue_includes import _rows
 from python_core_issue_links import HISTORY
 from python_core_ranges import QueryDates
 from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
-from python_core_issues import GROUPS, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order
-from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
-from python_core_queries import QUERY_FIELD, saved_query
+from python_core_issues import (
+    GROUPS, _collection_scope, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order,
+)
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
+from python_core_queries import QUERY_FIELD, saved_filters, saved_query, saved_sort
 from python_core_query_writes import (
-    current, definition, query_revision, read_definition, remove, rights, save, stored_query,
+    current, definition, literal_definition, query_revision, read_definition, remove, rights, save, stored_query,
 )
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -86,7 +89,7 @@ def _validate_text(value):
         raise InvalidProjectQuery from error
 
 
-def _options(db, access, pid, params, *, schedule, browser, projects):
+def _options(db, access, pid, params, *, schedule, browser, projects, explicit=None):
     order = params.get("sort", "id:desc")
     if (order not in SORT and not (browser and valid_issue_order(order))
             or params.get("author_id", "me") != "me" or params.get("group_by", "") not in GROUPS_MENU
@@ -101,12 +104,13 @@ def _options(db, access, pid, params, *, schedule, browser, projects):
         raise InvalidProjectQuery
     trackers, available, selected, _ = choices(db, access, pid, params)
     controls = filter_controls(db, params, trackers, editor=True)
-    records = time_filters.available(db, access, pid, params, issue=True)
-    try:
-        dynamic = time_filters.form_filters(db, access, records, params, issue=True)
-    except (ValueError, OverflowError) as error:
-        raise InvalidProjectQuery from error
-    controls += time_filters.controls(records, params)
+    if explicit is None:
+        records = time_filters.available(db, access, pid, params, issue=True)
+        try:
+            dynamic = time_filters.form_filters(db, access, records, params, issue=True)
+        except (ValueError, OverflowError) as error:
+            raise InvalidProjectQuery from error
+        controls += time_filters.controls(records, params)
     if schedule:
         controls += chart.schedule_controls(params)
     if schedule == "gantt":
@@ -120,12 +124,52 @@ def _options(db, access, pid, params, *, schedule, browser, projects):
                  'Reset columns to site defaults on save</label>')
     # Rails stores the default order as nil so future site changes still apply.
     defaults = _selection(db, pid, {}, available)
-    fields = definition(params, selected, use_defaults=list(selected) == list(defaults), schedule=schedule,
-                        projects=projects or {}, dynamic=dynamic, dates=QueryDates(db, access.uid))
+    use_defaults = list(selected) == list(defaults)
+    if explicit is None:
+        fields = definition(params, selected, use_defaults=use_defaults, schedule=schedule,
+                            projects=projects or {}, dynamic=dynamic, dates=QueryDates(db, access.uid))
+    else:
+        if schedule:
+            bounds = chart.schedule_filters(params)
+            if bounds.keys() & explicit.keys():
+                raise InvalidProjectQuery
+            explicit.update(bounds)
+        # Validate the same operators, values and current field grants as the list.
+        _collection_scope(db, access, {}, pid, {}, {}, [], [], issue_ids=(), session=None,
+                          search=None, language=b"", explicit=explicit.copy())
+        columns = None if use_defaults or "default_columns" in params else selected or ["id"]
+        fields = literal_definition(explicit, order, columns, params.get("group_by"))
     return controls + _column_picker(available, selected), fields
 
 
-def _definition(db, access, pid, params, time, schedule, browser):
+def _array_definition(db, access, pid, params, time, schedule, search):
+    explicit = arrays.conditions(params)
+    if not search and "any_searchable" in explicit:
+        raise InvalidProjectQuery
+    if "is_private" in explicit and not any(global_permission(db, access.caller, permission)
+                                           for permission in ("set_issues_private", "set_own_issues_private")):
+        raise InvalidProjectQuery
+    for _, values in explicit.values():
+        for value in values:
+            _validate_text(value)
+    try:
+        # Never expose or persist a project ID the ordinary picker would reject.
+        scope = {}
+        project_filters.restore(explicit.copy(), scope, pid)
+        if scope:
+            project_filters.editor(db, access, pid, scope, time)
+        if time:
+            return time_queries.options(db, access, pid, params, projects=None, explicit=explicit)
+        return _options(db, access, pid, params, schedule=schedule, browser=True, projects=None, explicit=explicit)
+    except (ValueError, OverflowError) as error:
+        raise InvalidProjectQuery from error
+
+
+def _definition(db, access, pid, params, time, schedule, browser, search):
+    if "f[]" in params:
+        if not browser:
+            raise InvalidProjectQuery
+        return _array_definition(db, access, pid, params, time, schedule, search)
     scope, projects = project_filters.editor(db, access, pid, params, time) if browser else ("", None)
     if time:
         controls, fields = time_queries.options(db, access, pid, params, projects=projects)
@@ -140,8 +184,29 @@ def _draft(db, access, pid, row, time, schedule, browser, search):
     )
     if params is not None:
         try:
-            return params, _definition(db, access, pid, params, time, schedule, browser)
-        except InvalidProjectQuery:
+            controls, fields = _definition(db, access, pid, params, time, schedule, browser, search)
+            if not browser or (saved_filters(fields[0], time_entries=time)
+                               == saved_filters(row["filters"], time_entries=time)):
+                return params, (controls, fields)
+        except (InvalidProjectQuery, ValueError):
+            pass
+    if browser:
+        # Use individual inputs when scalar fields cannot reproduce the selection.
+        try:
+            if time and row["options"] and row["options"].strip() != "--- {}":
+                raise InvalidProjectQuery
+            columns = _preferences(row["column_names"])
+            if "all_inline" in columns or len(columns) != len(set(columns)):
+                raise InvalidProjectQuery
+            params = arrays.inputs(saved_filters(row["filters"], time_entries=time))
+            if columns:
+                params["c[]"] = columns
+            params["sort"] = saved_sort(row["sort_criteria"], time_queries.DEFAULT_SORT if time else "id:desc")
+            params["group_by"] = row["group_by"] or ""
+            if schedule == "gantt":
+                params.update(chart.saved_display(row["options"], editing=True))
+            return params, _definition(db, access, pid, params, time, schedule, browser, search)
+        except (InvalidProjectQuery, ValueError):
             pass
     return None, (None, None)
 
@@ -323,8 +388,18 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
     if browser and session.user_directory:
         directory_fields.update(user_forms.INPUTS)
     directory_fields -= extra | FILTERS
-    params = _parameters(body if writing else query, form=writing, extra=extra | directory_fields, dynamic=QUERY_FIELD)
+    array_options = None
+    if browser:
+        array_options = {"type", "sort", "group_by", "gantt", "calendar", *GANTT_FIELDS}
+        if writing:
+            array_options.update({"revision", "authenticity_token", "default_columns"})
+        else:
+            array_options.update({"page", "per_page", "limit", *chart.OPTIONS})
+    params = _parameters(body if writing else query, form=writing, extra=extra | directory_fields,
+                         dynamic=QUERY_FIELD, array_options=array_options)
     directory_kind = params.get("type") if params.get("type") in DIRECTORIES else None
+    if directory_kind and "f[]" in params:
+        raise InvalidProjectQuery
     if not directory_kind and params.keys() & directory_fields:
         raise InvalidProjectQuery
     schedules = params.keys() & {"gantt", "calendar"}
@@ -432,6 +507,8 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
                 raw = params.pop("subproject_id")
                 if raw:
                     project_filters.restore({"subproject_id": project_filters.direct(pid, raw)}, params, pid)
+        if "f[]" in params:
+            filters = filters | {"group_by", *arrays.array_keys(params)}
         if not writing and params.keys() - (filters | {"sort", "c[]", "per_page", "limit", "page"}):
             raise InvalidProjectQuery
         if writing and params.keys() & (FILTERS if time else time_queries.DIRECT - issue_filters - custom):
@@ -460,15 +537,32 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
                 return WriteResponse(409)
         else:
             required = {"sort"} if time else {"status_id", "sort"}
+            if row and "f[]" in original:
+                required = {"sort", "f[]"}
+                # The array form edits values. Lost controls must not weaken exclusions.
+                before = arrays.conditions(original)
+                submitted = arrays.conditions(params)
+                if submitted is None or submitted.keys() != before.keys():
+                    raise InvalidProjectQuery
+                for key, (operator, values) in before.items():
+                    new_operator, new_values = submitted[key]
+                    if operator != new_operator or len(values) != len(new_values):
+                        raise InvalidProjectQuery
+            elif row and "f[]" in params:
+                # A client may resubmit a structured selection that also fits the scalar form.
+                existing = saved_filters(row["filters"], time_entries=time)
+                if set(arrays.conditions(params)) != existing.keys():
+                    raise InvalidProjectQuery
+                required = {"sort"}
             if gantt:
                 required.update(chart.DISPLAY)
-            if row and "project_scope" in original:
+            if row and "f[]" not in params and "project_scope" in original:
                 required.add("project_scope")
-            if row and "search_field" in original:
+            if row and "f[]" not in params and "search_field" in original:
                 required.update(search_filters.FIELDS | {"q"})
             if "keep_definition" in params or (row and not required <= params.keys()):
                 raise InvalidProjectQuery
-            controls, fields = _definition(db, access, pid, params, time, schedule, browser)
+            controls, fields = _definition(db, access, pid, params, time, schedule, browser, search)
         if not writing:
             return _form(base, row, revision, params, roles, controls, None, time, schedule, session)
 

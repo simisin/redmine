@@ -5043,6 +5043,167 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 fields[key] = form.split(marker)[1].split('"')[0]
         return fields
 
+    async def test_saved_arrays_preserve_literal_text_roles_and_revisions(self):
+        password, _ = self._browser_query_login()
+        literal = 'A|B <value> "quoted"'
+        with self.db:
+            self.db.execute("UPDATE issues SET subject=? WHERE id=1", (literal,))
+        path = "/projects/1/queries"
+        origin = {"Origin": "https://redmine.example"}
+        fields = {"fields[]": ["issue_id", "subject"], "operators[issue_id]": "><", "values[issue_id][]": ["1", "5"],
+                  "operators[subject]": "~", "values[subject][]": "A|B", "query[column_names][]": ["subject", "status"],
+                  "sort": "id", "group_by": "tracker"}
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            form = await client.get(path + "/new", params=fields)
+            self.assertEqual(200, form.status_code)
+            self.assertEqual(2, form.text.count('name="v[issue_id][]"'))
+            fields.update(self._query_form_fields(form))
+            fields.update({"query[name]": "Structured", "query[visibility]": "1", "query[role_ids][]": ["9"]})
+            bad = await client.post(path, headers=origin, data=fields | {"authenticity_token": "bad"})
+            self.assertEqual(403, bad.status_code)
+            invalid = await client.post(path, headers=origin, data=fields | {"query[name]": ""})
+            self.assertEqual(422, invalid.status_code)
+            self.assertIn('name="v[subject][]" value="A|B"', invalid.text)
+            created = await client.post(path, headers=origin, data=fields)
+            self.assertEqual(302, created.status_code)
+            url = created.headers["location"]
+            qid = url.split("=")[1]
+            member = "/queries/" + qid
+            row = self.db.execute("SELECT filters,column_names,group_by FROM queries WHERE id=?", (qid,)).fetchone()
+            self.assertIn('  - "A|B"', row[0])
+            self.assertEqual(("---\n- :subject\n- :status\n", "tracker"), row[1:])
+            self.assertEqual([(9,)], self.db.execute("SELECT role_id FROM queries_roles WHERE query_id=?", (qid,)).fetchall())
+            listing = await client.get(url)
+            self.assertIn('id="issue-1"', listing.text)
+            self.assertNotIn('id="issue-5"', listing.text)
+            edit = await client.get(member + "/edit")
+            self.assertNotIn("keep_definition", edit.text)
+            self.assertIn('name="v[subject][]" value="A|B"', edit.text)
+            data = self._query_form_fields(edit) | {"query[name]": "Changed", "sort": "id",
+                    "f[]": ["issue_id", "subject"], "op[issue_id]": "><", "v[issue_id][]": ["1", "5"],
+                    "op[subject]": "~", "v[subject][]": "Visible", "query[visibility]": "0"}
+            partial = {k: v for k, v in data.items() if "subject" not in k} | {"f[]": "issue_id"}
+            self.assertEqual(400, (await client.post(member, headers=origin, data=partial)).status_code)
+            self.assertEqual(302, (await client.post(member, headers=origin, data=data)).status_code)
+            self.assertEqual(409, (await client.post(member, headers=origin, data=data)).status_code)
+            listing = await client.get(url)
+            self.assertIn('id="issue-5"', listing.text)
+            self.assertNotIn('id="issue-1"', listing.text)
+            deletion = self._query_form_fields(await client.get(member + "/edit"), delete=True)
+            self.assertEqual(302, (await client.post(member, headers=origin, data=deletion)).status_code)
+            self.assertIsNone(self.db.execute("SELECT id FROM queries WHERE id=?", (qid,)).fetchone())
+
+    async def test_saved_arrays_reject_lost_exclusions_and_revoked_fields(self):
+        password, _ = self._browser_query_login()
+        origin = {"Origin": "https://redmine.example"}
+        path = "/projects/1/queries"
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_filter,is_for_all)
+                VALUES(78,1,'IssueCustomField','Selection','list',1,0,1,1);
+            INSERT INTO custom_fields_trackers VALUES(78,1);
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            fields = {"f[]": ["tracker_id", "cf_78"], "op[tracker_id]": "!", "v[tracker_id][]": ["1", "2"],
+                      "op[cf_78]": "!", "v[cf_78][]": ["First|second", "Filtered"], "sort": "id"}
+            form = await client.get(path + "/new", params=fields)
+            data = self._query_form_fields(form) | fields | {"query[name]": "Exclusions"}
+            result = await client.post(path, headers=origin, data=data)
+            self.assertEqual(302, result.status_code)
+            qid = result.headers["location"].split("=")[1]
+            member = "/queries/" + qid
+            edit = await client.get(member + "/edit")
+            self.assertEqual(2, edit.text.count('name="v[cf_78][]"'))
+            data.update(self._query_form_fields(edit))
+            for change in ({"v[tracker_id][]": ["1"]}, {"op[tracker_id]": "="}, {"v[cf_78][]": ["Filtered"]}):
+                update = await client.post(member, headers=origin, data=data | change)
+                self.assertEqual(400, update.status_code)
+            self.db.executescript("UPDATE custom_fields SET is_filter=0 WHERE id=78;")
+            self.assertEqual(409, (await client.post(member, headers=origin, data=data)).status_code)
+            unavailable = await client.get(member + "/edit")
+            self.assertIn("keep_definition", unavailable.text)
+            self.assertNotIn("First|second", unavailable.text)
+            stored = self.db.execute("SELECT filters FROM queries WHERE id=?", (qid,)).fetchone()[0]
+            self.assertIn('  - "First|second"', stored)
+
+    async def test_saved_arrays_time_scope_grouping_and_replay(self):
+        password, _ = self._browser_query_login()
+        path = "/projects/1/queries"
+        origin = {"Origin": "https://redmine.example"}
+        fields = {"type": "TimeEntryQuery", "f[]": ["hours", "comments"], "op[hours]": "><",
+                  "v[hours][]": ["1", "2"], "op[comments]": "~", "v[comments][]": "verify",
+                  "group_by": "activity", "sort": "hours:desc", "c[]": ["hours", "comments"]}
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            form = await client.get(path + "/new", params=fields)
+            self.assertEqual(200, form.status_code)
+            data = fields | self._query_form_fields(form) | {"query[name]": "Hours"}
+            result = await client.post(path, headers=origin, data=data)
+            self.assertEqual(302, result.status_code)
+            url = result.headers["location"]
+            self.assertIn("Test &amp; verify", (await client.get(url)).text)
+            report = await client.get(url.replace("?", "/report.csv?criteria[]=project&"))
+            self.assertIn("Cookbook,1.12,1.12", report.text)
+            edit = await client.get("/queries/" + url.split("=")[1] + "/edit")
+            self.assertNotIn("keep_definition", edit.text)
+            self.assertIn('value="activity" selected', edit.text)
+            self.db.executescript("UPDATE time_entries SET user_id=6 WHERE id=1;")
+            self.assertNotIn("Test &amp; verify", (await client.get(url)).text)
+
+    async def test_saved_arrays_reject_incomplete_or_conflicting_inputs(self):
+        password, _ = self._browser_query_login()
+        origin = {"Origin": "https://redmine.example"}
+        path = "/projects/1/queries"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            params = {"f[]": "", "sort": "id", "query[name]": "Empty"}
+            form = await client.get(path + "/new?f[]=")
+            data = params | self._query_form_fields(form)
+            for invalid in ({"status_id": "open"}, {"q": "text"}, {"project_scope": "default"},
+                            {"f[]": "tracker_id", "op[tracker_id]": "=", "v[tracker_id][]": "1|2"},
+                            {"f[]": "subproject_id", "op[subproject_id]": "=", "v[subproject_id][]": "2"},
+                            {"f[]": "cf_999", "op[cf_999]": "~", "v[cf_999][]": "missing"},
+                            {"f[]": "any_searchable", "op[any_searchable]": "~", "v[any_searchable][]": "secret"},
+                            {"query[role_ids][]": ["9", "9"]}, {"keep_definition": "1"},
+                            {"f[]": "description", "op[description]": "~", "v[description][]": "bad\nvalue"}):
+                reply = await client.post(path, headers=origin, data=data | invalid)
+                self.assertEqual(400, reply.status_code, invalid)
+            result = await client.post(path, headers=origin, data=data)
+            self.assertEqual(302, result.status_code)
+            url = result.headers["location"]
+            qid = url.split("=")[1]
+            self.assertEqual(("--- {}\n",), self.db.execute("SELECT filters FROM queries WHERE id=?", (qid,)).fetchone())
+            self.assertIn('id="issue-5"', (await client.get(url)).text)
+            self.assertIn('name="f[]" value=""', (await client.get("/queries/" + qid + "/edit")).text)
+
+    async def test_saved_arrays_schedule_bounds_share_one_definition(self):
+        password, _ = self._browser_query_login()
+        origin = {"Origin": "https://redmine.example"}
+        path = "/projects/1/queries"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            for schedule in ("calendar", "gantt"):
+                fields = {schedule: "1", "f[]": "issue_id", "op[issue_id]": "><", "v[issue_id][]": ["1", "5"],
+                          "start_date_min": "2024-02-01", "sort": "id"}
+                if schedule == "gantt":
+                    fields.update(draw_progress_line="1", draw_selected_columns="1", draw_relations="0")
+                form = await client.get(path + "/new", params=fields)
+                self.assertEqual(200, form.status_code)
+                data = fields | self._query_form_fields(form) | {"query[name]": schedule}
+                result = await client.post(path, headers=origin, data=data)
+                self.assertEqual(302, result.status_code)
+                url = result.headers["location"]
+                self.assertIn("/issues/" + schedule, url)
+                self.assertIn("Paint &amp;", (await client.get(url + "&year=2024&month=2")).text)
+                edit = await client.get("/queries/" + url.split("=")[1] + "/edit?" + schedule + "=1")
+                self.assertIn('name="v[start_date][]" value="2024-02-01"', edit.text)
+                if schedule == "gantt":
+                    self.assertIn('value="1" selected>Show', edit.text)
+                conflict = fields | {"f[]": "start_date", "op[start_date]": "t"}
+                del conflict["v[issue_id][]"]
+                self.assertEqual(400, (await client.get(path + "/new", params=conflict)).status_code)
+
     async def test_browser_filter_arrays_follow_issues_between_views_and_recheck_access(self):
         password, _ = self._browser_query_login()
         self.db.executescript("""
@@ -5058,7 +5219,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, listing.status_code)
             self.assertIn('id="issue-1"', listing.text)
             self.assertEqual(2, listing.text.count('name="v[issue_id][]"'))
-            self.assertNotIn("Save query", listing.text)
+            self.assertIn("Save query", listing.text)
             following = html.unescape(listing.text.split('rel="next" href="')[1].split('"')[0])
             self.assertIn("v%5Bissue_id%5D%5B%5D=1", following)
             self.assertIn('id="issue-5"', (await client.get(following)).text)
@@ -5073,7 +5234,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 if suffix:
                     self.assertIn("Visible child", result.text)
                     self.assertEqual(2, result.text.count('name="v[issue_id][]"'))
-                    self.assertNotIn("Save query", result.text)
+                    self.assertIn("Save query", result.text)
             for fmt in (".pdf", ".csv"):
                 result = await client.get(base + fmt + query + options)
                 self.assertEqual(200, result.status_code)
@@ -5096,7 +5257,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             listing = await client.get(base + query + "&per_page=1&sort=hours:desc&c[]=comments&group_by=activity")
             self.assertEqual(200, listing.status_code)
             self.assertEqual(2, listing.text.count('name="v[hours][]"'))
-            self.assertNotIn("Save query", listing.text)
+            self.assertIn("Save query", listing.text)
             following = html.unescape(listing.text.split('rel="next" href="')[1].split('"')[0])
             page = await client.get(following)
             self.assertEqual(200, page.status_code)

@@ -218,7 +218,7 @@ def _grid(current, today, days, off, events):
     return "".join(parts) + "</tbody></table>"
 
 
-def _controls(db, access, pid, base, current, params, ranges, query, queries_enabled, query_writes):
+def _controls(db, access, pid, base, current, params, ranges, query, queries_enabled, query_writes, session):
     target = base + "/calendar"
     selection = params | ranges
     window = {"year": current.year, "month": current.month}
@@ -233,7 +233,7 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
             scope = query["project_id"]
             if rights(db, access, scope, query)[0] and schedule_allowed(db, access, scope, "calendar"):
                 parts.append(f'<a href="/queries/{query["id"]}/edit?calendar=1">Edit query</a>')
-        elif "f[]" not in params and not bulk_selection(params) and rights(db, access, pid)[0]:
+        elif (session or "f[]" not in params) and not bulk_selection(params) and rights(db, access, pid)[0]:
             new = f"/projects/{pid}/queries/new" if pid else "/queries/new"
             save = f'<button type="submit" name="calendar" value="1" formaction="{new}">Save query</button>'
     parts.append("</header>")
@@ -288,7 +288,7 @@ def _render(db, access, pid, settings, clauses, args, language, scope, owners, *
         title += " · " + _text(name, required=True)
     parts = [_start(title, STYLE + (MENU_STYLE if menus else "")), session.workspace_nav() if session else "",
              f'<header><h1>{escape(title)}</h1>',
-             _controls(db, access, pid, base, current, params, ranges, query, queries_enabled, query_writes)]
+             _controls(db, access, pid, base, current, params, ranges, query, queries_enabled, query_writes, session)]
     policy = FORM_POLICY
     if not events:
         parts.append("<p>No issues or milestones in these weeks.</p>")
@@ -311,7 +311,7 @@ def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, c
                   query_writes=False, roadmap_enabled=False, actions_enabled=True, session=None):
     extra = ("year", "month", "calendar", *RANGE_INPUTS)
     params = _parameters(query, dynamic=ISSUE_FILTER, extra=extra + ("author_id",) if session else extra, search=session and session.search,
-                         array_options=set(extra))
+                         array_options={"project_id", *extra})
     if params.pop("calendar", "1") != "1" or params.pop("set_filter", "1") != "1":
         raise InvalidProjectQuery
     if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:

@@ -713,6 +713,59 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser saved arrays round trip through Rails issue queries' do
+    with_issue_browser('ISSUE_MODE' => 'read+schedule', 'QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user, :subject => 'A|B milestone')
+      other = Issue.generate!(:project => project, :tracker_id => 1, :author => user, :subject => 'Other milestone')
+      target = "/projects/#{project.id}/queries"
+      fields = browser_fields("#{target}/new?f[]=", target)
+      attrs = {'query[name]' => 'Saved issue range', 'sort' => 'id', 'f[]' => %w[issue_id subject],
+               'op[issue_id]' => '><', 'v[issue_id][]' => [issue.id.to_s, other.id.to_s],
+               'op[subject]' => '~', 'v[subject][]' => ['A|B'], 'c[]' => %w[subject priority]}
+      browse(target, fields.merge(attrs), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'Saved issue range')
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal ['A|B'], saved.values_for('subject')
+      assert_equal [issue.id], saved.issues.map(&:id)
+      member = "/queries/#{saved.id}"
+      edit = browser_fields("#{member}/edit", member)
+      browse(member, edit.merge(attrs).merge('v[subject][]' => ['Other']), :status => 302)
+      assert_equal [other.id], saved.reload.issues.map(&:id)
+      assert_equal ["issue-#{other.id}"], browse("#{base}?query_id=#{saved.id}").css('tr.ticket').pluck('id')
+      browse(member, edit.merge(attrs), :status => 409)
+    ensure
+      User.current = nil
+      saved&.destroy!
+    end
+  end
+
+  test 'direct browser saved arrays retain Rails time grouping and hours' do
+    with_time_browser do |user, project|
+      @browser_queries = true
+      @browser_time = 'read'
+      User.current = user
+      issue = Issue.generate!(:project => project, :tracker_id => 1)
+      entry = TimeEntry.generate!(:issue => issue, :user => user, :hours => 1.25)
+      TimeEntry.generate!(:issue => issue, :user => user, :hours => 3.5)
+      target = "/projects/#{project.id}/queries"
+      fields = browser_fields("#{target}/new?type=TimeEntryQuery&f[]=", target)
+      attrs = {'query[name]' => 'Saved hour range', 'fields[]' => ['hours'], 'operators[hours]' => '><',
+               'values[hours][]' => %w[1 2], 'group_by' => 'activity', 'sort' => 'hours:desc'}
+      browse(target, fields.merge(attrs), :status => 302)
+      saved = TimeEntryQuery.find_by!(:project => project, :name => 'Saved hour range')
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal %w[1 2], saved.values_for('hours')
+      assert_equal 'activity', saved.group_by
+      assert_equal [entry.id], saved.results_scope.map(&:id)
+      report = browse("/projects/#{project.id}/time_entries/report.csv?criteria[]=project&query_id=#{saved.id}", nil, :raw => true)
+      assert_includes report, ',1.25,1.25'
+    ensure
+      User.current = nil
+      saved&.destroy!
+    end
+  end
+
   test 'direct browser filter arrays match Rails issues and charts' do
     with_issue_browser('ISSUE_MODE' => 'read+schedule') do |user, project, base|
       User.current = user

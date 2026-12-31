@@ -293,7 +293,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                 suffix = f"?project_id={pid}" if pid else ""
                 parts.append(f'<a href="/issues/imports/new{suffix}">Import CSV</a>')
     save_action = None
-    if queries_enabled and query_writes and not report_filters and "f[]" not in params:
+    if queries_enabled and query_writes and not report_filters and (session or "f[]" not in params):
         if "query_id" in params:
             row = db.execute("SELECT project_id,user_id,visibility FROM queries WHERE id=?",
                              (params["query_id"],)).fetchone()
@@ -337,12 +337,12 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=
     except ValueError as error:
         raise InvalidProjectQuery from error
     if array_options is not None and any(k in ("f[]", "fields[]") for k, _ in pairs):
-        options = array_options | {"project_id"}
+        options = array_options.copy()
         if fmt in ("csv", "pdf"):
             options.add("query_name")
         if fmt == "csv":
             options.update(("encoding", "field_separator"))
-        selection = arrays.browser_parameters(query, pairs, options)
+        selection = arrays.browser_parameters(query, pairs, options, editor=form)
         if not search or ("set_filter", "1") not in pairs:
             return selection
         try:
@@ -387,7 +387,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     delete_enabled=False, downloads=False, actions_enabled=True, session=None, navigation=None):
     fmt = route["format"]
     params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, dynamic=ISSUE_FILTER,
-                         search=session and session.search, array_options=LIST_OPTIONS)
+                         search=session and session.search, array_options=LIST_OPTIONS | {"project_id"})
     record_filters.strip_empty(params, issue=True)
     for name in (*REPORT_FILTERS, *ISSUE_DATES, "issue_id", "author_id"):
         if params.get(name) == "":
