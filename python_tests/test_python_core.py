@@ -3122,6 +3122,78 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((2,), self.db.execute(
                 "SELECT count(*) FROM python_webhook_deliveries WHERE event='issue.created'").fetchone())
 
+    def _draft_members(self):
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=permissions || '- :view_members\n' WHERE id=9")
+            self.db.executemany("INSERT INTO users(id,type,status,admin,firstname,lastname,login) "
+                                "VALUES(?,'User',1,0,'Staff',?,?)",
+                                [(n, f"Member{n}", f"member{n}") for n in range(100, 125)])
+            self.db.execute("UPDATE users SET type='Group', firstname='', lastname='100%_ <Group>' WHERE id=122")
+            self.db.execute("UPDATE users SET status=3 WHERE id=123")
+            self.db.executemany("INSERT INTO members(id,user_id,project_id) VALUES(?,?,1)",
+                                [(n, n) for n in range(100, 124)])
+            self.db.executemany("INSERT INTO member_roles(id,member_id,role_id) VALUES(?,?,8)",
+                                [(n, n) for n in range(100, 124)])
+
+    async def test_browser_editor_draft_watcher_search_and_copy(self):
+        password, _ = self._browser_editor_login(copy=True)
+        self._draft_members()
+        base = "/projects/1/issues"
+        path = base + "/1/copy"
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create") as client:
+            await self._sign_in(client, password)
+            first = await client.get(path + "?watcher_q=Staff+Member")
+            self.assertEqual(200, first.status_code)
+            self.assertEqual("private, no-store", first.headers["cache-control"])
+            self.assertIn('data-watcher-page="2"', first.text)
+            self.assertIn('name="issue[watcher_user_ids][]" value="23" checked', first.text)
+            self.assertNotIn("Staff Member121", first.text.split("<legend>Watchers</legend>")[1].split("</fieldset>")[0])
+            page = await client.get("/issues/new?project_id=1&copy_from=1&lock_version=3"
+                                    "&watcher_q=Staff&watcher_page=2&watcher_ids=100")
+            self.assertEqual(200, page.status_code)
+            panel = page.text.split("<legend>Watchers</legend>")[1].split("</fieldset>")[0]
+            self.assertIn("Page 2 · 2 matches", panel)
+            self.assertIn("Staff Member100", panel)
+            self.assertIn("Staff Member121", panel)
+            for uid in (119, 123, 124):
+                self.assertNotIn(f"Staff Member{uid}", panel)
+            group = await client.get(path + "?watcher_q=%25_")
+            panel = group.text.split("<legend>Watchers</legend>")[1].split("</fieldset>")[0]
+            self.assertIn("100%_ &lt;Group&gt;", panel)
+            self.assertNotIn("Staff Member100", panel)
+            self.assertEqual(409, (await client.get(path + "?watcher_q=Member&lock_version=2")).status_code)
+            data = {"copy_from": "1", "issue": {"subject": "Selected team", "watcher_user_ids": [100, 121, 122],
+                                                "lock_version": 3}}
+            saved = await client.post(base, json=data, headers=self._editor_headers(page))
+            self.assertEqual(201, saved.status_code)
+            self.assertEqual([(100,), (121,), (122,)], self.db.execute(
+                "SELECT user_id FROM watchers WHERE watchable_id=6 AND user_id<>21 ORDER BY user_id").fetchall())
+
+    async def test_browser_editor_draft_watcher_revalidation(self):
+        password, _ = self._browser_editor_login()
+        self._draft_members()
+        base = "/projects/1/issues"
+        path = base + "/new?"
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create") as client:
+            await self._sign_in(client, password)
+            for query in ("watcher_q=x&watcher_page=0", "watcher_page=2", "watcher_q=%00", "watcher_q=a&watcher_q=b",
+                          "watcher_q=" + "x" * 101, "watcher_ids=1,", "watcher_ids=" + "1," * 100 + "1"):
+                self.assertEqual(400, (await client.get(path + query)).status_code, query)
+            page = await client.get(path + "watcher_q=Member121")
+            self.assertIn("Staff Member121", page.text.split("<legend>Watchers</legend>")[1].split("</fieldset>")[0])
+            headers = self._editor_headers(page)
+            self.db.executescript("DELETE FROM members WHERE user_id=121;")
+            for uid in (121, 123, 124):
+                self.assertEqual(403, (await client.get(path + f"watcher_ids={uid}")).status_code)
+                data = {"issue": {"subject": "Revoked", "watcher_user_ids": [100, uid]}}
+                self.assertEqual(403, (await client.post(base, json=data, headers=headers)).status_code)
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,'- :view_members\n','');")
+            self.assertNotIn('id="watcher-search"', (await client.get(base + "/new")).text)
+            self.assertEqual(403, (await client.get(path + "watcher_q=Staff")).status_code)
+            data = {"issue": {"subject": "Hidden directory", "watcher_user_ids": [100]}}
+            self.assertEqual(403, (await client.post(base, json=data, headers=headers)).status_code)
+            self.assertEqual((5,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+
     async def test_browser_editor_draft_refresh_binds_project(self):
         password, _ = self._browser_editor_login(move=True)
         async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create") as client:

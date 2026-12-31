@@ -11,8 +11,9 @@ from python_core_issue_form import check_attributes, controls, destination_choic
 from python_core_issue_policy import values_for, workflow
 from python_core_issues import project_access
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, assignees
+from python_core_text import like_literal
 from python_core_time_policy import local_day
-from python_core_users import principal_visible
+from python_core_users import principal_scope, principal_visible
 from python_core_watchers import MAX_USERS
 from python_core_writes import identifier
 from python_tracker_xml_route import _text
@@ -55,21 +56,70 @@ def copy_options(db, source, settings, pid):
     return options
 
 
-def watcher_choices(db, access, pid, source):
+WATCHER_PAGE_SIZE = 20
+
+
+def _members(db, caller, pid, *, ids=None, term="", page=1):
+    visible, values = principal_scope(db, caller)
+    where = ["u.status=1", "u.type IN ('User','Group')", f"({visible})",
+             "EXISTS (SELECT 1 FROM members m WHERE m.project_id=? AND m.user_id=u.id)"]
+    args = [*values, pid]
+    if ids is not None:
+        where.append("u.id IN (" + ",".join("?" for _ in ids) + ")")
+        args.extend(ids)
+    for word in term.split():
+        where.append("(u.firstname LIKE ? ESCAPE '\\' OR u.lastname LIKE ? ESCAPE '\\')")
+        args.extend(["%" + like_literal(word) + "%"] * 2)
+    limit = MAX_USERS if ids is not None else WATCHER_PAGE_SIZE + 1
+    return [row[0] for row in db.execute(f"""
+        SELECT u.id FROM users u WHERE {" AND ".join(where)}
+        ORDER BY u.id LIMIT ? OFFSET ?
+    """, (*args, limit, (page - 1) * WATCHER_PAGE_SIZE)).fetchall()]
+
+
+def _watcher_ids(db, access, pid, source, requested):
+    """Revalidate carried and submitted choices independently of the current search page."""
     if not access.permits(pid, "add_issue_watchers"):
-        return {}, set()
+        raise ProjectUnavailable
     inherited = set(copying.watchers(db, source, access.caller)) if source else set()
-    ids = inherited | {access.uid}
-    if access.permits(pid, "view_members"):
-        rows = db.execute("""
-            SELECT DISTINCT u.id FROM users u JOIN members m ON u.id=m.user_id
-            WHERE m.project_id=? AND u.status=1 AND u.type IN ('User','Group')
-            ORDER BY u.id LIMIT 21
-        """, (pid,)).fetchall()
-        if len(rows) <= 20:
-            ids.update(row[0] for row in rows)
-    names = assignees(db, {uid for uid in ids if principal_visible(db, uid, access.caller)})
-    return {uid: names[uid]["name"] for uid in sorted(names, key=lambda k: (names[k]["name"].casefold(), k))}, inherited
+    ids = {uid for uid in inherited if principal_visible(db, uid, access.caller)} | {access.uid}
+    members = access.permits(pid, "view_members")
+    extra = set(requested) - ids
+    if extra and (not members or set(_members(db, access.caller, pid, ids=extra)) != extra):
+        raise ProjectUnavailable
+    return ids | extra, inherited, members
+
+
+def watcher_choices(db, access, pid, source, params):
+    searching = "watcher_q" in params
+    if not searching and "watcher_ids" not in params and not access.permits(pid, "add_issue_watchers"):
+        return {}, set(), None
+    ids, inherited, members = _watcher_ids(db, access, pid, source, _retained(params))
+    search = None
+    if searching and not members:
+        raise ProjectUnavailable
+    if members:
+        term = params.get("watcher_q", "").strip()
+        page = params.get("watcher_page", "1")
+        if len(term) > 100 or "\0" in term or not re.fullmatch("[1-9][0-9]{0,6}", page):
+            raise InvalidProjectQuery
+        rows = _members(db, access.caller, pid, term=term, page=int(page))
+        more = len(rows) > WATCHER_PAGE_SIZE
+        if searching or more:
+            search = (term, int(page), more, len(rows[:WATCHER_PAGE_SIZE]))
+        ids.update(rows[:WATCHER_PAGE_SIZE])
+    names = assignees(db, ids)
+    choices = {uid: names[uid]["name"] for uid in sorted(names, key=lambda k: (names[k]["name"].casefold(), k))}
+    return choices, inherited, search
+
+
+def _retained(params):
+    if "watcher_ids" not in params:
+        return ()
+    values = params["watcher_ids"].split(",")
+    if len(values) > MAX_USERS:
+        raise InvalidProjectQuery
+    return {identifier(value) for value in values}
 
 
 def _custom(db, access, issue, source, rules, files):
@@ -98,9 +148,8 @@ def check_creation(db, access, pid, attrs, tracker, status, rules, source, param
         ids = submitted.pop("watcher_user_ids")
         if not isinstance(ids, list) or len(ids) > MAX_USERS:
             raise InvalidProjectQuery
-        choices, _ = watcher_choices(db, access, pid, source)
-        if not choices or any(identifier(uid) not in choices for uid in ids if uid != ""):
-            raise ProjectUnavailable
+        requested = {identifier(uid) for uid in ids if uid != ""}
+        _watcher_ids(db, access, pid, source, requested)
     check_attributes(fields, submitted)
     if "custom_field_values" in attrs:
         check_custom(_custom(db, access, issue, source, rules, files), attrs)
@@ -151,7 +200,8 @@ def draft(db, caller, key, params, files):
     if "parent_issue_id" in fields:
         issue["parent_issue_id"] = parent_value(db, caller, issue, source or issue)
     custom = _custom(db, access, issue, source, rules, files)
-    watchers, selected = watcher_choices(db, access, pid, source)
+    watchers, selected, search = watcher_choices(db, access, pid, source, params)
+    fields["watcher_search"] = search
     fields["watchers"] = watchers
     fields["selected_watchers"] = selected
     fields["copy_options"] = copy_options(db, source, settings, pid)

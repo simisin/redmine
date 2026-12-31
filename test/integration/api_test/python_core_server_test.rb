@@ -6608,6 +6608,44 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser draft watchers search members and recheck membership on create and copy' do
+    team = []
+    role = Role.generate!(:permissions => [:view_issues])
+    with_issue_browser('ISSUE_WRITE_MODE' => 'create') do |_user, project, base|
+      22.times do |index|
+        team << User.generate!(:firstname => 'Member', :lastname => "Draft#{index}")
+        User.add_to_project(team.last, project, role)
+      end
+      member = team.last
+      form = browse("#{base}/new?watcher_q=Member&watcher_page=2")
+      assert_includes form.at_css('fieldset:has(#watcher-search)').text, member.name
+      attrs = {:subject => 'Selected draft member', :tracker_id => 1, :watcher_user_ids => [member.id]}
+      browse(base, {:issue => attrs}, :status => 201, :csrf => issue_editor_token(form))
+      source = project.issues.find_by!(:subject => attrs[:subject])
+      assert source.watched_by?(member)
+
+      path = "#{base}/#{source.id}/copy"
+      form = browse("#{path}?watcher_q=Member+Draft0")
+      assert_includes form.css('input[checked]').pluck('value'), member.id.to_s
+      assert_includes form.css('input[type="checkbox"]').pluck('value'), team.first.id.to_s
+      attrs = {:subject => 'Copied draft', :lock_version => source.lock_version, :watcher_user_ids => [team.first.id]}
+      data = {:issue => attrs, :copy_from => source.id}
+      browse(base, data, :status => 201, :csrf => issue_editor_token(form))
+      copy = project.issues.find_by!(:subject => attrs[:subject])
+      assert copy.watched_by?(team.first)
+      assert_not copy.watched_by?(member)
+
+      form = browse("#{base}/new?watcher_q=Draft0")
+      project.members.find_by!(:user_id => team.first.id).destroy!
+      attrs = {:subject => 'Revoked membership', :watcher_user_ids => [team.first.id]}
+      browse(base, {:issue => attrs}, :status => 403, :csrf => issue_editor_token(form))
+      assert_not project.issues.exists?(:subject => attrs[:subject])
+    end
+  ensure
+    team.each(&:destroy!)
+    role&.destroy!
+  end
+
   test 'direct browser roadmap matches Rails release progress and creates a version issue' do
     modes = {'ROADMAP_MODE' => 'read', 'ISSUE_MODE' => 'read', 'ISSUE_WRITE_MODE' => 'create'}
     with_project_browser(modes) do |user, project, base|

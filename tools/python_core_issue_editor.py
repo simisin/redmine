@@ -143,8 +143,13 @@ def new_preview(query):
 
 
 def _new_form(path, route, credential, query, method, headers, body, files, session):
-    params = query_parameters(query, {*CONTEXT, "copy_from", "lock_version", "issue[tracker_id]",
-                                      "issue[status_id]", "issue[parent_issue_id]", "issue[fixed_version_id]"})
+    allowed = {*CONTEXT, "copy_from", "lock_version", "issue[tracker_id]", "issue[status_id]",
+               "issue[parent_issue_id]", "issue[fixed_version_id]"}
+    if method in ("GET", "HEAD"):
+        allowed.update(("watcher_q", "watcher_page", "watcher_ids"))
+    params = query_parameters(query, allowed)
+    if "watcher_page" in params and "watcher_q" not in params:
+        raise InvalidProjectQuery
     parent = params.pop("issue[parent_issue_id]", None)
     version = params.pop("issue[fixed_version_id]", None)
     if version is not None and (method == "POST" or not route["key"] or route["copy"]
@@ -385,7 +390,20 @@ def _form(project, issue, fields, formatting, activity, custom, selection, sessi
                          f'data-copy-option value="1" checked>{label}</label>')
         parts.append("</fieldset>")
     if fields.get("watchers"):
-        parts.append('<fieldset><legend>Watchers</legend><div class="grid">')
+        parts.append('<fieldset><legend>Watchers</legend>')
+        if fields.get("watcher_search"):
+            term, number, more, count = fields["watcher_search"]
+            parts.append(f'<label>Search project members by name<input type="search" id="watcher-search" '
+                         f'maxlength="100" value="{escape(term)}"></label><div class="actions">'
+                         '<button type="button" data-watcher-page="1">Search members</button>')
+            if number > 1:
+                parts.append(f'<button type="button" data-watcher-page="{number - 1}">Previous members</button>')
+            if more:
+                parts.append(f'<button type="button" data-watcher-page="{number + 1}">Next members</button>')
+            parts.append("</div>")
+            parts.append(f'<p role="status">Page {number} · {count} matches on this page. '
+                         'Your own name and selected watchers stay in the list.</p>')
+        parts.append('<div class="grid">')
         for uid, label in fields["watchers"].items():
             checked = " checked" if uid in fields["selected_watchers"] else ""
             parts.append(f'<label class="check"><input type="checkbox" name="issue[watcher_user_ids][]" '
