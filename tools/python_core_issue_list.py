@@ -16,10 +16,11 @@ from python_core_issue_columns import choices, table
 from python_core_issue_deletion import selected_ids
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
+from python_core_issue_links import HISTORY, history_expression
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery
-from python_core_queries import ISSUE_FILTER, query_page
+from python_core_queries import ISSUE_FILTER, TIMESTAMPS, query_page
 import python_core_time_filters as record_filters
 from python_core_query_writes import rights
 from python_core_wiki_editor import FORM_POLICY
@@ -33,7 +34,7 @@ ISSUE_LIST_PATH = re.compile(
     r"(?:\.(?P<format>html|csv|pdf|atom))?"
 )
 SCRIPT = Path(__file__).with_suffix(".js")
-FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
+FILTERS = {*TIMESTAMPS, "q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
 REPORT_FILTERS = {"subproject_id": "Subprojects"}
 LIST_EXTRA = ("without_default", "author_id", *REPORT_FILTERS)
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
@@ -100,14 +101,32 @@ def _column_picker(available, selected, *, include_id=True):
     return "".join(parts)
 
 
+def _history_select(name, label, choices, selected):
+    try:
+        change = history_expression(name, selected)
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    if not change and selected not in choices:
+        raise InvalidProjectQuery
+    options = dict(choices)
+    for op, caption in HISTORY.items():
+        for value, title in choices.items():
+            if value.isdigit() or value == "me":
+                options[op + value] = f"{caption} · {title}"
+    if change and selected not in options:
+        # Preserve combinations and IDs of records that are no longer selectable.
+        op, values = change
+        names = [choices.get(value, "#" + value) for value in values]
+        options[selected] = HISTORY[op] + " · " + ", ".join(names)
+    return _select(name, label, options, selected)
+
+
 def filter_controls(db, params, trackers, *, editor=False):
     parts = []
     statuses = {"open": "Open", "*": "Any status", "closed": "Closed"}
     for row in _rows(db, "SELECT id,name FROM issue_statuses ORDER BY position,id", ()):
         statuses[str(_id(row["id"]))] = _text(row["name"], required=True)
     status = params.get("status_id", "open")
-    if status not in statuses:
-        raise InvalidProjectQuery
     label, maximum = "Subject", 128
     if "search_field" in params:
         label, maximum = "Search terms", 256
@@ -118,19 +137,17 @@ def filter_controls(db, params, trackers, *, editor=False):
         parts.append(_select("match_words", "Match", search_filters.WORDS, params["match_words"]))
     parts.append(f'<label class="search">{label}<input type="search" name="q" maxlength="{maximum}" '
                  f'value="{escape(params.get("q", ""))}"></label>')
-    parts.append(_select("status_id", "Status", statuses, status))
+    parts.append(_history_select("status_id", "Status", statuses, status))
     priorities = _rows(db, "SELECT id,name FROM enumerations WHERE type='IssuePriority' ORDER BY position,id", ())
     priority_names = {str(_id(r["id"])): _text(r["name"], required=True) for r in priorities}
     for name, label, values in (("tracker_id", "Tracker", trackers), ("priority_id", "Priority", priority_names)):
         value = params.get(name, "")
-        if value and value not in values:
-            raise InvalidProjectQuery
-        parts.append(_select(name, label, {"": "Any", **values}, value))
+        parts.append(_history_select(name, label, {"": "Any", **values}, value))
     assignees = {"": "Anyone", "me": "Me", "!*": "Unassigned", "*": "Assigned"}
     assigned = params.get("assigned_to_id", "")
     if assigned[:1].isdigit():
         assignees[assigned] = f"#{assigned.split('|')[0]} and groups" if "|" in assigned else f"#{assigned}"
-    parts.append(_select("assigned_to_id", "Assignee", assignees, assigned))
+    parts.append(_history_select("assigned_to_id", "Assignee", assignees, assigned))
     if params.get("author_id", "").isdigit():
         author = params["author_id"]
         parts.append(_select("author_id", "Author", {"": "Anyone", author: f"#{author}"}, author))
@@ -138,6 +155,13 @@ def filter_controls(db, params, trackers, *, editor=False):
         parts.append('<label class="watch"><input type="checkbox" name="author_id" value="me" checked>Reported by me</label>')
     checked = " checked" if "watcher_id" in params else ""
     parts.append(f'<label class="watch"><input type="checkbox" name="watcher_id" value="me"{checked}>Watching</label>')
+    opened = " open" if any(params.get(key) for key in TIMESTAMPS) else ""
+    parts.append(f"<details{opened}><summary>Issue dates</summary>")
+    for key, caption in TIMESTAMPS.items():
+        parts.append(f'<label>{caption}<input name="{key}" maxlength="64" '
+                     f'value="{escape(params.get(key, ""))}"></label>')
+    parts.append("<p>Use YYYY-MM-DD, &gt;=YYYY-MM-DD or t for today. Under Updated, "
+                 "* finds issues changed since creation and !* finds unchanged issues.</p></details>")
     return "".join(parts)
 
 
@@ -337,7 +361,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     fmt = route["format"]
     params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, dynamic=ISSUE_FILTER, search=session and session.search)
     record_filters.strip_empty(params, issue=True)
-    for name in (*REPORT_FILTERS, "author_id"):
+    for name in (*REPORT_FILTERS, *TIMESTAMPS, "author_id"):
         if params.get(name) == "":
             del params[name]
     bypass = params.pop("without_default", None)
@@ -398,7 +422,7 @@ def list_query(route, params, *, dashboard=False, profiles=False):
     if "query_id" in params and params.keys() & (FILTERS | REPORT_FILTERS.keys() | {"issue_id", "author_id"}
                                                | record_filters.names(params, issue=True)):
         raise InvalidProjectQuery
-    for name in ("assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
+    for name in (*TIMESTAMPS, "assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":
             del params[name]
     for name in REPORT_FILTERS.keys() & params.keys():
@@ -417,7 +441,8 @@ def list_query(route, params, *, dashboard=False, profiles=False):
     if (sort not in SORT and not (dashboard and valid_issue_order(sort))
             or params.get("watcher_id", "me") != "me"
             or params.get("author_id", "me") != "me" and not principal("author_id")
-            or params.get("assigned_to_id", "me") not in ("me", "*", "!*") and not principal("assigned_to_id")
+            or (params.get("assigned_to_id", "me") not in ("me", "*", "!*")
+                and not params.get("assigned_to_id", "").startswith(tuple(HISTORY)) and not principal("assigned_to_id"))
             or len(params.get("q", "")) > (256 if "search_field" in params else 128)):
         raise InvalidProjectQuery
     api = params.copy()

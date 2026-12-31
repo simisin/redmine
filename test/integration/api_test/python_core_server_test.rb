@@ -547,6 +547,39 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser issue history round trips through Rails and schedules' do
+    with_issue_browser('ISSUE_MODE' => 'read+schedule', 'QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      User.add_to_project(user, project, Role.find(1))
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user, :assigned_to => user,
+                              :status_id => 1, :subject => 'Reopened task',
+                              :start_date => '2026-01-01', :due_date => '2026-01-02')
+      issue.init_journal(user)
+      issue.update!(:status_id => 2, :assigned_to => nil)
+      issue.update_column(:updated_on, issue.created_on + 1.hour)
+      options = {'query[name]' => 'Recent work', 'status_id' => 'cf1', 'tracker_id' => 'ev1',
+                 'assigned_to_id' => 'cfme', 'priority_id' => "ev#{issue.priority_id}",
+                 'updated_on' => '*', 'closed_on' => '!*'}
+      create = "/projects/#{project.id}/queries"
+      fields = browser_fields("#{create}/new", create)
+      browse(create, fields.merge(options), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :user => user, :name => 'Recent work')
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal [issue.id], saved.issues.map(&:id)
+      listing = browse("#{base}?query_id=#{saved.id}")
+      assert_includes listing.text, issue.subject
+      edit = browse("/queries/#{saved.id}/edit")
+      assert_equal 'cfme', edit.at_css("select[name='assigned_to_id'] option[selected]")['value']
+      %w[calendar gantt].each do |schedule|
+        page = browse("#{base}/#{schedule}?year=2026&month=1&status_id=cf1&assigned_to_id=cfme&updated_on=*")
+        assert_includes page.text, issue.subject
+      end
+    ensure
+      User.current = nil
+      saved&.destroy!
+    end
+  end
+
   test 'direct browser issue links preserve Rails filters across schedules and edits' do
     with_issue_browser('ISSUE_MODE' => 'read+schedule', 'QUERY_MODE' => 'edit') do |user, project, base|
       User.current = user

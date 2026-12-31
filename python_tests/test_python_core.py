@@ -23950,6 +23950,96 @@ Last & final' WHERE id=1;
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
 
+    async def test_issue_history_covers_visible_changes_groups_and_unchanged_dates(self):
+        oauth, key = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE issues SET assigned_to_id=23 WHERE id=1;
+            UPDATE issues SET updated_on=created_on,fixed_version_id=NULL WHERE id=5;
+            INSERT INTO journal_details VALUES(6,1,'attr','tracker_id','2','1'),(7,1,'attr','priority_id','7','8'),
+                (8,2,'attr','fixed_version_id','15','9'),(9,1,'attr','assigned_to_id','22','23'),
+                (10,1,'attr','status_id','1','2'),(11,2,'attr','priority_id','6','7');
+            UPDATE journals SET user_id=23 WHERE id=2;
+        """)
+        async with self._query_editor_client() as client:
+            async def ids(field, value, headers=key):
+                params = {"status_id": "*", field: value}
+                response = await client.get("/projects/1/issues.json", params=params, headers=headers)
+                self.assertEqual(200, response.status_code, params)
+                payload = response.json()
+                self.assertEqual(len(payload["issues"]), payload["total_count"])
+                return sorted(i["id"] for i in payload["issues"])
+
+            for field, value, expected in (
+                ("status_id", "ev1", [1, 5]), ("status_id", "cf1|2", [1]), ("status_id", "!ev2", [5]),
+                ("priority_id", "ev8", [1, 5]), ("priority_id", "!ev7", [5]), ("priority_id", "cf7", [1]),
+                ("tracker_id", "ev2", [1, 5]), ("tracker_id", "cf2", [1]), ("tracker_id", "!ev2", []),
+                ("assigned_to_id", "evme", [1, 5]), ("assigned_to_id", "cfme", [1]),
+                ("assigned_to_id", "cf23|me", [1]), ("assigned_to_id", "!ev23", [5]),
+                ("fixed_version_id", "cf15", []), ("fixed_version_id", "!ev15", [1]),
+                ("updated_on", "*", [1]), ("updated_on", "!*", [5]), ("updated_on", "2025-02-01", [1]),
+            ):
+                self.assertEqual(expected, await ids(field, value), (field, value))
+            self.db.executescript("""
+                DELETE FROM groups_users WHERE user_id=21;
+                UPDATE roles SET permissions=permissions || '- :view_private_notes\n' WHERE id=9;
+            """)
+            self.assertEqual([], await ids("assigned_to_id", "evme"))
+            self.assertEqual([1], await ids("fixed_version_id", "cf15"))
+            self.assertEqual([1], await ids("priority_id", "cf6"))
+            self.assertEqual([], await ids("priority_id", "cf6", oauth))
+            self.db.executescript("UPDATE issues SET assigned_to_id=NULL WHERE id=5;")
+            self.assertEqual([], await ids("assigned_to_id", "!ev23"))
+            for field, value in (("author_id", "ev1"), ("watcher_id", "cfme"), ("status_id", "evme"),
+                                 ("priority_id", "ev7|"), ("assigned_to_id", "!ev"), ("tracker_id", "ev0"),
+                                 ("fixed_version_id", "cfme"), ("updated_on", "*1"),
+                                 ("status_id", "cf" + "|".join(["1"] * 101))):
+                result = await client.get("/issues.json", params={field: value}, headers=key)
+                self.assertEqual(400, result.status_code, (field, value))
+
+    async def test_issue_history_form_edits_and_saved_search_recheck_viewer(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            INSERT INTO journal_details VALUES(6,1,'attr','assigned_to_id','22','13'),
+                (7,5,'attr','priority_id','7','8'),(8,1,'attr','fixed_version_id','15','9');
+            UPDATE roles SET permissions=permissions || '- :view_private_notes\n' WHERE id=9;
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            origin = {"Origin": "https://redmine.example"}
+            fields = {"status_id": "cf1|2", "tracker_id": "ev1", "assigned_to_id": "cfme",
+                      "priority_id": "cf7", "fixed_version_id": "ev15", "created_on": "2025-01-01",
+                      "updated_on": "*", "closed_on": "!*"}
+            base = "/projects/1/queries"
+            form = await client.get(base + "/new", params=fields)
+            data = self._query_form_fields(form) | fields | {"query[name]": "Reopened tasks", "sort": "id"}
+            for bad in ({"assigned_to_id": "evbad"}, {"status_id": "cf"}, {"created_on": "2025-02-29"},
+                        {"updated_on": "nd"}):
+                self.assertEqual(400, (await client.post(base, headers=origin, data=data | bad)).status_code, bad)
+            time_form = await client.get(base + "/new?type=TimeEntryQuery")
+            time_data = self._query_form_fields(time_form) | {"query[name]": "Hours", "status_id": "cf1"}
+            self.assertEqual(400, (await client.post(base, headers=origin, data=time_data)).status_code)
+            saved = await client.post(base, headers=origin, data=data)
+            self.assertEqual(302, saved.status_code)
+            url = saved.headers["location"]
+            self.assertIn('id="issue-1"', (await client.get(url)).text)
+            action = "/queries/" + url.split("=")[-1]
+            edit = await client.get(action + "/edit")
+            self.assertEqual(200, edit.status_code)
+            for value in ("cf1|2", "ev1", "cfme", "cf7"):
+                self.assertIn(f'value="{value}" selected', edit.text)
+            self.assertIn('name="updated_on" maxlength="64" value="*"', edit.text)
+            data = self._query_form_fields(edit) | fields | {"query[name]": "Prior work", "sort": "id"}
+            self.assertEqual(302, (await client.post(action, data=data, headers=origin)).status_code)
+            self.assertIn('id="issue-1"', (await client.get(url)).text)
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,'- :view_private_notes','') WHERE id=9;")
+            replay = await client.get(url)
+            self.assertEqual(200, replay.status_code)
+            self.assertNotIn('id="issue-1"', replay.text)
+            for ext in (".csv", ".atom"):
+                response = await client.get(url.replace("?", ext + "?"))
+                self.assertEqual(200, response.status_code)
+                self.assertNotIn(b"Paint", response.content)
+
     async def test_issue_links_visibility_direction_and_tree_depth(self):
         _, key = self._gantt_credentials()
         self.db.executescript("""

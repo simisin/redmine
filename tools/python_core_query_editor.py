@@ -13,6 +13,7 @@ import python_core_time_queries as time_queries
 from python_catalog import WriteOperation
 from python_core_issue_columns import _selection, choices
 from python_core_issue_includes import _rows
+from python_core_issue_links import HISTORY
 from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
 from python_core_issues import GROUPS, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
@@ -83,7 +84,8 @@ def _options(db, access, pid, params, *, schedule, browser, projects):
     order = params.get("sort", "id:desc")
     if (order not in SORT and not (browser and valid_issue_order(order))
             or params.get("author_id", "me") != "me" or params.get("group_by", "") not in GROUPS_MENU
-            or params.get("assigned_to_id", "") not in ("", "me", "*", "!*")
+            or (params.get("assigned_to_id", "") not in ("", "me", "*", "!*")
+                and not params["assigned_to_id"].startswith(tuple(HISTORY)))
             or params.get("watcher_id", "me") != "me" or params.get("default_columns", "1") != "1"):
         raise InvalidProjectQuery
     subject = params.get("q", "")

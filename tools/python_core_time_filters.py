@@ -181,9 +181,8 @@ def controls(fields, params):
         parts.append("<p>Use comma-separated issue IDs for direct links. Prefix a parent or child ID with ~ "
                      "to include deeper levels. For relations, use *o for open issues and !o for none open. "
                      "Use =p3 for project 3, =!p3 for other projects or !p3 for no links to project 3.</p>")
-    if "category_id" in fields:
-        parts.append("<p>For category history, use ev for ever, !ev for never or cf for changed from, "
-                     "followed by category IDs.</p>")
+        parts.append("<p>For target version or category history, use ev for ever, !ev for never or cf for "
+                     "changed from, followed by IDs.</p>")
     if "spent_time" in fields:
         parts.append("<p>Use decimal hours or hours:minutes for visible time logged directly on each issue.</p>")
     parts.append("<p>Use ~ for text, | for alternatives, * for set or !* for empty.</p></details>")

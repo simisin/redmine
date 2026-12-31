@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from python_core_auth import Caller
-from python_core_issue_links import RELATION_LABELS
+from python_core_issue_links import HISTORY, RELATION_LABELS, validate_history
 import python_core_project_filters as project_filters
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination
 from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
@@ -29,6 +29,7 @@ ISSUE_FILTER = re.compile(
     r"|category_id|parent_id|child_id|" + "|".join(RELATION_LABELS)
 )
 ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "watcher_id", "is_private"}
+TIMESTAMPS = {"created_on": "Created", "updated_on": "Updated", "closed_on": "Closed"}
 CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()
 
 
@@ -160,6 +161,9 @@ def _filters(filters: dict) -> tuple[dict[str, str], dict[str, tuple[str, list[s
             raise ValueError("Too many custom filters")
         if is_custom or field in CONDITIONS or field == "any_searchable":
             conditions[field] = (operator, values)
+        elif operator in HISTORY:
+            validate_history(field, operator, values)
+            result[field] = operator + "|".join(values)
         elif field not in ID_FILTERS or not all(
             re.fullmatch(r"[0-9]{0,18}", v) or (field in ("author_id", "assigned_to_id", "watcher_id") and v == "me")
             for v in values
@@ -306,6 +310,12 @@ def custom_condition(field, expression, args, today, *, column="v.value"):
     return prefix, condition
 
 
+def issue_range(name, operator, values, args, today):
+    if name == "updated_on" and operator in ("*", "!*") and values == [""]:
+        return "i.updated_on > i.created_on" if operator == "*" else "i.updated_on = i.created_on"
+    return range_condition(RANGE_FIELDS[name], "i." + name, operator, values, args, today)
+
+
 def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, access,
                      clauses: list, args: list, *, projects=None) -> None:
     from python_core_time_filters import issue_references
@@ -329,7 +339,7 @@ def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int |
         if name in RANGE_FIELDS:
             kind = RANGE_FIELDS[name]
             operator, values = short_filter(kind, expression) if isinstance(expression, str) else expression
-            clauses.append(range_condition(kind, "i." + name, operator, values, args, today))
+            clauses.append(issue_range(name, operator, values, args, today))
             continue
         field = _field(db, name, project_id)
         prefix, condition = custom_condition(field, expression, args, today)
