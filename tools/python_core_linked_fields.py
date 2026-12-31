@@ -3,7 +3,6 @@
 
 import re
 
-from python_core_issue_includes import _rows
 from python_core_projects import VERSION_SHARING, project_visibility
 from python_core_queries import custom_condition, custom_expression
 from python_core_ranges import range_condition
@@ -15,7 +14,7 @@ RECORDS = ("user", "version", "enumeration")
 MAX_CONTROLS = 64
 
 
-def _version_grant(field, project=None):
+def version_grant(field, project=None):
     owner = f" AND m.project_id={project}" if project else ""
     return f"""EXISTS (SELECT 1 FROM members m JOIN member_roles mr ON mr.member_id=m.id
         JOIN custom_fields_roles cr ON cr.role_id=mr.role_id
@@ -23,27 +22,45 @@ def _version_grant(field, project=None):
         WHERE m.user_id=? AND cr.custom_field_id={field}{owner})"""
 
 
-def expand(db, access, fields, requested):
+def field_rows(db, sql, args, requested):
+    """Bound discovery without dropping explicit fields outside the first page."""
+    ids = sorted({int(part[3:]) for key in requested for part in key.split(".")
+                  if re.fullmatch("cf_[1-9][0-9]{0,17}", part)})
+    order = "f.position,f.id"
+    if ids:
+        marks = ",".join("?" for _ in ids)
+        order = f"CASE WHEN f.id IN ({marks}) THEN 0 ELSE 1 END," + order
+    return db.execute(sql + " ORDER BY " + order + " LIMIT ?", (*args, *ids, MAX_CONTROLS + len(ids))).fetchall()
+
+
+def attributes():
+    return {"user": {}, "version": {
+        "status": {"name": "Status", "field_format": "status"},
+        "due_date": {"name": "Due date", "field_format": "date"},
+    }, "enumeration": {}}
+
+
+def target_fields(db, access, requested):
+    targets = attributes()
+    rows = field_rows(db, f"""
+        SELECT id,name,type,field_format,is_filter,visible FROM custom_fields f
+        WHERE type IN ('UserCustomField','VersionCustomField') AND is_filter=TRUE
+          AND (visible=TRUE OR ? OR (type='VersionCustomField' AND {version_grant("f.id")}))
+          AND field_format IN ('string','text','int','float','date','list','bool')
+    """, (access.admin, access.uid), requested)
+    for row in rows:
+        kind = "user" if row["type"] == "UserCustomField" else "version"
+        targets[kind]["cf_" + str(_id(row["id"]))] = row
+    return targets
+
+
+def expand(db, access, fields, requested, targets=None):
     """Keep the form bounded without dropping explicit or saved conditions."""
     sources = {k: f for k, f in fields.items() if f["field_format"] in RECORDS}
     if not sources:
         return fields
-    targets = {"user": {}, "version": {
-        "status": {"name": "Status", "field_format": "status"},
-        "due_date": {"name": "Due date", "field_format": "date"},
-    }, "enumeration": {}}
-    kinds = {f["field_format"] for f in sources.values()}
-    if kinds & {"version", "user"}:
-        rows = _rows(db, f"""
-            SELECT id,name,type,field_format,is_filter,visible FROM custom_fields f
-            WHERE type IN ('UserCustomField','VersionCustomField') AND is_filter=TRUE
-              AND (visible=TRUE OR ? OR (type='VersionCustomField' AND {_version_grant("f.id")}))
-              AND field_format IN ('string','text','int','float','date','list','bool')
-            ORDER BY position,id
-        """, (access.admin, access.uid))
-        for row in rows:
-            kind = "user" if row["type"] == "UserCustomField" else "version"
-            targets[kind]["cf_" + str(_id(row["id"]))] = row
+    if targets is None:
+        targets = target_fields(db, access, requested)
 
     def add(key, suffix):
         field = sources[key]
@@ -105,7 +122,7 @@ def predicate(db, access, field, value, model, owner, project, args, today):
     elif attribute and attribute != "status":
         joins += f" JOIN custom_values attr ON attr.customized_type='{target}' AND attr.customized_id={identifier}"
         if target == "Version" and not access.admin and not field["target"]["visible"]:
-            scope += " AND " + _version_grant("attr.custom_field_id", "owner.id")
+            scope += " AND " + version_grant("attr.custom_field_id", "owner.id")
             args.append(access.uid)
         prefix, comparison = custom_condition(field["target"], (op, values), args, today, column="attr.value")
         condition = "attr.custom_field_id=? AND (" + comparison + ")"

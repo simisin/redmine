@@ -16,7 +16,7 @@ from python_core_issue_includes import _rows
 from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
 from python_core_issues import GROUPS, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
-from python_core_queries import ISSUE_FILTER, TIME_CUSTOM_FIELD, saved_query
+from python_core_queries import QUERY_FIELD, saved_query
 from python_core_query_writes import current, definition, read_definition, remove, rights, save
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -222,7 +222,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             extra.update({"authenticity_token", project_filters.VALUES})
     if not writing and not route["id"]:
         extra.update(chart.OPTIONS)
-    params = _parameters(body if writing else query, form=writing, extra=extra, dynamic=TIME_CUSTOM_FIELD)
+    params = _parameters(body if writing else query, form=writing, extra=extra, dynamic=QUERY_FIELD)
     schedules = params.keys() & {"gantt", "calendar"}
     schedule = next(iter(schedules), None)
     if len(schedules) > 1 or (schedule and params.pop(schedule) != "1"):
@@ -286,8 +286,9 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         base = f"/projects/{pid}" if pid else ""
         time = kind == "TimeEntryQuery"
         issue_filters = FILTERS | {"author_id"} if browser else FILTERS
-        custom = time_filters.names(params)
-        if not time and any(not ISSUE_FILTER.fullmatch(k) for k in custom):
+        custom = time_filters.names(params, issue=not time)
+        if any(QUERY_FIELD.fullmatch(k) and k not in custom and not (time and k == "project.status")
+               for k in params):
             raise InvalidProjectQuery
         filters = (time_queries.DIRECT if time else issue_filters) | custom
         if time:
@@ -309,7 +310,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
                     project_filters.restore({"subproject_id": project_filters.direct(pid, raw)}, params, pid)
         if not writing and params.keys() - (filters | {"sort", "c[]", "per_page", "limit", "page"}):
             raise InvalidProjectQuery
-        if writing and params.keys() & (FILTERS if time else time_queries.DIRECT - issue_filters):
+        if writing and params.keys() & (FILTERS if time else time_queries.DIRECT - issue_filters - custom):
             raise InvalidProjectQuery
         target = base + ("/time_entries" if time else "/issues")
         if schedule:

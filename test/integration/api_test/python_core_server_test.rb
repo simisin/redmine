@@ -547,6 +547,43 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct browser issue associations save Rails filters across lists and schedules' do
+    with_issue_browser('ISSUE_MODE' => 'read+schedule', 'QUERY_MODE' => 'edit') do |user, project, base|
+      site = VersionCustomField.generate!(:field_format => 'string', :is_filter => true)
+      skill = UserCustomField.generate!(:field_format => 'string', :is_filter => true)
+      CustomValue.create!(:custom_field => skill, :customized => user, :value => 'Review')
+      release = Version.generate!(:project => project, :effective_date => '2026-01-02',
+                                  :custom_field_values => {site.id.to_s => 'London'})
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user, :fixed_version => release,
+                              :subject => 'Scheduled delivery', :start_date => '2026-01-01', :due_date => '2026-01-02')
+      Issue.generate!(:project => project, :tracker_id => 1, :author => user, :subject => 'Unplanned work')
+      attrs = {'query[name]' => 'Delivery dates', "fixed_version.cf_#{site.id}" => '~ond',
+               "author.cf_#{skill.id}" => 'Review', 'fixed_version.status' => 'open',
+               'fixed_version.due_date' => '2026-01-02', 'fixed_version_id' => release.id.to_s}
+      fields = browser_fields('/queries/new', '/queries')
+      browse('/queries', fields.merge(attrs), :status => 302)
+      saved = IssueQuery.find_by!(:user => user, :name => 'Delivery dates')
+      User.current = user
+      assert saved.valid?, saved.errors.full_messages.join(', ')
+      assert_equal [issue.id], saved.issues.map(&:id)
+      listing = browse("#{base}?query_id=#{saved.id}")
+      assert_includes listing.text, issue.subject
+      assert_not_includes listing.text, 'Unplanned work'
+      edit = browse("/queries/#{saved.id}/edit")
+      assert_equal 'open', edit.at_css("input[name='fixed_version.status']")['value']
+      %w[calendar gantt].each do |schedule|
+        page = browse("#{base}/#{schedule}?year=2026&month=1&fixed_version.due_date=2026-01-02")
+        assert_equal '2026-01-02', page.at_css("input[name='fixed_version.due_date']")['value']
+        assert_includes page.text, issue.subject
+      end
+    ensure
+      User.current = nil
+      saved&.destroy!
+      site&.destroy!
+      skill&.destroy!
+    end
+  end
+
   test 'direct browser linked version filters round trip through Rails time queries' do
     with_time_browser do |user, project|
       @browser_queries = true

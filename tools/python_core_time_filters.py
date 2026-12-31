@@ -4,9 +4,9 @@
 from datetime import date
 from html import escape
 
+import python_core_issue_associations as associations
 import python_core_linked_fields as linked
-from python_core_issue_includes import _rows
-from python_core_queries import CUSTOM_FIELD, TIME_CUSTOM_FIELD, custom_condition
+from python_core_queries import CUSTOM_FIELD, ISSUE_FILTER, TIME_CUSTOM_FIELD, custom_condition
 from python_core_users import principal_scope
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -21,12 +21,13 @@ OWNERS = {
 MAX_FILTERS = 16
 
 
-def names(params):
-    return {key for key in params if TIME_CUSTOM_FIELD.fullmatch(key)}
+def names(params, *, issue=False):
+    pattern = ISSUE_FILTER if issue else TIME_CUSTOM_FIELD
+    return {key for key in params if pattern.fullmatch(key)}
 
 
-def strip_empty(params):
-    for key in names(params):
+def strip_empty(params, *, issue=False):
+    for key in names(params, issue=issue):
         if params[key] == "":
             del params[key]
 
@@ -66,7 +67,8 @@ def available(db, access, pid, requested=(), *, issue=False):
             kinds += f""" OR (f.visible=TRUE AND f.id IN ({marks})
                          AND f.field_format IN ('string','text','int','float','date','list','bool'))"""
             args = scalar + args
-        formats = f"f.type='IssueCustomField' AND ({kinds})"
+        formats = f"""((f.type='IssueCustomField' AND ({kinds})) OR (f.type='ProjectCustomField'
+            AND f.field_format IN ('string','text','int','float','date','list','bool')))"""
     else:
         issues = sorted(access.trackers.keys() & access.show_hours)
         marks = ",".join("?" for _ in issues) or "NULL"
@@ -76,24 +78,33 @@ def available(db, access, pid, requested=(), *, issue=False):
             AND (f.field_format IN ('string','text','int','float','date','list','bool')
               OR (f.type='TimeEntryCustomField' AND f.field_format IN ('user','version','enumeration')))"""
     scope += " AND " + _scope(access, "p.id", args)
-    rows = _rows(db, f"""
+    rows = linked.field_rows(db, f"""
         SELECT f.id,f.name,f.type,f.field_format,f.is_filter,f.visible,f.is_for_all FROM custom_fields f
         WHERE f.is_filter=TRUE AND {formats}
           AND EXISTS (SELECT 1 FROM projects p WHERE {scope})
-        ORDER BY f.position,f.id
-    """, tuple(args))
-    fields = {("" if issue else OWNERS[f["type"]][0]) + "cf_" + str(_id(f["id"])): dict(f) for f in rows}
-    return linked.expand(db, access, fields, requested)
+    """, args, requested)
+    targets = linked.target_fields(db, access, requested) if issue else None
+    fields = associations.fields(targets, pid, project_status_available(db, pid)) if issue else {}
+    for row in rows:
+        prefix = "" if issue and row["type"] == "IssueCustomField" else OWNERS[row["type"]][0]
+        fields[prefix + "cf_" + str(_id(row["id"]))] = dict(row)
+    return linked.expand(db, access, fields, requested, targets)
 
 
 def issue_references(db, access, pid, conditions, clauses, args):
-    keys = names(conditions)
+    keys = names(conditions, issue=True)
     if not keys:
         return {}
     if len(keys) > MAX_FILTERS:
         raise ValueError("Too many custom filters")
-    fields = available(db, access, pid, keys, issue=True)
-    selected = {k: conditions[k] for k in conditions if k in fields and fields[k]["field_format"] in linked.RECORDS}
+    if any("cf_" in key for key in keys):
+        fields = available(db, access, pid, keys, issue=True)
+    else:
+        status = "project.status" in keys and project_status_available(db, pid)
+        fields = associations.fields(linked.attributes(), pid, status)
+    # Plain scalar issue fields retain their original project and tracker semantics.
+    selected = {k: conditions[k] for k in sorted(keys)
+                if not CUSTOM_FIELD.fullmatch(k) or k in fields and fields[k]["field_format"] in linked.RECORDS}
     apply(db, access, fields, selected, clauses, args, issue=True)
     return selected
 
@@ -106,7 +117,7 @@ def expression(fields, key, raw):
 
 def form_filters(db, access, fields, params, *, issue=False):
     dynamic = {}
-    for key in sorted(names(params)):
+    for key in sorted(names(params, issue=issue)):
         raw = params[key]
         if raw:
             if len(raw) > 256 or not raw.isprintable():
@@ -128,6 +139,9 @@ def apply(db, access, fields, filters, clauses, args, *, issue=False):
     today = date.today()
     for key, value in filters.items():
         field = fields[key]
+        if "association" in field:
+            clauses.append(associations.predicate(db, access, key, field, value, args, today))
+            continue
         _, _, model, owner = OWNERS[field["type"]]
         # Restrict applicability before NOT EXISTS, including missing values.
         if (not field["visible"] and not access.admin) or (model == "Issue" and not field["is_for_all"]):
@@ -152,13 +166,16 @@ def controls(fields, params):
     if not fields:
         return ""
     opened = " open" if any(params.get(key) for key in fields) else ""
-    parts = [f"<details{opened}><summary>Custom field filters</summary>"]
+    caption = "Related records and custom fields" if "fixed_version_id" in fields else "Custom field filters"
+    parts = [f"<details{opened}><summary>{caption}</summary>"]
     for index, (key, field) in enumerate(fields.items()):
         if index >= linked.MAX_CONTROLS and not params.get(key):
             continue
-        owner = OWNERS[field["type"]][1]
+        owner = associations.LABELS[field["association"]] if "association" in field else OWNERS[field["type"]][1]
         name = escape(_text(field["name"], required=True))
         parts.append(f'<label>{owner} · {name}<input type="text" name="{key}" maxlength="256" '
                      f'value="{escape(params.get(key, ""))}"></label>')
+    if "fixed_version.status" in fields:
+        parts.append("<p>Use open, locked or closed for version status and YYYY-MM-DD for dates.</p>")
     parts.append("<p>Use ~ for text, | for alternatives, * for set or !* for empty.</p></details>")
     return "".join(parts)

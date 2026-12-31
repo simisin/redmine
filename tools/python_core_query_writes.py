@@ -67,7 +67,7 @@ def read_definition(db, access, row, *, schedule=None, browser=False, search=Fal
             project_filters.restore(filters, params, row["project_id"])
         if search:
             restore_search(filters, params, row["project_id"])
-        dynamic = custom.names(filters)
+        dynamic = custom.names(filters, issue=True)
         fields = custom.available(db, access, row["project_id"], dynamic, issue=True) if dynamic else {}
         for name, (operator, values) in filters.items():
             if name in dynamic:

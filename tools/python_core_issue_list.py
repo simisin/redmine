@@ -34,7 +34,7 @@ ISSUE_LIST_PATH = re.compile(
 )
 SCRIPT = Path(__file__).with_suffix(".js")
 FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
-REPORT_FILTERS = {"category_id": "Category", "fixed_version_id": "Version", "subproject_id": "Subprojects"}
+REPORT_FILTERS = {"category_id": "Category", "subproject_id": "Subprojects"}
 LIST_EXTRA = ("without_default", "author_id", *REPORT_FILTERS)
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
         "priority:desc": "Highest priority", "subject": "Subject A–Z", "status": "Status",
@@ -337,7 +337,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     delete_enabled=False, downloads=False, actions_enabled=True, session=None, navigation=None):
     fmt = route["format"]
     params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, dynamic=ISSUE_FILTER, search=session and session.search)
-    record_filters.strip_empty(params)
+    record_filters.strip_empty(params, issue=True)
     for name in (*REPORT_FILTERS, "author_id"):
         if params.get(name) == "":
             del params[name]
@@ -346,7 +346,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     if bypass not in (None, "1") or reset not in (None, "1"):
         raise InvalidProjectQuery
     selection = FILTERS | search_filters.FIELDS | REPORT_FILTERS.keys() | {"query_id", "issue_id", "author_id"}
-    selection |= record_filters.names(params)
+    selection |= record_filters.names(params, issue=True)
     explicit = params.keys() & selection
     csv_options = export.options(params) if fmt == "csv" else None
     title = params.pop("query_name", "").strip()
@@ -395,16 +395,15 @@ def list_query(route, params, *, dashboard=False, profiles=False):
         params["limit"] = params.pop("per_page")
     if "set_filter" in params and (params.pop("set_filter") != "1" or "issue_id" not in params):
         raise InvalidProjectQuery
-    record_filters.strip_empty(params)
+    record_filters.strip_empty(params, issue=True)
     if "query_id" in params and params.keys() & (FILTERS | REPORT_FILTERS.keys() | {"issue_id", "author_id"}
-                                               | record_filters.names(params)):
+                                               | record_filters.names(params, issue=True)):
         raise InvalidProjectQuery
     for name in ("assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":
             del params[name]
     for name in REPORT_FILTERS.keys() & params.keys():
-        global_version = name == "fixed_version_id" and params[name] != "!*"
-        if (not dashboard or not (key or global_version) or "search_field" in params
+        if (not dashboard or not key or "search_field" in params
                 or params[name] != "!*" and (name == "subproject_id" or not re.fullmatch("[1-9][0-9]{0,17}", params[name]))):
             raise InvalidProjectQuery
 

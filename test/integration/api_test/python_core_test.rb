@@ -9242,6 +9242,50 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native issue associations match Rails versions and visible custom fields' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    project = Project.find(1)
+    user = User.find(2)
+    site = VersionCustomField.generate!(:field_format => 'string', :is_filter => true)
+    skill = UserCustomField.generate!(:field_format => 'string', :is_filter => true)
+    client = ProjectCustomField.create!(:name => 'Delivery client', :is_filter => true, :field_format => 'string')
+    CustomValue.create!(:custom_field => skill, :customized => user, :value => 'Review')
+    CustomValue.create!(:custom_field => client, :customized => project, :value => 'Team')
+    release = Version.generate!(:project => project, :effective_date => '2026-01-02',
+                                :custom_field_values => {site.id.to_s => 'London'})
+    issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user,
+                            :assigned_to => user, :fixed_version => release)
+    query = IssueQuery.generate!(
+      :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {"fixed_version.cf_#{site.id}" => {:operator => '~', :values => ['ond']},
+                   "project.cf_#{client.id}" => {:operator => '=', :values => ['Team']},
+                   "author.cf_#{skill.id}" => {:operator => '=', :values => ['Review']},
+                   "assigned_to.cf_#{skill.id}" => {:operator => '=', :values => ['Review']},
+                   'fixed_version.status' => {:operator => '=', :values => ['open']},
+                   'fixed_version.due_date' => {:operator => '=', :values => ['2026-01-02']}}
+    )
+    User.current = User.find(1)
+    assert_equal [issue.id], query.issues.map(&:id)
+    User.current = nil
+    paths = [
+      "/issues.json?query_id=#{query.id}", "/issues.xml?fixed_version.cf_#{site.id}=London",
+      "/projects/1/issues.json?fixed_version.status=!open%7Clocked%7Cclosed",
+      "/projects/1/issues.xml?fixed_version.due_date=2026-01-02",
+      "/issues.json?fixed_version.due_date=!*&project.status=1",
+      "/issues.json?author.cf_#{skill.id}=Review&assigned_to.cf_#{skill.id}=Review"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    query&.destroy!
+    issue&.destroy!
+    release&.destroy!
+    site&.destroy!
+    skill&.destroy!
+    client&.destroy!
+    token&.destroy!
+  end
+
   test 'native linked filters select issues by version and its custom values' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     field = IssueCustomField.generate!(:field_format => 'version', :is_filter => true, :is_for_all => true,

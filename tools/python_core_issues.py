@@ -34,7 +34,7 @@ ISSUE_PATH = re.compile(
 RELATION_PATH = re.compile(
     r"(?:/issues/(?P<issue>[0-9]{1,19})/relations|/relations/(?P<id>[0-9]{1,19}))\.(?P<format>json|xml)"
 )
-FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "fixed_version_id",
+FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id",
            "watcher_id", "is_private"}
 PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
 SORTS = {
@@ -314,7 +314,7 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
                 clauses.append("s.is_closed=?")
                 args.append(value.startswith("c"))
             continue
-        if field in ("assigned_to_id", "fixed_version_id", "category_id") and value in ("*", "!*"):
+        if field in ("assigned_to_id", "category_id") and value in ("*", "!*"):
             clauses.append(f"i.{field} IS " + ("NULL" if value == "!*" else "NOT NULL"))
             continue
         if field in ("author_id", "assigned_to_id", "watcher_id"):
