@@ -23,7 +23,7 @@ MEMBERSHIPS = {
 
 
 def fields(targets, pid, project_status, access):
-    options = {"fixed_version_id": {"association": "fixed_version", "name": "ID", "field_format": "list"}}
+    options = {"fixed_version_id": {"association": "fixed_version", "name": "ID", "field_format": "historical_list"}}
     options.update(links.fields(pid))
     for key, (owner, name) in MEMBERSHIPS.items():
         options[key] = {"association": owner, "name": name, "field_format": "list"}
@@ -124,18 +124,11 @@ def _spent_time(access, op, values, args, today):
 def predicate(db, access, key, field, value, args, today):
     op, values = linked.expression(field, value) if isinstance(value, str) else value
     if field["field_format"] in links.OPERATORS:
-        return links.predicate(access, key, op, values, args)
+        return links.predicate(db, access, key, op, values, args)
     if key in MEMBERSHIPS:
         return _membership(db, access, key, op, values, args)
     if key == "spent_time":
         return _spent_time(access, op, values, args, today)
-    if key == "fixed_version_id":
-        if op in ("*", "!*") and values == [""]:
-            return "i.fixed_version_id IS NULL" if op == "!*" else "i.fixed_version_id IS NOT NULL"
-        if not all(re.fullmatch("[1-9][0-9]{0,17}", v) for v in values):
-            raise ValueError("Invalid version ID")
-        ids = _selection("i.fixed_version_id", op, values, args, numeric=True)
-        return f"(i.fixed_version_id IS NULL OR {ids})" if op == "!" else ids
     if key == "project.status":
         if set(values) - {"1", "5"}:
             raise ValueError("Invalid project status")

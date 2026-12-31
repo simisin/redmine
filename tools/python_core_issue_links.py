@@ -11,10 +11,12 @@ RELATION_LABELS = {
     "copied_to": "Copied to", "copied_from": "Copied from",
 }
 REVERSE = {"duplicated": "duplicates", "blocked": "blocks", "follows": "precedes", "copied_from": "copied_to"}
+HISTORY = {"ev": "Has been", "!ev": "Has never been", "cf": "Changed from"}
+HISTORY_FIELDS = {"status_id", "tracker_id", "priority_id", "assigned_to_id", "category_id", "fixed_version_id"}
 OPERATORS = {
     "relation": ("=!p", "=p", "!p", "*o", "!o", "!*", "*", "!", "="),
     "tree": ("!*", "*", "~", "="),
-    "category": ("!ev", "ev", "cf", "!*", "*", "!", "="),
+    "historical_list": (*HISTORY, "!*", "*", "!", "="),
 }
 ID = re.compile("[1-9][0-9]{0,17}")
 
@@ -25,7 +27,7 @@ def fields(pid):
         "child_id": {"association": "issue", "name": "Child ID", "field_format": "tree"},
     }
     if pid:
-        options["category_id"] = {"association": "issue", "name": "Category ID", "field_format": "category"}
+        options["category_id"] = {"association": "issue", "name": "Category ID", "field_format": "historical_list"}
     for key, name in RELATION_LABELS.items():
         options[key] = {"association": "issue", "name": name, "field_format": "relation"}
     return options
@@ -104,31 +106,62 @@ def _relation(key, op, values, args, visibility):
         WHERE r.relation_type=? AND {condition} AND {visible})"""
 
 
-def _category(access, op, values, args):
-    if op in ("*", "!*") and values == [""]:
-        return "i.category_id IS NULL" if op == "!*" else "i.category_id IS NOT NULL"
-    if not 1 <= len(values) <= 100 or not all(ID.fullmatch(v) for v in values):
-        raise ValueError("Invalid category IDs")
-    marks = ",".join("?" for _ in values)
-    current = f"i.category_id IN ({marks})"
-    if op in ("=", "!"):
-        args.extend(map(int, values))
-        return f"(i.category_id IS NULL OR NOT ({current}))" if op == "!" else current
-    if op not in ("ev", "!ev", "cf"):
-        raise ValueError("Invalid category comparison")
+def validate_history(key, op, values):
+    if key not in HISTORY_FIELDS or op not in HISTORY or not 1 <= len(values) <= 100:
+        raise ValueError("Invalid issue history filter")
+    if not all(ID.fullmatch(v) or (key == "assigned_to_id" and v == "me") for v in values):
+        raise ValueError("Invalid issue history ID")
+
+
+def history_expression(key, raw):
+    if key in HISTORY_FIELDS and raw.startswith(tuple(HISTORY)):
+        op, values = expression("historical_list", raw)
+        validate_history(key, op, values)
+        return op, values
+    return None
+
+
+def history(db, access, key, op, values, args):
+    validate_history(key, op, values)
+    ids = [str(access.uid or 0) if v == "me" else v for v in values]
+    groups = "me" in values and access.uid is not None
+    marks = ",".join("?" for _ in ids)
     scope = journal_scope(access.roles, args, access.caller)
-    args.extend(values)
+    args.extend((key, *ids))
+    old = f"d.old_value IN ({marks})"
+    if groups:
+        # Journal values are strings. Cast trusted group IDs, never legacy text.
+        cast = "CHAR" if getattr(db, "engine", None) == "mysql" else "TEXT"
+        old += f" OR d.old_value IN (SELECT CAST(group_id AS {cast}) FROM groups_users WHERE user_id=?)"
+        args.append(access.uid)
     previous = f"""EXISTS (SELECT 1 {scope} AND EXISTS (SELECT 1 FROM journal_details d
-        WHERE d.journal_id=j.id AND d.property='attr' AND d.prop_key='category_id' AND d.old_value IN ({marks})))"""
+        WHERE d.journal_id=j.id AND d.property='attr' AND d.prop_key=? AND ({old})))"""
     if op == "cf":
         return previous
-    args.extend(map(int, values))
+    current = f"i.{key} IN ({marks})"
+    args.extend(map(int, ids))
+    if groups:
+        current += " OR i.assigned_to_id IN (SELECT group_id FROM groups_users WHERE user_id=?)"
+        args.append(access.uid)
+    # Preserve Rails SQL NULL semantics for never-assigned and unversioned issues.
     return ("NOT " if op == "!ev" else "") + f"({previous} OR {current})"
 
 
-def predicate(access, key, op, values, args):
-    if key == "category_id":
-        return _category(access, op, values, args)
+def _optional_id(db, access, key, op, values, args):
+    if op in HISTORY:
+        return history(db, access, key, op, values, args)
+    if op in ("*", "!*") and values == [""]:
+        return f"i.{key} IS NULL" if op == "!*" else f"i.{key} IS NOT NULL"
+    if op not in ("=", "!") or not 1 <= len(values) <= 100 or not all(ID.fullmatch(v) for v in values):
+        raise ValueError("Invalid issue filter IDs")
+    args.extend(map(int, values))
+    current = f"i.{key} IN ({','.join('?' for _ in values)})"
+    return f"(i.{key} IS NULL OR NOT ({current}))" if op == "!" else current
+
+
+def predicate(db, access, key, op, values, args):
+    if key in ("category_id", "fixed_version_id"):
+        return _optional_id(db, access, key, op, values, args)
     if key in RELATION_LABELS:
         return _relation(key, op, values, args, access.visible())
     if key in ("parent_id", "child_id"):

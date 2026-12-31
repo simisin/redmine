@@ -13,11 +13,12 @@ from pathlib import Path
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document
 from python_core_auth import Caller, authenticated_snapshot
 from python_core_issue_includes import add_includes, issue_includes, issue_prose, relation_item, relations_for
+from python_core_issue_links import history, history_expression
 from python_core_locale import anonymous_name, caller_language
 import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
 from python_core_query_defaults import default_issue_query
-from python_core_queries import CONDITIONS, ISSUE_FILTER, apply_conditions, custom_group, query_page, saved_issue_query
+from python_core_queries import CONDITIONS, ISSUE_FILTER, TIMESTAMPS, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
     global_permission, project_visibility, resource_snapshot,
@@ -308,6 +309,13 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
     for field in sorted(FILTERS | {"issue_id"}):
         value = params.get(field, "open" if field == "status_id" else None)
         if value is None:
+            continue
+        try:
+            change = history_expression(field, value)
+        except ValueError as error:
+            raise InvalidProjectQuery from error
+        if change:
+            clauses.append(history(db, access, field, *change, args))
             continue
         if field == "status_id" and value in ("o", "open", "c", "closed", "*"):
             if value != "*":
@@ -680,7 +688,7 @@ def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search)
     key = str(project_id) if project_id else None
     if project_scope(db, key, access) != project_id:
         raise ProjectUnavailable
-    params = _issue_parameters(query, PARAMS | CONDITIONS, 10)
+    params = _issue_parameters(query, PARAMS | CONDITIONS, 10 + len(TIMESTAMPS))
     visible, args = access.visible()
     clauses = [visible]
     params, group, field, _, _ = _collection_scope(
@@ -704,6 +712,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     fields = 10 if render_calendar or listing else 8
     if session and (gantt or render_calendar):
         fields = 11
+    if listing or gantt or render_calendar:
+        fields += len(TIMESTAMPS)
     params = query_parameters(query, allowed) if detail else _issue_parameters(query, allowed, fields)
     direct = _direct_conditions(params, listing or render_calendar)
     requested = issue_includes(params.pop("include", ""), bool(detail))

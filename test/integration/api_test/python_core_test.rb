@@ -9242,6 +9242,48 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native issue history matches Rails changes and timestamp comparisons' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    User.current = User.find(1)
+    user = User.find(2)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, 2])
+    User.add_to_project(user, project, Role.find(1))
+    release = Version.generate!(:project => project)
+    attrs = {:project => project, :tracker_id => 1, :author => user, :status_id => 1}
+    issue = Issue.generate!(attrs.merge(:assigned_to => user, :fixed_version => release))
+    other = Issue.generate!(attrs.dup)
+    other.update_column(:updated_on, other.created_on)
+    priority = issue.priority_id
+    issue.init_journal(User.current)
+    issue.update!(:status_id => 2, :tracker_id => 2, :assigned_to => nil, :fixed_version => nil,
+                  :priority => IssuePriority.where.not(:id => priority).first)
+    issue.update_column(:updated_on, issue.created_on + 1.hour)
+    query = IssueQuery.generate!(
+      :project => project, :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {'status_id' => {:operator => 'cf', :values => %w[1 5]},
+                   'tracker_id' => {:operator => 'ev', :values => ['1']},
+                   'priority_id' => {:operator => 'cf', :values => [priority.to_s]},
+                   'assigned_to_id' => {:operator => 'cf', :values => [user.id.to_s]},
+                   'fixed_version_id' => {:operator => 'cf', :values => [release.id.to_s]},
+                   'updated_on' => {:operator => '*', :values => ['']}}
+    )
+    assert_equal [issue.id], query.issues.map(&:id)
+    User.current = nil
+    base = "/projects/#{project.id}/issues"
+    paths = [
+      "#{base}.json?query_id=#{query.id}", "#{base}.xml?status_id=ev1%7C5", "#{base}.json?status_id=cf1",
+      "#{base}.xml?tracker_id=!ev2", "#{base}.json?priority_id=cf#{priority}",
+      "#{base}.xml?assigned_to_id=ev#{user.id}", "#{base}.json?fixed_version_id=!ev#{release.id}",
+      "#{base}.xml?updated_on=!*", "#{base}.json?updated_on=*"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    query&.destroy!
+    project&.reload&.destroy!
+    token&.destroy!
+  end
+
   test 'native issue links match Rails hierarchy, category history and relation operators' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     User.current = User.find(1)
