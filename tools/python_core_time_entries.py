@@ -13,6 +13,7 @@ from pathlib import Path
 from python_catalog import LoginRequired, document
 import python_core_project_filters as project_filters
 import python_core_time_filters as custom
+from python_core_issue_links import tree
 from python_core_issues import Access, project_access, project_scope
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, query_parameters,
@@ -118,27 +119,6 @@ def _membership(field: str, op: str, values: list[str], args: list) -> str:
     return ("NOT " if op.startswith("!") else "") + f"EXISTS (SELECT 1 FROM {source} WHERE {predicate})"
 
 
-def _parent_condition(op, values, args, visibility):
-    visible, scope = visibility
-    if op == "!*" and values == [""]:
-        args.extend(scope)
-        return f"(i.parent_id IS NULL OR i.parent_id NOT IN (SELECT i.id FROM issues i WHERE {visible}))"
-    if op == "~" and len(values) == 1 and re.fullmatch(r"[1-9][0-9]{0,17}", values[0]):
-        args.extend((int(values[0]), *scope))
-        return ("i.id IN (SELECT child.id FROM issues child JOIN issues i ON child.root_id=i.root_id "
-                f"WHERE i.id=? AND {visible} AND child.lft>i.lft AND child.rgt<i.rgt)")
-    if op == "=" and len(values) == 1:
-        ids = values[0].split(",")
-        if len(ids) > 100 or not all(re.fullmatch(r"[1-9][0-9]{0,17}", v) for v in ids):
-            raise ValueError("Invalid parent IDs")
-        args.extend(map(int, ids))
-        visible = f"i.id IN ({','.join('?' for _ in ids)}) AND {visible}"
-    elif op != "*" or values != [""]:
-        raise ValueError("Invalid parent comparison")
-    args.extend(scope)
-    return f"i.parent_id IN (SELECT i.id FROM issues i WHERE {visible})"
-
-
 def _condition(field: str, op: str, values: list[str], args: list, uid: int | None,
                visibility=("FALSE", ())) -> str:
     if field == "project.status":
@@ -147,7 +127,9 @@ def _condition(field: str, op: str, values: list[str], args: list, uid: int | No
         args.extend(map(int, values))
         return f"p.status {'NOT IN' if op == '!' else 'IN'} ({','.join('?' for _ in values)})"
     if field == "issue.parent_id":
-        return _parent_condition(op, values, args, visibility)
+        if op == "~" and (len(values) != 1 or "," in values[0]):
+            raise ValueError("Expected one parent issue")
+        return tree("parent_id", op, values, args, visibility)
     if field == "issue.subject":
         return text_match("i.subject", op, values, args)
     if field == "issue.category_id" and op in ("*", "!*") and values == [""]:

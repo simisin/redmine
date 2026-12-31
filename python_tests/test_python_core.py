@@ -6259,8 +6259,11 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("/logout", response.text)
                 self.assertIn("Normal", response.text)
             for fmt in ("json", "xml"):
-                api = f"/projects/1/issues.{fmt}?category_id=1"
-                self.assertEqual(400, (await client.get(api, headers=key)).status_code)
+                api = f"/projects/1/issues.{fmt}?category_id=1&status_id=*"
+                response = await client.get(api, headers=key)
+                self.assertEqual(200, response.status_code)
+                self.assertIn(b"Visible child", response.content)
+                self.assertNotIn(b"Hidden issue", response.content)
             self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project'")
             self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
             await self._sign_in(client, password)
@@ -6360,8 +6363,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('id="issue-4"', listing.text)
             page = await client.get(root + "?category_id=%21%2A&status_id=*&per_page=1")
             self.assertIn('rel="next"', page.text)
-            self.assertIn('name="category_id"', page.text)
-            self.assertNotIn("/gantt?", page.text)
+            self.assertEqual(1, page.text.count('name="category_id"'))
+            self.assertIn("/gantt?", page.text)
             self.assertIn('href="/issues/1"', (await client.get("/issues/4")).text)
             for query in ("category_id=1&query_id=2", "assigned_to_id=1|2", "author_id=-1", "subproject_id=2",
                           "fixed_version_id=me", "category_id=1&category_id=2"):
@@ -23946,6 +23949,106 @@ Last & final' WHERE id=1;
             csv = await client.get(root + ".csv?query_id=6", headers=key)
             self.assertNotIn("entries", csv.text)
             self.assertNotIn("Project override", csv.text)
+
+    async def test_issue_links_visibility_direction_and_tree_depth(self):
+        _, key = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE issues SET rgt=6 WHERE id=1;
+            UPDATE issues SET root_id=1,parent_id=1,lft=2,rgt=5 WHERE id=5;
+            UPDATE issues SET root_id=1,parent_id=5,lft=3,rgt=4 WHERE id=2;
+            INSERT INTO issue_relations VALUES(4,1,5,'duplicates',NULL),(5,1,5,'copied_to',NULL);
+        """)
+        async with self._query_editor_client() as client:
+            async def ids(field, expression):
+                result = await client.get("/projects/1/issues.json", headers=key,
+                                          params={"status_id": "*", field: expression})
+                self.assertEqual(200, result.status_code, (field, expression))
+                body = result.json()
+                self.assertEqual(len(body["issues"]), body["total_count"])
+                return sorted(i["id"] for i in body["issues"])
+
+            for forward, reverse in (("duplicates", "duplicated"), ("copied_to", "copied_from")):
+                self.assertEqual([1], await ids(forward, "5,99"))
+                self.assertEqual([5], await ids(reverse, "=1"))
+                self.assertEqual([1], await ids(reverse, "!1"))
+                self.assertEqual([], await ids(forward, "*o"))
+                self.assertEqual([1, 5], await ids(forward, "!o"))
+            for field, value in (("blocks", "*"), ("blocks", "2"), ("blocks", "*o"), ("child_id", "2"),
+                                 ("child_id", "~2"), ("relates", "=p1"), ("parent_id", "5")):
+                self.assertEqual([], await ids(field, value), (field, value))
+            self.assertEqual([1, 5], await ids("blocks", "!*"))
+            self.assertEqual([5], await ids("child_id", "!*"))
+            self.assertEqual([1], await ids("child_id", "*"))
+            self.assertEqual([5], await ids("parent_id", "1,9"))
+            self.assertEqual([5], await ids("precedes", "*o"))
+            self.assertEqual([1], await ids("follows", "5"))
+            self.assertEqual([1], await ids("relates", "=p2"))
+            self.assertEqual([1], await ids("relates", "=!p1"))
+            self.assertEqual([5], await ids("relates", "!p2"))
+            self.assertEqual([5], await ids("relates", "!3"))
+            self.db.executescript("""
+                UPDATE issues SET is_private=0 WHERE id=2;
+                INSERT INTO issue_relations VALUES(6,1,5,'relates',NULL);
+            """)
+            self.assertEqual([1], await ids("blocks", "*o"))
+            self.assertEqual([2], await ids("blocked", "1"))
+            self.assertEqual([2, 5], await ids("parent_id", "~1,5"))
+            self.assertEqual([1], await ids("parent_id", "!*"))
+            self.assertEqual([5], await ids("child_id", "2"))
+            self.assertEqual([1, 5], await ids("child_id", "2,5"))
+            self.assertEqual([1, 5], await ids("child_id", "~2"))
+            self.assertEqual([1, 5], await ids("relates", "*"))
+            self.assertEqual([2], await ids("relates", "!*"))
+            self.assertEqual([2, 5], await ids("relates", "!5,3"))
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual([], await ids("relates", "=!p1"))
+            self.assertEqual([5], await ids("relates", "*o"))
+            for field, value in (("parent_id", "!1"), ("parent_id", "0"), ("parent_id", "~1,,2"),
+                                 ("child_id", "~2,5"), ("child_id", "2|5"), ("blocks", "!p3,4"),
+                                 ("blocked", "=p"), ("relates", "*o1"), ("relates", "!"), ("copies", "*"),
+                                 ("follows", "1" * 19), ("precedes", ",".join(["1"] * 101))):
+                response = await client.get("/issues.json", headers=key, params={field: value})
+                self.assertEqual(400, response.status_code, (field, value))
+
+    async def test_issue_links_category_history_and_saved_peer_revocation(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE issues SET category_id=1 WHERE id=1;
+            INSERT INTO journal_details VALUES(6,1,'attr','category_id','9','1'),(7,5,'attr','category_id','8','9');
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            base = "/projects/1/issues"
+            for value, expected in (("cf9", [1]), ("cf8", []), ("ev1", [1, 5]), ("ev8|9", [1]),
+                                    ("!ev9", [5]), ("!1", []), ("*", [1, 5]), ("!*", [])):
+                page = await client.get(base, params={"category_id": value, "status_id": "*"})
+                self.assertEqual(200, page.status_code, value)
+                self.assertEqual(expected, [i for i in (1, 2, 5) if f'id="issue-{i}"' in page.text], value)
+            self.assertEqual(400, (await client.get("/issues?category_id=1")).status_code)
+            for value in ("!ev", "ev0", "cf1,2", "*1"):
+                self.assertEqual(400, (await client.get(base, params={"category_id": value})).status_code)
+
+            params = {"category_id": "cf9", "relates": "=!p1", "child_id": "~5", "follows": "=p1",
+                      "blocks": "!o", "duplicates": "!p1"}
+            create = "/projects/1/queries"
+            form = await client.get(create + "/new", params=params)
+            fields = self._query_form_fields(form)
+            response = await client.post(create, data={**fields, **params, "query[name]": "Cross-project dependencies"},
+                                         headers={"Origin": "https://redmine.example"})
+            self.assertEqual(302, response.status_code)
+            path = response.headers["location"]
+            self.assertIn('id="issue-1"', (await client.get(path)).text)
+            edit = await client.get("/queries/" + path.split("=")[-1] + "/edit")
+            for name, value in params.items():
+                self.assertIn(f'name="{name}" maxlength="256" value="{value}"', edit.text)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            replay = await client.get(path)
+            self.assertEqual(200, replay.status_code)
+            self.assertNotIn('id="issue-1"', replay.text)
+            for ext in (".csv", ".atom"):
+                result = await client.get(path.replace("?", ext + "?"))
+                self.assertEqual(200, result.status_code)
+                self.assertNotIn(b"Paint", result.content)
 
     async def test_issue_membership_filters_match_groups_inherited_roles_and_unassigned(self):
         _, key = self._time_filter_credentials()

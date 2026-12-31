@@ -9242,6 +9242,47 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native issue links match Rails hierarchy, category history and relation operators' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    User.current = User.find(1)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    category = IssueCategory.create!(:project => project, :name => 'Design')
+    next_category = IssueCategory.create!(:project => project, :name => 'Review')
+    attrs = {:project => project, :tracker_id => 1, :author => User.current}
+    parent = Issue.generate!(attrs.dup)
+    branch = Issue.generate!(attrs.merge(:parent_issue_id => parent.id))
+    leaf = Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :category => category))
+    peer = Issue.generate!(attrs.dup)
+    leaf.init_journal(User.current)
+    leaf.update!(:category => next_category)
+    IssueRelation.create!(:issue_from => leaf, :issue_to => peer, :relation_type => 'blocks')
+    IssueRelation.create!(:issue_from => branch, :issue_to => peer, :relation_type => 'relates')
+    query = IssueQuery.generate!(
+      :project => project, :visibility => Query::VISIBILITY_PUBLIC,
+      :filters => {'parent_id' => {:operator => '~', :values => [parent.id.to_s]},
+                   'category_id' => {:operator => 'cf', :values => [category.id.to_s]},
+                   'blocks' => {:operator => '=p', :values => [project.id.to_s]}}
+    )
+    assert_equal [leaf.id], query.issues.map(&:id)
+    User.current = nil
+    base = "/projects/#{project.id}/issues"
+    paths = [
+      "#{base}.json?query_id=#{query.id}", "#{base}.xml?parent_id=~#{parent.id},#{branch.id}",
+      "#{base}.json?child_id=~#{leaf.id}", "#{base}.xml?child_id=#{branch.id},#{leaf.id}",
+      "#{base}.json?parent_id=!*", "#{base}.xml?child_id=*", "#{base}.json?category_id=ev#{category.id}",
+      "#{base}.xml?category_id=!ev#{category.id}", "#{base}.json?category_id=!#{category.id}",
+      "#{base}.xml?relates=*", "#{base}.json?relates=!#{peer.id}", "#{base}.xml?relates=!o",
+      "#{base}.json?blocks=*o", "#{base}.xml?blocked=#{leaf.id}", "#{base}.json?relates=!p#{project.id}",
+      "#{base}.xml?relates=%3D!p#{project.id}", "#{base}.json?blocks=!*&child_id=!*"
+    ]
+    assert_authenticated_parity(paths, 'X-Redmine-API-Key' => token.value)
+  ensure
+    User.current = nil
+    query&.destroy!
+    project&.reload&.destroy!
+    token&.destroy!
+  end
+
   test 'native issue membership and spent time match Rails direct and saved filters' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     project = Project.find(1)

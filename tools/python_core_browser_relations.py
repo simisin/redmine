@@ -10,6 +10,7 @@ from python_core_field_forms import revision
 from python_core_issue_bulk_form import page
 from python_core_issue_columns import related_table
 from python_core_issue_includes import RELATION_TYPES, _rows, relations_for
+from python_core_issue_links import RELATION_LABELS as LABELS
 from python_core_issues import _marks, editor_snapshot, project_access
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_relation_writes import OTHER, _delete, _issue, _manages, _targets, create_relations
@@ -21,11 +22,6 @@ from python_core_writes import (
 )
 
 RELATION_FORM = re.compile(r"/(?:issues/(?P<issue>[1-9][0-9]{0,18})/relations|relations/(?P<id>[1-9][0-9]{0,18}))")
-LABELS = {
-    "relates": "Related to", "duplicates": "Duplicates", "duplicated": "Duplicated by",
-    "blocks": "Blocks", "blocked": "Blocked by", "precedes": "Precedes", "follows": "Follows",
-    "copied_to": "Copied to", "copied_from": "Copied from",
-}
 STYLE = """
 nav,.add,li{display:flex;flex-wrap:wrap;align-items:center;gap:.8rem}
 ul{list-style:none;padding:0}li{border-bottom:1px solid #dce4ed;padding:.65rem 0;justify-content:space-between}

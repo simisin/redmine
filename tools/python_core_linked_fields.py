@@ -3,6 +3,7 @@
 
 import re
 
+import python_core_issue_links as links
 from python_core_projects import VERSION_SHARING, project_visibility
 from python_core_queries import custom_condition, custom_expression
 from python_core_ranges import range_condition
@@ -85,6 +86,8 @@ def expand(db, access, fields, requested, targets=None):
 
 def expression(field, raw):
     kind = field.get("target", field)["field_format"]
+    if kind in links.OPERATORS:
+        return links.expression(kind, raw)
     return custom_expression("list" if kind in (*RECORDS, "status") else kind, raw)
 
 

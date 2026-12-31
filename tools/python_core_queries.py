@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from python_core_auth import Caller
+from python_core_issue_links import RELATION_LABELS
 import python_core_project_filters as project_filters
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination
 from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
@@ -25,6 +26,7 @@ ISSUE_FILTER = re.compile(
     PRIMARY_FIELD + r"|(?:project|author|assigned_to|fixed_version)\.cf_[1-9][0-9]{0,17}"
     r"|fixed_version\.(?:due_date|status)|fixed_version_id|project\.status"
     r"|author\.(?:group|role)|member_of_group|assigned_to_role|spent_time"
+    r"|category_id|parent_id|child_id|" + "|".join(RELATION_LABELS)
 )
 ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "watcher_id", "is_private"}
 CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()

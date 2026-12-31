@@ -34,7 +34,7 @@ ISSUE_LIST_PATH = re.compile(
 )
 SCRIPT = Path(__file__).with_suffix(".js")
 FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
-REPORT_FILTERS = {"category_id": "Category", "subproject_id": "Subprojects"}
+REPORT_FILTERS = {"subproject_id": "Subprojects"}
 LIST_EXTRA = ("without_default", "author_id", *REPORT_FILTERS)
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
         "priority:desc": "Highest priority", "subject": "Subject A–Z", "status": "Status",
@@ -161,8 +161,7 @@ def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers,
         for field, label in REPORT_FILTERS.items():
             if field in params:
                 value = params[field]
-                choice = ("Excluded" if field == "subproject_id" else "None") if value == "!*" else f"#{value}"
-                parts.append(_select(field, label, {"": "Any", value: choice}, value))
+                parts.append(_select(field, label, {"": "Any", "!*": "Excluded"}, value))
         sorts = SORT
     sizes = {str(n): str(n) for n in sorted({*page_sizes, limit})}
     sort = params.get("sort", "" if "query_id" in params else "id:desc")
@@ -403,8 +402,7 @@ def list_query(route, params, *, dashboard=False, profiles=False):
         if params.get(name) == "":
             del params[name]
     for name in REPORT_FILTERS.keys() & params.keys():
-        if (not dashboard or not key or "search_field" in params
-                or params[name] != "!*" and (name == "subproject_id" or not re.fullmatch("[1-9][0-9]{0,17}", params[name]))):
+        if not dashboard or not key or "search_field" in params or params[name] != "!*":
             raise InvalidProjectQuery
 
     def principal(name):

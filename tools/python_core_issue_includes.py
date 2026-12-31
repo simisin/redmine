@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from python_catalog import MAX_ROWS, MAX_VALUES, _boolean
 from python_core_attachments import ResolveNames, add_attachments
+from python_core_issue_links import RELATION_LABELS
 from python_core_projects import InvalidProjectQuery, permissions_for, project_roles, project_visibility, timestamp
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
@@ -20,10 +21,7 @@ if TYPE_CHECKING:
 
 MAX_DEPTH = 32
 MAX_ISSUE_PROSE = 48 * 1024
-RELATION_TYPES = (
-    "relates", "duplicates", "duplicated", "blocks", "blocked", "precedes", "follows",
-    "copied_to", "copied_from",
-)
+RELATION_TYPES = tuple(RELATION_LABELS)
 
 
 def issue_includes(value: str, detail: bool) -> set[str]:
