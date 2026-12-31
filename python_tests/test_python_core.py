@@ -9942,6 +9942,61 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((2,), self.db.execute(
                 "SELECT count(*) FROM comments WHERE commented_id=1 AND content='Test' AND author_id=21").fetchone())
 
+    def test_mention_logins_follow_rails_boundaries_and_formatting(self):
+        cases = {
+            "Hello (@first), @second...": {"first", "second"},
+            "確認@other、お願いします": {"other"},
+            "A@other @other/part @other://link @other!next": set(),
+            "Hi @dev-team@example.test. @name_2\n@name_2": {"dev-team@example.test", "name_2"},
+            "@other💡 @other\u00a0 @other！": {"other"},
+            "@other💡 @other\u00a0": set(),
+            "@a+@b @c.@d": {"a", "b", "c", "d"},
+            "Header\r\n> @hidden\r\n@visible": set(),
+            "Header\r\n> @hidden\r\n @visible": {"visible"},
+            "~~~\n@hidden\n~~~ @visible": {"visible"},
+            "\x60\x60\x60@hidden\x60\x60\x60 @visible": {"visible"},
+        }
+        for text, expected in cases.items():
+            self.assertEqual(expected, issue_mail._mention_logins(text, "common_mark"), text)
+        text = "<pre>@hidden </pre> @visible"
+        self.assertEqual({"visible"}, issue_mail._mention_logins(text, "textile"))
+        self.assertEqual({"hidden", "visible"}, issue_mail._mention_logins(text, "none"))
+        self.assertEqual({"other"}, issue_mail._mention_logins("@other " * 101, "none"))
+        with self.assertRaisesRegex(ValueError, "Too many mentions"):
+            issue_mail._mention_logins(" ".join(f"@user{n}" for n in range(101)), "none")
+
+    async def test_issue_mentions_recheck_recipients_and_private_notes(self):
+        _, key, _ = self._update_credentials()
+        self.db.executescript("""
+            UPDATE members SET mail_notification=0 WHERE user_id=23;
+            UPDATE settings SET value='---\n- issue_added\n- issue_updated\n' WHERE name='notified_events';
+            UPDATE users SET login='reader@example.test' WHERE id=23;
+        """)
+        async with self._issue_editor_client(issue_write_mode="oauth+api-key") as client:
+            text = "確認@reader@example.test、お願いします"
+            body = {"issue": {"project_id": 1, "subject": "Mention", "description": text}}
+            self.assertEqual(201, (await client.post("/issues.json", headers=key, json=body)).status_code)
+            self.assertEqual("reader@example.test", issue_mail.queue.claim(self.path)[1]["To"])
+            self.assertIsNone(issue_mail.queue.claim(self.path))
+            path = "/issues/6.json"
+
+            async def update(**attrs):
+                response = await client.patch(path, headers=key, json={"issue": attrs})
+                self.assertEqual(204, response.status_code)
+
+            await update(description="Reworded (@reader@example.test),")
+            self.assertIsNone(issue_mail.updates.claim(self.path))
+            await update(notes=text, private_notes=True)
+            self.assertIsNone(issue_mail.updates.claim(self.path))
+            await update(notes=text + " @reader@example.test")
+            self.assertEqual("reader@example.test", issue_mail.updates.claim(self.path)[1]["To"])
+            self.assertIsNone(issue_mail.updates.claim(self.path))
+            await update(notes="Again " + text)
+            self.db.executescript("UPDATE users SET mail_notification='none' WHERE id=23;")
+            self.assertIsNone(issue_mail.updates.claim(self.path)[1])
+            await update(notes="Muted " + text)
+            self.assertIsNone(issue_mail.updates.claim(self.path))
+
     async def test_issue_create_atomic_upload_watcher_mail_and_webhook(self):
         oauth, key, root = self._creation_credentials()
         async with self._account_client(files=root, issue_write_mode="oauth+api-key", attachment_write_mode="oauth",
@@ -20384,11 +20439,11 @@ Last & final' WHERE id=1;
         webhooks.initialize(self.path)
         path = "/projects/1/wiki/Plain.json"
         async with self._account_client(wiki_write_mode="oauth+api-key") as client:
-            data = {"wiki_page": {"text": "Hi @other"}}
+            data = {"wiki_page": {"text": "確認@other、お願いします"}}
             self.assertEqual(201, (await client.put(path, headers=oauth, json=data)).status_code)
             webhooks.initialize(self.path)
             self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
-            self.assertEqual((b"Hi @other", ""), self.db.execute(
+            self.assertEqual(("確認@other、お願いします".encode(), ""), self.db.execute(
                 "SELECT data,compression FROM wiki_content_versions WHERE page_id=4").fetchone())
             self.assertEqual("reader@example.test", wiki_mail.queue.claim(self.path)[1]["To"])
             edits = await asyncio.gather(*(client.patch(path, headers=key, json={

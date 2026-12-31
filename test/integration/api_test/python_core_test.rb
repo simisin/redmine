@@ -1003,6 +1003,50 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue updates match Rails mention recipients across descriptions and journal notes' do
+    https!
+    actor = User.generate!(:language => 'en', :admin => true)
+    actor.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :login => 'mention-reader@example.test', :mail_notification => 'only_my_events')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues])
+    User.add_to_project(reader, project, role)
+    headers = {'X-Redmine-API-Key' => Token.create!(:user => actor, :action => 'api').value}
+    with_settings(:notified_events => %w[issue_added issue_updated], :webhooks_enabled => '0',
+                  :text_formatting => 'common_mark', :protocol => 'https', :host_name => 'redmine.example') do
+      issue = Issue.generate!(:project => project, :author => actor, :tracker_id => 1, :status_id => 1)
+      path = "/issues/#{issue.id}.json"
+      mention = "@#{reader.login}"
+      text = "確認#{mention}、お願いします"
+      attrs = {:project_id => project.id, :subject => 'Mention', :description => text}
+      steps = [
+        [:post, '/issues.json', attrs, 201],
+        [:patch, path, {:description => "(#{mention}),"}, 204],
+        [:patch, path, {:description => text}, 204],
+        [:patch, path, {:notes => "~~~\n#{mention}\n~~~"}, 204],
+        [:patch, path, {:notes => text, :private_notes => true}, 204],
+        [:patch, path, {:notes => "#{text} #{mention}."}, 204]
+      ]
+      clear_enqueued_jobs
+      before = ActionMailer::Base.deliveries.size
+      recipients = []
+      assert_resource_writes(steps, headers, :issue, []) do |target, result|
+        perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+        messages = ActionMailer::Base.deliveries.drop(before)
+        before += messages.size
+        recipients << messages.flat_map(&:to)
+        assert_equal recipients.last, result.fetch('notification_mail').map(&:first), target
+      end
+      assert_equal [[reader.mail], [reader.mail], [], [], [], [reader.mail]], recipients
+    end
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    reader&.destroy!
+    actor&.destroy!
+    role&.destroy!
+  end
+
   test 'issue updates compare journal mail and webhook arguments with Rails' do
     https!
     user = User.generate!(:language => 'en', :admin => true)

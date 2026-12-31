@@ -9,6 +9,8 @@ from html import escape
 from pathlib import Path
 import re
 import sqlite3
+import string
+import unicodedata
 
 from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation
 from python_core_auth import Caller
@@ -38,19 +40,46 @@ def mail_enabled(db):
     return not events or "issue_added" in _list_values(events[0])
 
 
-def _mentions(db, description, author):
-    if not description or "@" not in description:
+# Redmine::Acts::Mentionable uses ASCII word boundaries and case-insensitive
+# Latin ranges (including the long s and Kelvin sign) with POSIX punctuation.
+_PUNCT = f"[{re.escape(string.punctuation)}]"
+_MENTION = re.compile(
+    r"(?:^|\W)@([\w@.\-\u017f\u212a]*?)"
+    rf"(?={_PUNCT}[^\w/\u017f\u212a]|\s|{_PUNCT}?$)",
+    re.ASCII | re.MULTILINE,
+)
+
+
+def _mention_logins(text, formatting):
+    if not text or "@" not in text:
         return set()
-    setting = db.execute("SELECT value FROM settings WHERE name='text_formatting'").fetchone()
-    formatting = setting[0] if setting else "common_mark"
-    text = re.sub(r"\r\n(?:>\s)+.*?\r\n", "", description, flags=re.S)
+    text = re.sub(r"\r\n(?:>\s)+.*?\r\n", "", text, flags=re.S | re.ASCII)
     if formatting == "textile":
         text = re.sub(r"<pre>.*?</pre>", "", text, flags=re.S)
     if formatting == "common_mark":
         text = re.sub(r"(?:~~~|\x60{3}).*?(?:~~~|\x60{3})", "", text, flags=re.S)
-    names = set(re.findall(r"(?<!\w)@([A-Za-z0-9_@.-]+?)(?=[^\w\s/]?(?:\s|$))", text))
-    if len(names) > 100:
-        raise ValueError("Too many mentions")
+    # Python re has no POSIX punctuation class. Map non-ASCII punctuation
+    # only in this temporary scan buffer. No login character is replaced.
+    if not text.isascii():
+        text = "".join("!" if not c.isascii() and unicodedata.category(c).startswith("P") else c for c in text)
+    names = set()
+    for match in _MENTION.finditer(text):
+        if name := match[1]:
+            names.add(name)
+            if len(names) > 100:
+                raise ValueError("Too many mentions")
+    return names
+
+
+def _mentions(db, description, author, *, previous=None):
+    if not description or "@" not in description:
+        return set()
+    setting = db.execute("SELECT value FROM settings WHERE name='text_formatting'").fetchone()
+    formatting = setting[0] if setting else "common_mark"
+    # Subtract literal logins before a case-insensitive DB can collapse spelling changes.
+    names = _mention_logins(description, formatting) - _mention_logins(previous, formatting)
+    if not names:
+        return set()
     users = _rows(db, f"SELECT id FROM users WHERE type='User' AND status=1 AND login IN ({_marks(names)})",
                   tuple(names))
     return {uid for uid, in users if principal_visible(db, uid, author)}
@@ -146,7 +175,7 @@ def _event(db, issue, actor, jid):
     mentions = _mentions(db, journal["notes"], actor)
     if "description" in changes:
         old, new = changes["description"]
-        mentions.update(_mentions(db, new, actor) - _mentions(db, old, actor))
+        mentions.update(_mentions(db, new, actor, previous=old))
     previous = changes.get("assigned_to_id", (None, None))[0]
     return dict(id=jid, previous=int(previous) if previous else None, mentioned=mentions,
                 private=journal["private_notes"], stamp=journal["updated_on"] or journal["created_on"], status="status_id" in changes)
