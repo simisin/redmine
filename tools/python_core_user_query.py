@@ -32,7 +32,7 @@ def index_parameters(query: bytes, target: str):
         allowed -= {"include", "nometa"}
     if target == "csv":
         allowed.update({"query_name", "encoding", "field_separator", "per_page"})
-    params, columns, explicit = list_parameters(query, allowed, CUSTOM_FIELD, csv=target == "csv")
+    params, columns, explicit = list_parameters(query, allowed, CUSTOM_FIELD, allow_columns=target == "csv")
     if params.get("group_by") or params.get("field_separator", "") not in ("", ",", ";", "."):
         raise InvalidProjectQuery
     if explicit is not None:

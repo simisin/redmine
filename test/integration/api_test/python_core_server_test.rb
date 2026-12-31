@@ -56,6 +56,36 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'direct project filter arrays follow Rails membership and bookmark changes' do
+    https!
+    user = User.generate!(:language => 'en')
+    project = Project.generate!(:is_public => false)
+    membership = User.add_to_project(user, project, Role.find(1))
+    key = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => key.value}
+    user.pref[:bookmarked_project_ids] = "1,#{project.id}"
+    user.pref.save!
+    paths = %w[
+      /projects.json?f[]=&limit=2&group_by=is_public&sort=identifier
+      /projects.xml?f[]=&group_by=is_public&sort=name,is_public:desc
+      /projects.json?f[]=id&op[id]=%3D&v[id][]=mine
+      /projects.xml?fields[]=id&operators[id]=%3D&values[id][]=bookmarks
+      /projects.json?f[]=id&op[id]=%3D&v[id][]=mine&v[id][]=1&include=enabled_modules
+      /projects.xml?f[]=is_public&op[is_public]=%3D&v[is_public][]=0
+      /projects.json?f[]=parent_id&op[parent_id]=!&v[parent_id][]=1&sort=identifier
+      /projects.xml?f[]=name&op[name]=~&v[name][]=cook
+    ]
+    compare_reads(paths, headers)
+    membership.destroy!
+    user.pref[:bookmarked_project_ids] = '3'
+    user.pref.save!
+    compare_reads(paths, headers)
+  ensure
+    https!(false)
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
   test 'direct filter arrays match Rails on committed issue and time entry rows' do
     https!
     @time = true

@@ -3,14 +3,14 @@
 
 from dataclasses import dataclass
 import re
-from urllib.parse import parse_qsl
 
 from python_catalog import MAX_ROWS, MAX_VALUES
+from python_core_filter_arrays import list_parameters
 from python_core_issue_columns import _preferences
 from python_core_issues import _list_sizes, _marks
 from python_core_membership_writes import bounded_rows
 from python_core_projects import (
-    ALL_PROJECTS, PROJECT_FIELD, PROJECT_FIELDS, SELECT, SORT_COLUMNS,
+    ALL_PROJECTS, PROJECT_FIELD, PROJECT_FIELDS, SELECT, project_order,
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_visibility,
 )
 from python_core_queries import custom_condition, custom_expression, query_scope, saved_filters, saved_query, saved_sort
@@ -29,31 +29,19 @@ COLUMNS = {
 DEFAULT_COLUMNS = ["name", "identifier", "short_description"]
 FIELDS = PROJECT_FIELDS | {"id", "status", "is_public"}
 PARAMS = {"name_match", "jump", "page", "per_page", "sort", "query_id", "without_default", "set_filter", "display_type", "group_by"}
-MULTI = re.compile(r"(?:v|op)\[([a-z_0-9]+)\](?:\[\])?")
 
 
 def parameters(query, csv):
-    if len(query) > 8192:
-        raise InvalidProjectQuery
-    try:
-        pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=300, errors="strict")
-    except ValueError as exc:
-        raise InvalidProjectQuery from exc
-    params = {}
     allowed = PARAMS | FIELDS | ({"encoding", "field_separator"} if csv else set())
-    for key, value in pairs:
-        if key in ("f[]", "c[]") or MULTI.fullmatch(key) and key.startswith("v[") and key.endswith("[]"):
-            if key == "f[]" and not value:
-                params.setdefault(key, [])
-            if value or key.startswith("v["):
-                params.setdefault(key, []).append(value)
-        elif key in allowed or re.fullmatch(r"cf_[1-9][0-9]*|op\[[a-z_0-9]+\]", key):
-            if key in params:
-                raise InvalidProjectQuery
-            params[key] = value
-        else:
-            raise InvalidProjectQuery
+    # Older directory links omit the equality operator. REST lists require it.
+    params, columns, explicit = list_parameters(query, allowed, PROJECT_FIELD, allow_columns=True, default_operator="=")
+    if columns:
+        params["c[]"] = columns
+    if explicit is not None:
+        params["f[]"] = list(explicit)
+        for name, (op, values) in explicit.items():
+            params[f"op[{name}]"] = op
+            params[f"v[{name}][]"] = values
     return params
 
 
@@ -67,7 +55,7 @@ def _queries(db, caller, params, settings, admin):
     # from the sidebar. Only unavailable preferences may fall back silently.
     if raw:
         saved_query(db, kind, raw, None, caller, {})
-    elif not admin and "set_filter" not in params and not params.get("without_default"):
+    elif not admin and "f[]" not in params and "set_filter" not in params and not params.get("without_default"):
         raw = stored_option(db, caller.uid, "default_project_query")
         if raw:
             try:
@@ -108,23 +96,20 @@ def _columns(settings, params, row, fields):
 
 def _filters(params, saved, fields, admin):
     filters = saved_filters(saved["filters"]) if saved and saved["filters"] else {}
-    default_active = "f[]" not in params if admin else "set_filter" not in params and not params.get("without_default")
-    if not saved and default_active:
+    default_active = admin or ("set_filter" not in params and not params.get("without_default"))
+    if not saved and "f[]" not in params and default_active:
         filters["status"] = ("=", ["1"])
     allowed = FIELDS | fields.keys()
     keys = params.get("f[]", [])
-    if set(keys) - allowed or len(set(keys)) != len(keys):
+    if set(keys) - allowed:
         raise InvalidProjectQuery
     for key in params:
         if key.startswith("cf_") and key not in fields:
             raise InvalidProjectQuery
-        match = MULTI.fullmatch(key)
-        if match and match[1] not in keys:
-            raise InvalidProjectQuery
     for name in keys:
         if name in params:
             raise InvalidProjectQuery
-        filters[name] = (params.get(f"op[{name}]", "="), params.get(f"v[{name}][]", [""]))
+        filters[name] = (params[f"op[{name}]"], params[f"v[{name}][]"])
     match = params.get("name_match", "exact")
     if match not in ("exact", "contains"):
         raise InvalidProjectQuery
@@ -156,6 +141,8 @@ def _condition(key, expr, args, today, fields, mine, bookmarks, statuses):
         return range_condition("date_past", "p." + key, op, values, args, today)
     column = "parent.id" if key == "parent_id" else "p." + key
     if key == "parent_id" and op in ("*", "!*"):
+        if values != [""]:
+            raise InvalidProjectQuery
         return "parent.id IS NOT NULL" if op == "*" else "parent.id IS NULL"
     if op not in ("=", "!") or not 1 <= len(values) <= 100:
         raise InvalidProjectQuery
@@ -172,25 +159,9 @@ def _condition(key, expr, args, today, fields, mine, bookmarks, statuses):
     if not ids:
         return "FALSE" if op == "=" else "TRUE"
     args.extend(ids)
-    return f'{column} {"NOT IN" if op == "!" else "IN"} ({_marks(ids)})'
-
-
-def _order(sort, group, atom):
-    if atom:
-        return "p.created_on DESC,p.lft"
-    order = ["p.is_public"] if group else []
-    terms = sort.split(",") if sort else []
-    if len(terms) > 3:
-        raise InvalidProjectQuery
-    for term in terms:
-        key, _, direction = term.partition(":")
-        if key not in SORT_COLUMNS and key != "parent_id" or direction not in ("", "asc", "desc"):
-            raise InvalidProjectQuery
-        if key == "parent_id":
-            order.append("p.lft")
-        else:
-            order.append("p." + SORT_COLUMNS[key] + (" DESC" if direction == "desc" else " ASC"))
-    return ",".join([*order, "p.lft"])
+    if op == "!":
+        return f"({column} IS NULL OR {column} NOT IN ({_marks(ids)}))"
+    return f"{column} IN ({_marks(ids)})"
 
 
 @dataclass
@@ -224,28 +195,36 @@ def _memberships(db, caller):
 
 def api_conditions(db, caller, query, language):
     """Evaluate explicit project searches without consulting browser defaults."""
-    order = query.order
+    sort, group = query.sort, query.group
     if query.query_id is None:
-        filters = dict(query.expressions)
+        filters = {key: raw if isinstance(raw, str) else (raw[0], list(raw[1]))
+                   for key, raw in query.expressions}
     else:
         saved = saved_query(db, "ProjectQuery", query.query_id, None, caller, {})
         filters = saved_filters(saved["filters"])
         group = saved["group_by"] or ""
         if group not in ("", "is_public"):
             raise ValueError("Unsupported saved project group")
-        if order is None:
-            order = _order(saved_sort(saved["sort_criteria"], ""), group, False)
-        elif group:
-            order = "p.is_public," + order
+        if sort is None:
+            sort = saved_sort(saved["sort_criteria"], "")
+    order = project_order(sort or "", group)
     dynamic = {key for key in filters if PROJECT_FIELD.fullmatch(key)}
     fields = _fields(db) if dynamic else {}
     if len(dynamic) > 16 or filters.keys() - (FIELDS | fields.keys()):
         if query.query_id is not None:
             raise ValueError("Unsupported saved project filters")
         raise InvalidProjectQuery
-    scopes = filters.keys() & {"id", "parent_id"}
-    mine = _memberships(db, caller) if caller and scopes else set()
-    bookmarks = _bookmarks(db, caller) if caller and scopes else ()
+    choices = set()
+    for key in filters.keys() & {"id", "parent_id"}:
+        raw = filters[key]
+        if isinstance(raw, str):
+            try:
+                filters[key] = expression(key, raw, fields)
+            except ValueError as error:
+                raise InvalidProjectQuery from error
+        choices.update(filters[key][1])
+    mine = _memberships(db, caller) if caller and "mine" in choices else set()
+    bookmarks = _bookmarks(db, caller) if caller and "bookmarks" in choices else ()
     dates = QueryDates(db, caller.uid if caller else None, language)
     args = []
     try:
@@ -294,7 +273,7 @@ def directory(db, caller, params, fmt, settings, language, *, admin=False):
         raise InvalidProjectQuery from exc
     if len(args) > MAX_VALUES:
         raise InvalidProjectQuery
-    order = _order(sort, group, fmt == "atom")
+    order = project_order(sort, group, fmt == "atom")
     source = (ALL_PROJECTS if admin else SELECT).format(parent_visible=parent) + " WHERE " + " AND ".join(f"({c})" for c in conditions)
     page = identifier(params.get("page", "1"))
     per_page = identifier(params["per_page"]) if "per_page" in params else _list_sizes(db)[0]

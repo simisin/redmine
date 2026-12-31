@@ -5946,6 +5946,26 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native project filter arrays match Rails scopes, ordering and paging' do
+    project = Project.find(1)
+    original = project.attributes.slice('status', 'created_on')
+    project.update_columns(:status => 5, :created_on => Time.zone.local(2019, 3, 2, 12))
+    paths = %w[
+      /projects.json?set_filter=1 /projects.xml?f[]=
+      /projects.json?fields[]=status&operators[status]=%3D&values[status][]=1&values[status][]=5
+      /projects.xml?f[]=status&op[status]=!&v[status][]=1&include=trackers
+      /projects.json?f[]=parent_id&op[parent_id]=!&v[parent_id][]=1&limit=2
+      /projects.xml?f[]=parent_id&op[parent_id]=%3D&v[parent_id][]=1
+      /projects.json?f[]=name&op[name]=~&v[name][]=cook&nometa=1
+      /projects.xml?f[]=created_on&op[created_on]=%3E%3C&v[created_on][]=2019-03-01&v[created_on][]=2019-03-02
+      /projects.json?f[]=id&op[id]=%3D&v[id][]=1&v[id][]=3&limit=1&page=2&sort=identifier
+      /projects.xml?f[]=is_public&op[is_public]=%3D&v[is_public][]=1&f[]=status&op[status]=!&v[status][]=5
+    ]
+    assert_catalog_parity(paths)
+  ensure
+    project&.update_columns(original)
+  end
+
   test 'native projects match Rails tree order, pagination, identifiers and includes' do
     paths = %w[
       /projects.json /projects.xml /projects/1.json /projects/ecookbook.xml

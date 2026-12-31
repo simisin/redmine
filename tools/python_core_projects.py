@@ -18,6 +18,7 @@ from python_catalog import (
     custom_field, document, public_snapshot,
 )
 from python_core_auth import Caller, UnknownApiKey, authenticated_snapshot
+from python_core_filter_arrays import InvalidProjectQuery, api_parameters
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -29,7 +30,7 @@ SORT_COLUMNS = {
 }
 PROJECT_FIELDS = {"name", "description", "parent_id", "created_on", "updated_on"}
 INDEX_PARAMETERS = PROJECT_FIELDS | {"page", "offset", "limit", "sort", "nometa", "status", "include", "id",
-                                     "is_public", "query_id"}
+                                     "is_public", "query_id", "group_by"}
 PROJECT_FIELD = re.compile(r"cf_[1-9][0-9]{0,17}")
 ALL_PROJECTS = """
     SELECT p.id, p.name, p.identifier, p.description, p.homepage, p.status, p.is_public,
@@ -38,10 +39,6 @@ ALL_PROJECTS = """
     FROM projects p LEFT JOIN projects parent ON parent.id = p.parent_id
 """
 SELECT = ALL_PROJECTS + " AND parent.status IN (1, 5) AND {parent_visible}"
-
-
-class InvalidProjectQuery(Exception):
-    """Unsupported parameters must never turn into an unfiltered query."""
 
 
 class ProjectNotFound(Exception):
@@ -58,19 +55,26 @@ def _number(value: str) -> int:
     return int(value)
 
 
-def _order(value: str) -> str:
+def project_order(sort: str, group: str = "", atom: bool = False) -> str:
+    if atom:
+        return "p.created_on DESC,p.lft"
+    terms = sort.split(",") if sort else []
+    if len(terms) > 3 or group not in ("", "is_public"):
+        raise InvalidProjectQuery
     order = []
-    if value:
-        terms = value.split(",")
-        if len(terms) > 3:
+    group_order = None
+    for term in terms:
+        key, _, direction = term.partition(":")
+        if (key not in SORT_COLUMNS and key != "parent_id") or direction not in ("", "asc", "desc"):
             raise InvalidProjectQuery
-        for term in terms:
-            key, _, direction = term.partition(":")
-            if key not in SORT_COLUMNS or direction not in ("", "asc", "desc"):
-                raise InvalidProjectQuery
-            order.append("p." + SORT_COLUMNS[key] + (" DESC" if direction == "desc" else " ASC"))
-    order.append("p.lft ASC")
-    return ", ".join(order)
+        clause = "p.lft" if key == "parent_id" else "p." + SORT_COLUMNS[key] + (" DESC" if direction == "desc" else " ASC")
+        if key == group:
+            group_order = group_order or clause
+        else:
+            order.append(clause)
+    if group:
+        order.insert(0, group_order or "p.is_public ASC")
+    return ", ".join([*order, "p.lft ASC"])
 
 
 def query_parameters(query: bytes, allowed: set[str], *, extra: re.Pattern | None = None,
@@ -108,26 +112,34 @@ class ProjectQuery:
     limit: int
     nometa: bool
     statuses: tuple[int, ...]
-    order: str | None
+    sort: str | None
+    group: str
     filters: tuple[tuple[str, str, tuple[int, ...]], ...]
-    expressions: tuple[tuple[str, str], ...]
+    expressions: tuple[tuple[str, str | tuple[str, tuple[str, ...]]], ...]
     query_id: str | None
 
     @classmethod
     def parse(cls, route: re.Match[str], query: bytes, nometa: bool) -> ProjectQuery:
         key, fmt = route.groups()
-        params = query_parameters(query, INDEX_PARAMETERS if key is None else {"include"},
-                                  extra=PROJECT_FIELD if key is None else None, max_fields=len(INDEX_PARAMETERS) + 16)
-        expressions = tuple((k, v) for k, v in params.items() if k in PROJECT_FIELDS or PROJECT_FIELD.fullmatch(k))
+        explicit = None
+        if key is None:
+            params, explicit = api_parameters(query, INDEX_PARAMETERS, PROJECT_FIELD, len(INDEX_PARAMETERS))
+        else:
+            params = query_parameters(query, {"include"})
+        if explicit is None:
+            expressions = tuple((k, v) for k, v in params.items() if k in PROJECT_FIELDS or PROJECT_FIELD.fullmatch(k))
+        else:
+            # Keep operands separate, including literal pipes and leading operators.
+            expressions = tuple((k, (op, tuple(values))) for k, (op, values) in explicit.items())
         if sum(k.startswith("cf_") for k, _ in expressions) > 16 or any(not value for _, value in expressions):
             raise InvalidProjectQuery
-        if "query_id" in params and (expressions or params.keys() & {"status", "id", "is_public"}):
+        if "query_id" in params and (expressions or params.keys() & {"status", "id", "is_public", "group_by"}):
             raise InvalidProjectQuery
         includes = frozenset(v.strip() for v in params.get("include", "").split(",") if v.strip())
         if includes - PROJECT_ASSOCIATIONS.keys():
             raise InvalidProjectQuery
         # Redmine's list filter treats '*' as a literal. Multiple values use '|'.
-        status = params.get("status", "1|5" if "query_id" in params else "1")
+        status = params.get("status", "1|5" if explicit is not None or "query_id" in params else "1")
         if not re.fullmatch(r"[!=]?(?:[15]|\*)(?:\|(?:[15]|\*))*", status):
             raise InvalidProjectQuery
         values = status.lstrip("!=").split("|")
@@ -138,12 +150,15 @@ class ProjectQuery:
                 raw = params[name]
                 values = raw[1:] if raw.startswith(("!", "=")) else raw
                 parts = values.split("|")
+                if name == "id" and {"mine", "bookmarks"}.intersection(parts):
+                    expressions += ((name, raw),)
+                    continue
                 if len(parts) > MAX_ROWS or any(not re.fullmatch(pattern, v) or int(v) > 2**63 - 1 for v in parts):
                     raise InvalidProjectQuery
                 filters.append((name, "NOT IN" if raw.startswith("!") else "IN", tuple(map(int, parts))))
         offset, limit = pagination(params)
         return cls(key, fmt, includes, offset, limit, nometa or bool(params.get("nometa", "").strip()),
-                   statuses, _order(params["sort"]) if "sort" in params else None, tuple(filters),
+                   statuses, params.get("sort"), params.get("group_by", ""), tuple(filters),
                    expressions, params.get("query_id"))
 
 
@@ -215,7 +230,6 @@ def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None, 
         marks = ",".join("?" for _ in values)
         where += f" AND p.{name} {operator} ({marks})"
         args += tuple(map(bool, values)) if name == "is_public" else values
-    order = query.order
     if query.expressions or query.query_id is not None:
         from python_core_project_query import api_conditions
 
@@ -223,6 +237,8 @@ def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None, 
         for clause in conditions:
             where += f" AND ({clause})"
         args += tuple(bindings)
+    else:
+        order = project_order(query.sort or "", query.group)
     # Parent filters must use the same visibility join for counts and rows.
     parent, parent_args = project_visibility("parent", caller)
     source = SELECT.format(parent_visible=parent) + where
@@ -231,7 +247,7 @@ def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None, 
     if not query.nometa:
         total = db.execute(f"SELECT count(*) FROM ({source}) matching_projects", args).fetchone()[0]
         metadata = {"total_count": total, "offset": query.offset, "limit": query.limit}
-    rows = db.execute(source + " ORDER BY " + (order or "p.lft ASC") + " LIMIT ? OFFSET ?",
+    rows = db.execute(source + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                       (*args, query.limit, query.offset)).fetchall()
     return rows, metadata
 

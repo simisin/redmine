@@ -9,8 +9,8 @@ from python_catalog import MAX_VALUES
 from python_core_date_controls import past_date_input
 from python_core_issue_columns import _preferences
 from python_core_issue_list import _column_picker, _select
-from python_core_project_query import FIELDS, _columns, _condition, _fields, _order, expression
-from python_core_projects import PROJECT_FIELD, InvalidProjectQuery, global_permission
+from python_core_project_query import FIELDS, _columns, _condition, _fields, expression
+from python_core_projects import PROJECT_FIELD, InvalidProjectQuery, global_permission, project_order
 from python_core_queries import saved_filters, saved_sort
 from python_core_query_writes import directory_definition
 from python_core_ranges import QueryDates
@@ -114,7 +114,7 @@ class Editor:
         group, sort = params.get("group_by", ""), params.get("sort", "")
         if display not in DISPLAYS or self.admin and display != "list" or group not in GROUPS:
             raise InvalidProjectQuery
-        _order(sort, group, False)
+        project_order(sort, group)
         if "all_inline" in params.get("c[]", ()):
             raise InvalidProjectQuery
         available, selected = _columns(self.settings, params, None, self.fields)
