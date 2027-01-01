@@ -290,6 +290,19 @@ def display_name(person: sqlite3.Row, fmt: str, anonymous: str | None = None) ->
     return {"id": identifier, "name": _text(format_user_name(first, last, person["login"], fmt), required=True)}
 
 
+def user_order(fmt: str | None, alias: str) -> tuple[str, ...]:
+    """Use the same name components and stable ID as User.fields_for_order_statement."""
+    if fmt == "username":
+        fields = ("login", "id")
+    elif fmt in ("firstname", "lastname"):
+        fields = (fmt, "id")
+    elif fmt in ("lastname_firstname", "lastnamefirstname", "lastname_comma_firstname"):
+        fields = ("lastname", "firstname", "id")
+    else:
+        fields = ("firstname", "lastname", "id")
+    return tuple(f"{alias}.{key}" for key in fields)
+
+
 def format_user_name(first, last, login, fmt):
     formats = {
         "firstname_lastname": f"{first} {last}",

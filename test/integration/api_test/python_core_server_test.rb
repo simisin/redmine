@@ -804,6 +804,45 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser issue order matches Rails across groups and permission scopes' do
+    with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      other = User.find(2)
+      attrs = {:project => project, :tracker_id => 1, :author => user}
+      version = Version.create!(:project => project, :name => 'Next', :effective_date => Date.current)
+      parent = Issue.generate!(attrs.merge(:assigned_to => user, :fixed_version => version))
+      child = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :estimated_hours => 4))
+      third = Issue.generate!(attrs.merge(:author => other, :estimated_hours => 3))
+      Journal.create!(:journalized => parent, :user => user, :notes => 'Private entry', :private_notes => true)
+      Journal.create!(:journalized => child, :user => other, :notes => 'New entry')
+      Journal.create!(:journalized => third, :user => user, :notes => 'Notes')
+      TimeEntry.generate!(:project => project, :user => user, :issue => child, :hours => 1.5)
+      TimeEntry.generate!(:project => project, :user => user, :issue => parent, :hours => 2.25)
+      path = "/projects/#{project.id}/queries"
+      form = browser_fields("#{path}/new?f[]=", path)
+      sort = 'last_updated_by:desc,total_estimated_hours:desc,total_spent_hours'
+      data = {'query[name]' => 'Contributors', 'sort' => sort, 'group_by' => 'author', 'c[]' => ['subject']}
+      browse(path, form.merge(data), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'Contributors')
+      assert_equal 'author', saved.group_by
+      assert_equal [%w[last_updated_by desc], %w[total_estimated_hours desc], %w[total_spent_hours asc]], saved.sort_criteria
+      page = browse("#{base}?query_id=#{saved.id}")
+      assert_equal saved.issues.map {|issue| "issue-#{issue.id}"}, page.css('tr.ticket').pluck('id')
+      assert_equal 2, page.css('tr.issue-group').size
+      assert_includes page.css('tr.issue-group').text, other.name
+      %w[assigned_to fixed_version author last_updated_by total_spent_hours spent_hours
+         total_estimated_hours estimated_remaining_hours is_private closed_on].each do |key|
+        saved.group_by = nil
+        saved.sort_criteria = [[key, 'desc']]
+        listing = browse("#{base}?sort=#{key}:desc")
+        assert_equal saved.issues.map {|issue| "issue-#{issue.id}"}, listing.css('tr.ticket').pluck('id'), key
+      end
+    ensure
+      User.current = nil
+      saved&.destroy!
+    end
+  end
+
   test 'direct browser hierarchy columns and parent order match Rails' do
     with_issue_browser('QUERY_MODE' => 'edit', 'TIME_MODE' => 'read') do |user, project, base|
       User.current = user

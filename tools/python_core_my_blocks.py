@@ -10,7 +10,8 @@ from python_core_activity import events, hours_text
 from python_core_calendar import _month
 from python_core_issue_columns import LABELS, _cell, _extras, _preferences, _tracker_choices, optional_columns
 import python_core_project_filters as project_filters
-from python_core_issues import BASE, LINKS, LIST_COLUMNS, _filter, _marks, _sort
+import python_core_issue_order as ordering
+from python_core_issues import BASE, LINKS, LIST_COLUMNS, _filter, _marks
 from python_core_my_layout import COLUMNS, DEFAULT_COLUMNS
 from python_core_project_pages import _timeline
 from python_core_projects import ProjectNotFound, ProjectUnavailable, InvalidProjectQuery
@@ -109,13 +110,13 @@ def _issues(db, access, name, options, queries, policy, language, links):
             link = None
     try:
         _filter(db, params, clauses, args, access)
-        order, bindings = _sort(options["sort"], group, field)
+        order = ordering.build(db, access, options["sort"], group, field)
     except InvalidProjectQuery:
         return "<p>This saved query is unavailable.</p>"
     where = " WHERE " + " AND ".join(clauses)
     total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
-    rows = db.execute(LIST_COLUMNS + BASE + LINKS + where + " ORDER BY " + order + " LIMIT 10",
-                      (*args, *bindings)).fetchall()
+    rows = db.execute(LIST_COLUMNS + BASE + LINKS + order.joins + where + " ORDER BY " + order.sql + " LIMIT 10",
+                      (*order.join_args, *args, *order.args)).fetchall()
     people, extra = _extras(db, access, rows, columns, access.resolve_names(db, policy, language), {})
     label = query["name"] if name == "issuequery" else "View issues"
     prefix = _link(link, label, links) + " · " if link and (links or name == "issuequery") else ""

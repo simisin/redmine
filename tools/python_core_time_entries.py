@@ -17,7 +17,7 @@ from python_core_issue_links import tree
 from python_core_issues import Access, project_access, project_scope
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, query_parameters,
-    resource_snapshot, timestamp,
+    resource_snapshot, timestamp, user_order,
 )
 from python_core_queries import ISSUE_TIME_FILTERS, TIME_CUSTOM_FIELD, saved_filters, saved_query, saved_sort
 from python_core_ranges import QueryDates, range_condition, short_filter
@@ -56,16 +56,6 @@ COLUMNS = """
 """
 
 
-def _user_order(fmt: str | None) -> tuple[str, ...]:
-    if fmt == "username":
-        return ("u.login", "u.id")
-    if fmt in ("firstname", "lastname"):
-        return ("u." + fmt, "u.id")
-    if fmt in ("lastname_firstname", "lastnamefirstname", "lastname_comma_firstname"):
-        return ("u.lastname", "u.firstname", "u.id")
-    return ("u.firstname", "u.lastname", "u.id")
-
-
 def _order(value: str, group: str | None, settings: dict) -> str:
     terms = value.split(",")
     if len(terms) > 3:
@@ -73,7 +63,7 @@ def _order(value: str, group: str | None, settings: dict) -> str:
     if group and group not in GROUPS:
         raise ValueError("Unsupported time entry group")
     # TimeEntryQuery uses the joined user for both its user and author sort columns.
-    user = _user_order(settings.get("user_format"))
+    user = user_order(settings.get("user_format"), "u")
     sorts = {**SORTS, "user": user, "author": user}
     columns = []
     group_direction = None
