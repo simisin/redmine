@@ -401,13 +401,22 @@ def related_table(db, access, links, language, thumbnails):
     return "".join(parts + ['</tbody></table></div>'])
 
 
-def _group_value(group, row, settings, people, extra, access, dates):
+def _group_value(group, row, settings, people, extra, access, dates, custom):
     if group in TIMESTAMPS:
         label = day(row[group], dates.zone)
         return label, label
     if group == "fixed_version" and row["version_project"] not in access.trackers:
         return None, None
     label = value_for(group, row, settings, people, extra)
+    if group in custom:
+        if not label or not label.strip():
+            return None, None
+        kind = custom[group][0]["field_format"]
+        if kind == "int":
+            label = str(int(label))
+        elif kind == "bool":
+            label = "Yes" if label == "1" else "No"
+        return label, label
     if group in ("author", "assigned_to", "project", "status", "tracker", "priority", "category", "fixed_version"):
         return row[group + "_id"], label
     return label, label
@@ -415,7 +424,10 @@ def _group_value(group, row, settings, people, extra, access, dates):
 
 def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks, group, bulk_enabled=False, copy_enabled=False,
           delete_enabled=False, thumbnails=None, menus=True, time_links=False):
-    grouped = group in GROUPS
+    grouped = group in GROUPS or group in custom
+    if grouped:
+        label = custom[group][0]["name"] if group in custom else (LABELS | PRIVATE_COLUMN)[group]
+        heading = escape(label)
     fields = set(selected) | {group} if grouped else selected
     people, extras = _extras(db, access, rows, fields, resolve, custom)
     dates = QueryDates(db, access.uid)
@@ -431,12 +443,11 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks
     for row in rows:
         iid = _id(row["id"])
         if grouped:
-            key, value = _group_value(group, row, settings, people, extras[iid], access, dates)
+            key, value = _group_value(group, row, settings, people, extras[iid], access, dates, custom)
             if previous != key:
                 previous = key
-                label = (LABELS | PRIVATE_COLUMN)[group]
                 parts.append(f'<tr class="issue-group"><th colspan="{len(inline) + 1}">'
-                             f'{label} · {escape(value or "None")}</th></tr>')
+                             f'{heading} · {escape(value or "None")}</th></tr>')
         closed = " closed" if row["is_closed"] else ""
         private = '<span class="private">Private</span>' if row["is_private"] else ""
         checkbox = ""

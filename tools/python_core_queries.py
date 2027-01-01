@@ -300,8 +300,6 @@ FIELD_VALUES = """
     FROM custom_fields f LEFT JOIN custom_values v ON v.customized_type='Issue'
       AND v.customized_id=i.id AND v.custom_field_id=f.id
 """ + FIELD_SCOPE
-GROUP_VALUE = """COALESCE((SELECT v.value FROM custom_values v WHERE v.customized_type='Issue'
-    AND v.customized_id=i.id AND v.custom_field_id=? ORDER BY v.id DESC LIMIT 1), '')"""
 
 
 def custom_expression(kind, raw):
@@ -385,18 +383,3 @@ def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int |
         field = _field(db, name, project_id)
         prefix, condition = custom_condition(field, expression, args, today)
         clauses.append(f"{prefix}EXISTS (SELECT 1 {FIELD_VALUES} AND ({condition}))")
-
-
-def custom_group(db: sqlite3.Connection, group: str | None, project_id: int | None,
-                 clauses: list, args: list) -> tuple[str, int] | None:
-    if not group or not CUSTOM_FIELD.fullmatch(group):
-        return None
-    field = _field(db, group, project_id)
-    if field["multiple"] != 0 or field["field_format"] not in ("list", "bool", "date", "int"):
-        raise ValueError("Unsupported custom field group")
-    # Rails excludes inapplicable issues even when the group has a blank bucket.
-    clauses.append(f"EXISTS (SELECT 1 FROM custom_fields f {FIELD_SCOPE})")
-    args.append(field["id"])
-    if field["field_format"] == "int":
-        return f"CAST(NULLIF({GROUP_VALUE}, '') AS decimal(30,3))", field["id"]
-    return GROUP_VALUE, field["id"]

@@ -8,14 +8,14 @@ from urllib.parse import urlencode
 from python_catalog import MAX_ROWS
 from python_core_activity import events, hours_text
 from python_core_calendar import _month
-from python_core_issue_columns import LABELS, _cell, _extras, _preferences, _tracker_choices, optional_columns
+from python_core_issue_columns import LABELS, _cell, _custom_columns, _extras, _preferences, _tracker_choices, optional_columns
 import python_core_project_filters as project_filters
 import python_core_issue_order as ordering
 from python_core_issues import BASE, LINKS, LIST_COLUMNS, _filter, _marks
 from python_core_my_layout import COLUMNS, DEFAULT_COLUMNS
 from python_core_project_pages import _timeline
 from python_core_projects import ProjectNotFound, ProjectUnavailable, InvalidProjectQuery
-from python_core_queries import apply_conditions, custom_group, query_page, saved_issue_query, saved_sort
+from python_core_queries import apply_conditions, query_page, saved_issue_query, saved_sort
 from python_core_text import journal_scope
 from python_core_time_policy import local_zone
 from python_trackers_route import _id
@@ -38,7 +38,7 @@ def query_choices(db, access):
     return choices
 
 
-def issue_options(db, access, name, options, queries):
+def issue_options(db, access, name, options, queries, menus):
     """Use one column and sort selection for the issue table and its controls."""
     columns = options.get("columns")
     order = options.get("sort")
@@ -57,11 +57,16 @@ def issue_options(db, access, name, options, queries):
         order = order or "id:desc"
     elif not order:
         order = "priority:desc,updated_on:desc" if name == "issuesassignedtome" else "updated_on:desc"
-    _, _, hidden = _tracker_choices(db, access, pid)
-    choices = LABELS | optional_columns(db, access, {pid} if pid else access.trackers)
-    available = [name for name in COLUMNS if name in choices and name not in hidden]
+    if pid not in menus:
+        _, pairs, hidden = _tracker_choices(db, access, pid)
+        custom = _custom_columns(db, access, pairs)
+        custom_sorts = {key: custom[key][0]["name"] for key in ordering.custom_keys(custom)}
+        choices = LABELS | optional_columns(db, access, {pid} if pid else access.trackers)
+        menus[pid] = [key for key in COLUMNS if key in choices and key not in hidden], custom_sorts
+    available, custom_sorts = menus[pid]
     selected = [col for col in (columns or DEFAULT_COLUMNS) if col in available]
-    return dict(options, columns=selected, available=available, sort=order, custom_sort=custom_sort)
+    return dict(options, columns=selected, available=available, sort=order,
+                custom_sort=custom_sort, custom_sorts=custom_sorts)
 
 
 def _link(url, text, links):
@@ -71,7 +76,7 @@ def _link(url, text, links):
 def _issues(db, access, name, options, queries, policy, language, links):
     visible, args = access.visible()
     clauses = [visible]
-    group = field = None
+    pid = group = field = None
     if options.get("unavailable"):
         return "<p>This saved query is unavailable.</p>"
     columns = options["columns"]
@@ -90,7 +95,7 @@ def _issues(db, access, name, options, queries, policy, language, links):
             args.extend(owners)
             apply_conditions(db, saved.conditions, pid, access, clauses, args, language=language, projects=saved.projects)
             group = saved.group_by
-            field = custom_group(db, group, pid, clauses, args)
+            field = ordering.custom_group(db, access, group, pid, clauses, args, saved=True)
             if pid:
                 link = f"/projects/{pid}/issues"
             link += "?query_id=" + identifier
@@ -110,7 +115,7 @@ def _issues(db, access, name, options, queries, policy, language, links):
             link = None
     try:
         _filter(db, params, clauses, args, access)
-        order = ordering.build(db, access, options["sort"], group, field)
+        order = ordering.build(db, access, options["sort"], group, field, pid)
     except InvalidProjectQuery:
         return "<p>This saved query is unavailable.</p>"
     where = " WHERE " + " AND ".join(clauses)

@@ -804,6 +804,52 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct custom issue order and groups match Rails' do
+    with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      attrs = {:project => project, :tracker_id => 1, :author => user}
+      options = {:is_for_all => true, :tracker_ids => [1], :is_filter => false}
+      points = IssueCustomField.generate!(options.merge(:field_format => 'int'))
+      cost = IssueCustomField.generate!(options.merge(:field_format => 'float'))
+      stage = IssueCustomField.generate!(options.merge(:field_format => 'list', :possible_values => %w[Alpha Beta]))
+      [[10, 1.25, 'Alpha'], [2, 10.5, 'Alpha'], [nil, nil, 'Beta'], ['+02', 0.75, nil]].each do |n, price, lane|
+        issue = Issue.generate!(attrs)
+        issue.custom_field_values = {points.id => n, cost.id => price, stage.id => lane}.transform_values(&:to_s)
+        issue.save!
+      end
+      score = "cf_#{points.id}"
+      price = "cf_#{cost.id}"
+      lane = "cf_#{stage.id}"
+      path = "/projects/#{project.id}/queries"
+      form = browser_fields("#{path}/new?sort=#{score}&group_by=#{lane}", path)
+      data = {'query[name]' => 'By lane', 'sort' => "#{score},#{price}:desc", 'group_by' => lane,
+              'status_id' => '*', 'c[]' => ['subject']}
+      browse(path, form.merge(data), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'By lane')
+      assert_equal lane, saved.group_by
+      assert_equal [[score, 'asc'], [price, 'desc']], saved.sort_criteria
+      page = browse("#{base}?query_id=#{saved.id}")
+      assert_equal saved.issues.map {|item| "issue-#{item.id}"}, page.css('tr.ticket').pluck('id')
+      assert_equal 3, page.css('tr.issue-group').size
+      assert_includes page.css('tr.issue-group').text, 'Alpha'
+      [score, price, lane].each do |key|
+        saved.group_by = nil
+        saved.sort_criteria = [[key, 'asc'], ['id', 'desc']]
+        page = browse("#{base}?sort=#{key},id:desc")
+        assert_equal saved.issues.map {|item| "issue-#{item.id}"}, page.css('tr.ticket').pluck('id'), key
+      end
+      saved.group_by = score
+      saved.sort_criteria = [[score, 'desc'], [price, 'asc']]
+      page = browse("#{base}?group_by=#{score}&sort=#{score}:desc,#{price}")
+      assert_equal saved.issues.map {|item| "issue-#{item.id}"}, page.css('tr.ticket').pluck('id')
+      assert_equal 3, page.css('tr.issue-group').size
+    ensure
+      User.current = nil
+      saved&.destroy!
+      [points, cost, stage].compact.each(&:destroy!)
+    end
+  end
+
   test 'direct browser issue order matches Rails across groups and permission scopes' do
     with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
       User.current = user
