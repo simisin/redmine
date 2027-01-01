@@ -1237,8 +1237,8 @@ the result before resubmitting after an outage.
 The service handles issue creation and replies, private journal replies
 without files or attribute changes, forum replies and news comments
 without attachments. It supports active users and aliases, eligible
-To/Cc watchers, standard defaults, selected keyword overrides, local
-version names, simple custom field values and notification suppression.
+To/Cc watchers, standard defaults, selected keyword overrides, visible
+shared versions, typed custom fields and notification suppression.
 It rejects automatic mail, ambiguous senders and unsupported Redmine
 reply targets. Preserve native issue notification rows for reply routing.
 References absent from both the queues and the optional archive are rejected.
@@ -1249,9 +1249,38 @@ MIME parsing and configured expressions run in a bounded
 Linux subprocess. Limits include 8 MiB of mail, 100 parts, 20 files and
 32 KiB of decoded text. Ordinary field, file and workflow limits also apply.
 Keep Rails for plugin behavior, direct mailbox polling, anonymous senders,
-account creation, permission bypass, shared version lookup, complex custom
-fields and nested messages. Check language, markup and expression behavior
+account creation, permission bypass, custom attachment fields, Ruby regular
+expressions and nested messages. Check language, markup and expression behavior
 against representative messages before switching a relay.
+
+### Issue keywords in incoming mail
+
+Use `allow_override` to specify the fields an authenticated sender may set.
+For example, with `assigned_to,fixed_version,platforms` enabled, a message
+can contain these lines alongside the issue description or reply.
+
+```text
+Assigned to: Jane Smith
+Target version: Spring release
+Platforms: Web, mobile, CLI
+```
+
+The sender's language and site language are both accepted for standard
+labels. Lines outside the override list stay in the message. Creation defaults
+do not apply to replies. The target version must be open, visible and available
+to the project. The service matches eligible assignees by login, visible
+primary address, full name or configured display name. Group assignment
+requires the site setting. The reserved keyword `me` selects only the sender.
+If the sender is ineligible, the service rejects the assignment even when
+another account has that login.
+
+Custom fields use the effective project, tracker, workflow and role permissions.
+Specify users, versions, lists and enumerations by name. For multiple selections,
+the longest matching comma-separated label wins. For example, if the choices
+include `Web`, `Web, mobile` and `CLI`, the example selects the latter two.
+Unknown choices, ambiguous matches and restricted fields reject the submission
+with 422. Check the selected values and resulting journal before enabling a
+relay. Private journal replies still accept notes only.
 
 ### Replies to archived Rails issue mail
 

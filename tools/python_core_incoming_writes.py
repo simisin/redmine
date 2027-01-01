@@ -12,6 +12,7 @@ from python_core_attachment_writes import _check_upload, _name, stage_file
 from python_core_auth import Caller, _user
 from python_core_content_writes import _authorize, _bind, save_comment
 from python_core_incoming_archive import archived_target
+from python_core_incoming_fields import boolean_choices, languages, normalized, resolve_choices
 from python_core_issue_includes import _rows
 from python_core_issue_mail import suppress_updates
 from python_core_issue_moves import allowed
@@ -19,7 +20,7 @@ from python_core_issue_new import creation_settings
 from python_core_issue_updates import apply_update, issue_source
 from python_core_issue_writes import Creation
 from python_core_issues import access_for_projects
-from python_core_notifications import translator
+from python_core_locale import label as locale_label
 from python_core_projects import InvalidProjectQuery
 from python_core_storage import FileChanges
 from python_core_watchers import eligible_watcher, insert_watcher
@@ -34,7 +35,6 @@ DEFAULTS = ("project", "status", "tracker", "category", "priority", "assigned_to
 LOOKUPS = {
     "tracker": "SELECT id,name FROM trackers WHERE id IN (SELECT tracker_id FROM projects_trackers WHERE project_id=?)",
     "category": "SELECT id,name FROM issue_categories WHERE project_id=?",
-    "fixed_version": "SELECT id,name FROM versions WHERE project_id=?",
     "priority": "SELECT id,name FROM enumerations WHERE type='IssuePriority'",
     "status": "SELECT id,name FROM issue_statuses",
 }
@@ -88,31 +88,30 @@ def limited(db, sql, args=()):
         raise InvalidProjectQuery from error
 
 
-def normalized(name):
-    return "_".join(name.casefold().split())
-
-
 def keywords(db, uid, message, options, creating):
     values = {k: options[f"issue[{k}]"] for k in DEFAULTS if creating and options.get(f"issue[{k}]")}
     allowed_names = {normalized(k) for k in options.get("allow_override", "").split(",")}
     if creating and not values.get("project"):
         allowed_names.add("project")
-    translate = translator(db, uid)
+    locales = languages(db, uid)
     fields = {}
     for key in (*DEFAULTS, "start_date", "due_date", "estimated_hours", "done_ratio", "parent_issue"):
         if (key == "project" and not creating) or not {"all", key} & allowed_names:
             continue
-        fields[key] = key
-        try:
-            fields[normalized(translate("field_" + key))] = key
-        except ValueError:
-            pass
-    custom = {}
+        aliases = {key}
+        for locale in locales:
+            try:
+                aliases.add(normalized(locale_label(locale, "field_" + key)))
+            except ValueError:
+                continue
+        for alias in aliases:
+            require(fields.setdefault(alias, key) == key)
+    custom = set()
     if allowed_names - {"", "project"}:
-        for fid, name, fmt in limited(db, "SELECT id,name,field_format FROM custom_fields WHERE type='IssueCustomField'"):
+        for (name,) in limited(db, "SELECT name FROM custom_fields WHERE type='IssueCustomField'"):
             key = normalized(name)
             if key not in fields and {key, "all"} & allowed_names:
-                custom[key] = str(fid) if key not in custom and fmt != "attachment" else None
+                custom.add(key)
     content, seen = [], set()
     for line in message["body"].splitlines():
         label, _, value = line.partition(":")
@@ -122,9 +121,9 @@ def keywords(db, uid, message, options, creating):
             seen.add(fields[key])
             values[fields[key]] = value
         elif value and key in custom:
-            require(custom[key] and key not in seen)
+            require(key not in seen)
             seen.add(key)
-            values.setdefault("custom_field_values", {})[custom[key]] = value
+            values.setdefault("custom_field_values", {})[key] = value
         else:
             content.append(line)
     if creating and (base := options.get("project_from_subaddress")):
@@ -140,14 +139,14 @@ def keywords(db, uid, message, options, creating):
             values["project"] = projects.pop()
     if "is_private" in values:
         flag = values["is_private"].casefold()
-        valid = {"yes": "1", "no": "0", "1": "1", "0": "0",
-                 translate("general_text_yes").casefold(): "1", translate("general_text_no").casefold(): "0"}
+        valid = boolean_choices(locales)
         require(flag in valid)
         values["is_private"] = valid[flag]
     return values, "\n".join(content).strip()
 
 
-def resolve(db, caller, pid, attrs):
+def resolve(db, project, access, attrs, source=None):
+    pid = project["id"]
     for key, sql in LOOKUPS.items():
         if key in attrs:
             name = attrs.pop(key).casefold()
@@ -156,17 +155,7 @@ def resolve(db, caller, pid, attrs):
                    if label.casefold() == name]
             require(len(ids) == 1)
             attrs[key + "_id"] = ids[0]
-    if "assigned_to" in attrs:
-        name = attrs.pop("assigned_to")
-        if name.casefold() == "me":
-            attrs["assigned_to_id"] = caller.uid
-        else:
-            rows = db.execute("""
-                SELECT id FROM users WHERE status=1 AND
-                ((type='User' AND LOWER(login)=LOWER(?)) OR (type='Group' AND LOWER(lastname)=LOWER(?))) LIMIT 2
-            """, (name, name)).fetchall()
-            require(len(rows) == 1)
-            attrs["assigned_to_id"] = rows[0][0]
+    resolve_choices(db, project, access, source, attrs)
     if "parent_issue" in attrs:
         attrs["parent_issue_id"] = identifier(attrs.pop("parent_issue"))
 
@@ -250,7 +239,7 @@ def deliver(db, stack, path, files, message, options, mail_from, archive):
         hours = db.execute("SELECT 1 FROM enabled_modules WHERE project_id=? AND name='time_tracking'", (pid,))
         access = access_for_projects(db, [pid], caller, issue_projects={pid},
                                      time_projects={pid} if hours.fetchone() else set())
-        resolve(db, caller, pid, attrs)
+        resolve(db, project, access, attrs)
         attrs.update(subject=message["subject"], description=content, watcher_user_ids=sorted(watchers),
                      uploads=upload()[1])
         creation = Creation(db, storage, project, access, roles, creation_settings(db), {"project_id": pid}, now)
@@ -280,7 +269,7 @@ def deliver(db, stack, path, files, message, options, mail_from, archive):
             for watcher in sorted(watchers):
                 if eligible_watcher(db, rid, caller, watcher):
                     insert_watcher(db, rid, watcher)
-        resolve(db, caller, pid, attrs)
+        resolve(db, project, access, attrs, issue)
         require((content or attrs or message["files"]) and content != "none")
         attrs.update(notes=content, uploads=upload()[1])
         result = apply_update(db, storage, caller, project, access, issue, attrs, b"en", "json", editor=False)
