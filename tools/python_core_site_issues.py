@@ -6,7 +6,9 @@ from html import escape
 
 from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
-from python_core_issue_columns import BLOCK_COLUMNS, DEFAULT, LABELS, RELATED_DEFAULT, _preferences
+from python_core_issue_columns import (
+    BLOCK_COLUMNS, DEFAULT, LABELS, PRIVATE_COLUMN, RELATED_DEFAULT, TIME_COLUMNS, _preferences,
+)
 from python_core_issue_list import _select
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery
@@ -66,7 +68,7 @@ def choices(db, current):
         SELECT id,name FROM queries WHERE type='IssueQuery' AND project_id IS NULL AND visibility=2
         ORDER BY name,id""", (), MAX_ROWS):
         queries[str(_id(qid))] = _text(name, required=True)
-    columns = {**LABELS, "spent_hours": "Spent hours"}
+    columns = LABELS | TIME_COLUMNS | PRIVATE_COLUMN
     totals = {k: columns[k] for k in ("estimated_hours", "estimated_remaining_hours", "spent_hours")}
     for fid, name, fmt in bounded_rows(db, """
         SELECT id,name,field_format FROM custom_fields WHERE type='IssueCustomField' AND visible=TRUE

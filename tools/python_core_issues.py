@@ -43,7 +43,7 @@ FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_i
            "watcher_id", "is_private"}
 PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
 SORTS = {
-    "id": "i.id", "subject": "i.subject", "project": "p.name", "tracker": "tr.position",
+    "parent": "i.root_id", "id": "i.id", "subject": "i.subject", "project": "p.name", "tracker": "tr.position",
     "status": "s.position", "priority": "pr.position", "created_on": "i.created_on",
     "updated_on": "i.updated_on", "start_date": "i.start_date", "due_date": "i.due_date",
     "estimated_hours": "i.estimated_hours", "category": "c.name", "done_ratio": "i.done_ratio",
@@ -51,7 +51,8 @@ SORTS = {
 GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", "due_date", "done_ratio"}
 BASE = " FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN projects p ON p.id=i.project_id "
 LIST_COLUMNS = """
-    SELECT i.id, i.is_private, p.status AS project_status, p.name AS project_name, tr.name AS tracker_name, s.name AS status_name,
+    SELECT i.id, i.is_private, parent.id AS parent_id, i.lft, i.rgt, p.status AS project_status,
+           p.name AS project_name, tr.name AS tracker_name, s.name AS status_name,
            s.is_closed, s.default_done_ratio, pr.name AS priority_name, i.assigned_to_id, i.subject,
            i.done_ratio, i.updated_on, i.author_id, i.project_id, i.tracker_id, i.start_date, i.due_date, i.estimated_hours,
            i.created_on, i.closed_on, c.name AS category_name, v.name AS fixed_version_name
@@ -266,6 +267,9 @@ def _sort(raw: str, group: str | None, group_field: tuple[str, int] | None) -> t
             group_direction = group_direction or suffix
         elif field in SORTS:
             order.append(SORTS[field] + suffix)
+            if field == "parent":
+                # Rails reverses the root order only. Children always follow their ancestors.
+                order.append("i.lft ASC")
         else:
             raise InvalidProjectQuery
     if group:
@@ -391,19 +395,20 @@ def descendant_estimates(db, rows, access):
     return estimates
 
 
-def _totals(db, rows, access):
-    estimates = descendant_estimates(db, rows, access)
-    times = {}
+def spent_by_issue(db, rows, access, *, descendants=True):
+    """Use TimeEntry visibility independently of the estimate's issue visibility."""
     timed = [r["id"] for r in rows if r["project_id"] in access.show_hours]
-    if timed and (access.time_projects or access.caller):
-        scope, args = access.time_scope()
-        results = db.execute(
-            "SELECT parent.id, coalesce(sum(CASE WHEN i.id=parent.id THEN t.hours END),0.0), coalesce(sum(t.hours),0.0)" +
-            DESCENDANTS + " JOIN time_entries t ON t.issue_id=i.id "
-            f"WHERE parent.id IN ({_marks(timed)}) AND {scope} GROUP BY parent.id", (*timed, *args),
-        )
-        times = {key: (direct, total) for key, direct, total in results}
-    return estimates, times
+    if not timed or not (access.time_projects or access.caller):
+        return {}
+    scope, args = access.time_scope()
+    if descendants:
+        sql = ("SELECT parent.id, coalesce(sum(CASE WHEN i.id=parent.id THEN t.hours END),0.0), "
+               "coalesce(sum(t.hours),0.0)" + DESCENDANTS + " JOIN time_entries t ON t.issue_id=i.id "
+               f"WHERE parent.id IN ({_marks(timed)}) AND {scope} GROUP BY parent.id")
+    else:
+        sql = ("SELECT t.issue_id, coalesce(sum(t.hours),0.0), NULL FROM time_entries t "
+               f"WHERE t.issue_id IN ({_marks(timed)}) AND {scope} GROUP BY t.issue_id")
+    return {key: (direct, total) for key, direct, total in db.execute(sql, (*timed, *args))}
 
 
 def _hours(value):
@@ -457,7 +462,8 @@ def version_progress(rows):
 
 
 def _items(db, rows, access, settings, resolve, *, extended_prose=False):
-    estimates, times = _totals(db, rows, access)
+    estimates = descendant_estimates(db, rows, access)
+    times = spent_by_issue(db, rows, access)
     people = resolve({_id(r[k]) for r in rows for k in ("author_id", "assigned_to_id") if r[k]})
     items = {}
     for row in rows:
@@ -797,7 +803,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             metadata = {"total_count": total, "offset": offset, "limit": limit}
         columns = LIST_COLUMNS if render_list else COLUMNS
         if gantt:
-            columns += ", i.parent_id, i.fixed_version_id, v.project_id AS version_project, v.effective_date, v.status AS version_status"
+            columns += ", i.fixed_version_id, v.project_id AS version_project, v.effective_date, v.status AS version_status"
         cursor = db.execute(columns + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                             (*args, *order_args, limit, offset))
         rows = cursor if exporting else cursor.fetchall()

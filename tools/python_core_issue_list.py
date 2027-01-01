@@ -42,7 +42,8 @@ LIST_OPTIONS = {"page", "limit", "per_page", "sort", "without_default"}
 LIST_EXTRA = ("without_default", "author_id", *REPORT_FILTERS)
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
         "priority:desc": "Highest priority", "subject": "Subject A–Z", "status": "Status",
-        "due_date": "Due date", "done_ratio:desc": "Most complete"}
+        "due_date": "Due date", "done_ratio:desc": "Most complete",
+        "parent": "Parent task", "parent:desc": "Parent task · newest first"}
 STYLE = """
 body{max-width:74rem;background:#f5f8fb;margin-block:1.5rem}
 header,nav,form{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem}
@@ -325,7 +326,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if rows:
         parts.extend(table(db, access, rows, settings, resolve, selected, custom, base=base, blocks=blocks,
                            bulk_enabled=bulk_enabled, copy_enabled=bool(projects), delete_enabled=delete_enabled,
-                           thumbnails=thumbnails, menus=menus))
+                           thumbnails=thumbnails, menus=menus, time_links=bool(session and session.time_mode != "off")))
     else:
         parts.append("<p>No issues on this page.</p>")
     nonce = secrets.token_urlsafe(24)

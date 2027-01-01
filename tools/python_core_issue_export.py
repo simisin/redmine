@@ -15,7 +15,8 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 ENCODINGS = {"utf-8": "utf-8-sig", "iso-8859-1": "iso-8859-1"}
-CAPTIONS = {"estimated_hours": "Estimated time", "done_ratio": "% Done", "spent_hours": "Spent time"}
+CAPTIONS = {"estimated_hours": "Estimated time", "done_ratio": "% Done", "spent_hours": "Spent time",
+            "total_estimated_hours": "Total estimated time", "total_spent_hours": "Total spent time"}
 
 
 def options(params):

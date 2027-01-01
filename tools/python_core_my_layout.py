@@ -4,7 +4,7 @@
 import re
 from dataclasses import dataclass, field
 
-from python_core_issue_columns import LABELS
+from python_core_issue_columns import LABELS, PRIVATE_COLUMN, TIME_COLUMNS
 from python_core_issues import valid_issue_order
 from python_core_projects import InvalidProjectQuery
 from python_core_user_preferences import _sections, write_sections
@@ -17,7 +17,7 @@ TITLES = {
     "issuequery": "Saved issue query", "news": "Latest news", "calendar": "Calendar",
     "documents": "Documents", "timelog": "Spent time", "activity": "My activity",
 }
-COLUMNS = {k: v for k, v in LABELS.items() if k != "attachments"}
+COLUMNS = {k: v for k, v in LABELS.items() if k != "attachments"} | TIME_COLUMNS | PRIVATE_COLUMN
 DEFAULT_COLUMNS = ["project", "tracker", "status", "subject"]
 BLOCK = r"[a-z][a-z0-9_]{0,60}"
 QUERY = re.compile(r"issuequery(?:__([1-9][0-9]{0,8}))?")
@@ -69,7 +69,7 @@ def _options(block, lines, original):
     options = {}
     for line in lines:
         match = re.fullmatch(r"    :(columns|query_id|sort|days):(?: (.+))?", line)
-        column = re.fullmatch(r"    - :?([a-z_]+)", line)
+        column = re.fullmatch(r"    - :?([a-z_]+|parent\.subject)", line)
         if match:
             key, value = match.groups()
             if key in options:
