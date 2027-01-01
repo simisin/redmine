@@ -21,7 +21,7 @@ import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
 from python_core_query_defaults import default_issue_query
 from python_core_queries import (
-    CONDITIONS, ISSUE_FILTER, ISSUE_DATES, QUERY_TYPES, apply_conditions, custom_group, issue_filters, query_page,
+    CONDITIONS, ISSUE_FILTER, ISSUE_DATES, QUERY_TYPES, apply_conditions, issue_filters, query_page,
     saved_issue_query,
 )
 from python_core_projects import (
@@ -600,9 +600,9 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
         if not session.user_directory or not access.caller.admin:
             raise ProjectUnavailable
     group = params.get("group_by") or None
-    if group and (group not in ordering.GROUPS or "query_id" in params or gantt or calendar):
+    if group and ("query_id" in params or gantt or calendar or
+                  (group not in ordering.GROUPS and not ordering.CUSTOM_FIELD.fullmatch(group))):
         raise InvalidProjectQuery
-    group_field = None
     if default_list is not None and not group:
         selected = default_issue_query(db, access, project_id)
         if selected:
@@ -624,7 +624,6 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
         group = None if gantt or calendar else saved.group_by
         projects = saved.projects
         apply_conditions(db, saved.conditions, project_id, access, clauses, args, language=language, projects=projects)
-        group_field = custom_group(db, group, project_id, clauses, args)
     elif explicit is not None or direct:
         try:
             if explicit is not None:
@@ -650,6 +649,7 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
     clauses.extend(scope)
     args.extend(owners)
     _filter(db, params, clauses, args, access)
+    group_field = ordering.custom_group(db, access, group, project_id, clauses, args, saved="query_id" in params)
     return params, group, group_field, scope, owners
 
 
@@ -672,7 +672,7 @@ def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search,
         db, access, _issue_settings(db), project_id, params, _direct_conditions(params, True), clauses, args,
         issue_ids=issue_ids, session=session, search=search, language=language, explicit=explicit,
     )
-    order = ordering.build(db, access, params.get("sort", "id:desc"), group, field)
+    order = ordering.build(db, access, params.get("sort", "id:desc"), group, field, project_id)
     sql = "SELECT i.id" + BASE + LINKS + order.joins + " WHERE " + " AND ".join(clauses)
     return [_id(row[0]) for row in db.execute(sql + " ORDER BY " + order.sql + " LIMIT 501",
                                                (*order.join_args, *args, *order.args))]
@@ -706,7 +706,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     if "query_id" in params and (direct or params.keys() & (FILTERS | {"issue_id", "subproject_id"})):
         raise InvalidProjectQuery
     metadata = {}
-    group = group_field = None
+    project_id = group = group_field = None
     authenticated = render_detail or listing or render_calendar
     if session is not None and (credential is not None or not authenticated):
         raise ProjectUnavailable
@@ -752,7 +752,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if gantt:
             order = ordering.Order("p.lft, i.id")
         else:
-            order = ordering.build(db, access, params.get("sort", "id:desc"), group, group_field)
+            order = ordering.build(db, access, params.get("sort", "id:desc"), group, group_field, project_id)
         source = BASE + LINKS + order.joins
         bindings = (*order.join_args, *args)
         where = " WHERE " + " AND ".join(clauses)

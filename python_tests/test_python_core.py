@@ -23394,6 +23394,133 @@ Last & final' WHERE id=1;
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
 
+    async def test_issue_custom_order_groups_navigation_exports_and_dashboard(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(1,2);
+            UPDATE issues SET status_id=2 WHERE id=5;
+            INSERT INTO settings VALUES('feeds_limit','1');
+            INSERT INTO custom_fields(id,type,position,name,visible,is_for_all,multiple,field_format) VALUES
+                (171,'IssueCustomField',1,'Score <team>',0,1,0,'int'),
+                (172,'IssueCustomField',2,'Stage & lane',1,1,0,'list'),
+                (173,'IssueCustomField',3,'Choices',1,1,1,'list'),
+                (174,'IssueCustomField',4,'Reviewed',1,1,0,'bool'),
+                (175,'IssueCustomField',5,'Cost',1,1,0,'float');
+            INSERT INTO custom_fields_roles VALUES(171,9);
+            INSERT INTO custom_fields_trackers VALUES
+                (171,1),(171,2),(172,1),(172,2),(173,1),(174,1),(174,2),(175,1),(175,2);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'10'),('Issue',5,171,'2'),('Issue',1,172,'A & <B>'),('Issue',5,172,''),
+                ('Issue',1,174,'1'),('Issue',5,174,'0'),('Issue',1,175,'1.25'),('Issue',5,175,'0.50');
+        """)
+        base = "/projects/1/issues"
+        query = "/projects/1/queries"
+        async with self._browser_queries(browser_dashboard_mode="edit") as client:
+            await self._sign_in(client, password)
+            selection = "?status_id=*&sort=cf_171&c[]=subject"
+            listing = await client.get(base + selection)
+            self.assertEqual(200, listing.status_code)
+            self.assertIn('value="cf_171" selected>Score &lt;team&gt; · ascending', listing.text)
+            self.assertNotIn('value="cf_173:desc"', listing.text)
+            self.assertLess(listing.text.index('id="issue-5"'), listing.text.index('id="issue-1"'))
+            self.assertIn('rel="next" title="#1"', (await client.get("/issues/5")).text)
+            self.assertEqual("5,Visible child", (await client.get(base + ".csv" + selection)).text.splitlines()[1])
+            self.assertIn("Visible child", (await client.get(base + ".atom?sort=cf_171")).text)
+            group = selection + "&group_by=cf_172"
+            page = await client.get(base + group + "&page=2&limit=1")
+            self.assertIn("Stage &amp; lane · A &amp; &lt;B&gt;", page.text)
+            self.assertNotIn('data-column="cf_172"', page.text)
+            checks = await client.get(base + selection + "&group_by=cf_174")
+            self.assertIn("Reviewed · Yes", checks.text)
+            self.assertIn("Reviewed · No", checks.text)
+            for bad in ("sort=cf_173", "group_by=cf_175", "sort=cf_0171", "sort=cf_171:down"):
+                self.assertEqual(400, (await client.get(base + "?" + bad)).status_code)
+            form = await client.get(query + "/new" + group)
+            self.assertIn('value="cf_172" selected', form.text)
+            fields = self._query_form_fields(form) | {"query[name]": "Ordered scores", "status_id": "*",
+                                                      "group_by": "cf_172", "sort": "cf_171,cf_175:desc"}
+            origin = {"Origin": "https://redmine.example"}
+            created = await client.post(query, headers=origin, data=fields)
+            self.assertEqual(302, created.status_code)
+            saved = created.headers["location"]
+            qid = saved.split("=")[1]
+            result = await client.get(saved)
+            self.assertIn("Stage &amp; lane · None", result.text)
+            self.assertIn("Stage &amp; lane · A &amp; &lt;B&gt;", result.text)
+            edit = await client.get("/queries/" + qid + "/edit")
+            self.assertIn('value="cf_172" selected', edit.text)
+            self.assertNotIn("keep_definition", edit.text)
+            await self._dashboard_post(client, "add_block", {"block": "issuequery"})
+            await self._dashboard_post(client, "page", {"settings[issuequery][query_id]": qid})
+            dashboard = (await client.get("/my/page")).text.split('id="block-issuequery"')[1].split("</section>")[0]
+            self.assertIn('value="cf_171:desc"', dashboard)
+            self.assertLess(dashboard.index("Visible child"), dashboard.index("Paint &amp;"))
+            self.db.executescript("UPDATE custom_values SET value='+02' WHERE custom_field_id=171 AND customized_id=1;")
+            equivalent = await client.get(base + selection + "&group_by=cf_171")
+            self.assertEqual(1, equivalent.text.count('class="issue-group"'))
+            self.assertIn("Score &lt;team&gt; · 2", equivalent.text)
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=171;")
+            self.assertEqual(400, (await client.get(base + selection)).status_code)
+            self.assertNotIn("Score &lt;team&gt;", (await client.get(base)).text)
+            self.assertIn("This saved query is unavailable", (await client.get("/my/page")).text)
+            fields.update(self._query_form_fields(await client.get(query + "/new")))
+            self.assertEqual(400, (await client.post(query, headers=origin, data=fields)).status_code)
+
+    async def test_issue_custom_order_role_applies_only_in_its_project(self):
+        _, key = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,name,position,visible,is_for_all,multiple,field_format)
+                VALUES(171,'IssueCustomField','Internal',1,0,1,0,'int');
+            INSERT INTO custom_fields_roles VALUES(171,8);
+            INSERT INTO custom_fields_trackers VALUES(171,1),(171,2);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'10'),('Issue',5,171,'2'),('Issue',3,171,'100');
+        """)
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            url = "/issues.json?status_id=*&sort=cf_171:desc"
+            for hidden in ("100", "-1"):
+                with self.db:
+                    self.db.execute("UPDATE custom_values SET value=? WHERE custom_field_id=171 AND customized_id=3",
+                                    (hidden,))
+                page = await client.get(url, headers=key)
+                self.assertEqual(200, page.status_code)
+                self.assertEqual([1, 5, 3], [item["id"] for item in page.json()["issues"]])
+            grouped = await client.get(url + "&group_by=cf_171", headers=key)
+            self.assertEqual(2, grouped.json()["total_count"])
+            self.assertEqual([1, 5], [item["id"] for item in grouped.json()["issues"]])
+            denied = await client.get("/projects/2/issues.json?sort=cf_171", headers=key)
+            self.assertEqual(400, denied.status_code)
+
+    async def test_issue_custom_order_field_scope_counts_and_latest_value(self):
+        self.db.executescript(SAVED_FIELDS + """
+            INSERT INTO custom_fields VALUES(62,3,'IssueCustomField','Estimate',1,0,1,'float',0),
+                (63,4,'IssueCustomField','Due',1,0,1,'date',0),(64,5,'IssueCustomField','Name',1,0,0,'string',0);
+            INSERT INTO custom_fields_projects VALUES(64,1);
+            INSERT INTO custom_fields_trackers VALUES(62,1),(63,1),(64,1);
+            INSERT INTO custom_values VALUES(19,'Issue',1,62,'1'),(20,'Issue',1,62,'10.25'),
+                (21,'Issue',7,62,'2.5'),(22,'Issue',5,62,'-10'),(23,'Issue',8,62,''),
+                (24,'Issue',1,63,'2025-02-01'),(25,'Issue',8,63,'2024-02-01'),
+                (26,'Issue',4,64,'Z'),(27,'Issue',7,64,'A');
+        """)
+
+        async def ids(query):
+            response = await self.client.get("/issues.json?status_id=*&" + query)
+            self.assertEqual(200, response.status_code)
+            data = response.json()
+            return data["total_count"], [item["id"] for item in data["issues"]]
+
+        # The latest score puts issue 1 last. The API still rejects a duplicate scalar on a returned row.
+        self.assertEqual((5, [4, 5, 8, 7]), await ids("sort=cf_62,id&limit=4"))
+        self.assertEqual(503, (await self.client.get("/issues.json?status_id=*&sort=cf_62,id")).status_code)
+        self.db.executescript("DELETE FROM custom_values WHERE id=19;")
+        self.assertEqual((5, [4, 5, 8, 7, 1]), await ids("sort=cf_62,id"))
+        self.assertEqual((5, [7, 8, 5, 4, 1]), await ids("sort=cf_64:desc"))
+        self.assertEqual((4, [1, 8]), await ids("group_by=cf_63&sort=cf_63:desc,cf_62&limit=2"))
+        self.assertEqual((4, [4, 7]), await ids("group_by=cf_63&sort=cf_63:desc,cf_62&page=2&limit=2"))
+        self.db.executescript("UPDATE custom_fields SET visible=0 WHERE id=62;")
+        self.assertEqual(400, (await self.client.get("/issues.json?sort=cf_62")).status_code)
+
     async def test_issue_order_people_saved_groups_navigation_and_exports(self):
         password, _ = self._browser_query_login()
         self.db.executescript("""

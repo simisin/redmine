@@ -108,6 +108,9 @@ def _controls(layout, group, index, block, options, start_form, queries, allowed
         choices = [(f"{key}:{direction}", f"{COLUMNS.get(key, 'ID')} · {label}") for key in SORTS
                    if key == "id" or key in options.get("available", COLUMNS)
                    for direction, label in (("asc", "Ascending"), ("desc", "Descending"))]
+        choices.extend((f"{key}:{direction}", f"{title} · {label}")
+                       for key, title in options.get("custom_sorts", {}).items()
+                       for direction, label in (("asc", "Ascending"), ("desc", "Descending")))
         current = options.get("sort")
         if current and current not in dict(choices):
             choices.insert(0, (current, current))
@@ -142,13 +145,14 @@ def _render(db, context, policy, language, enabled, layout, token, allowed, quer
         parts.extend([start_form("/my/add_block"), _select("Add to my page", "block", choices),
                       "<button>Add block</button></form>"])
     parts.append('</header><div class="board">')
+    issue_menus = {}
     for group in GROUPS:
         parts.append(f'<div class="group {group}">')
         for index, block in enumerate(layout.groups.get(group, []), 1):
             name = kind(block)
             options = layout.settings.get(block, {})
             if name in allowed and name.startswith("issue"):
-                options = issue_options(db, context.access, name, options, queries)
+                options = issue_options(db, context.access, name, options, queries, issue_menus)
             parts.append(f'<section class="mypage-box" id="block-{block}" aria-labelledby="title-{block}">'
                          f'<div class="heading"><h2 id="title-{block}">{TITLES.get(name, "Unavailable block")}</h2>'
                          f'<span>{group.title()} · {index}</span></div>')

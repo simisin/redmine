@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """IssueQuery ordering shared by the list, feeds, navigation and personal blocks."""
 
-import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from python_catalog import MAX_VALUES, _boolean
 from python_core_projects import InvalidProjectQuery, global_permission, timestamp, user_order
+from python_core_queries import CUSTOM_FIELD
 from python_core_ranges import QueryDates
 from python_core_text import journal_scope
 
@@ -25,11 +26,88 @@ GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", 
           "author", "assigned_to", "fixed_version", "is_private", *TIMESTAMPS}
 
 
+CUSTOM_SORTS = {"string", "int", "float", "list", "date", "bool"}
+CUSTOM_GROUPS = {"list", "date", "bool", "int"}
+
+
+def custom_keys(custom, *, grouping=False):
+    formats = CUSTOM_GROUPS if grouping else CUSTOM_SORTS
+    return [name for name, (field, _) in custom.items()
+            if field["multiple"] == 0 and field["field_format"] in formats]
+
+
 def valid_issue_order(value):
     terms = value.split(",")
-    return 1 <= len(terms) <= 3 and all(
-        term.split(":")[0] in SORTS and re.fullmatch("[a-z_]+(?::asc|:desc)?", term) for term in terms
-    )
+    if not 1 <= len(terms) <= 3:
+        return False
+    for term in terms:
+        name, sep, direction = term.partition(":")
+        if (sep and direction not in ("asc", "desc")) or (name not in SORTS and not CUSTOM_FIELD.fullmatch(name)):
+            return False
+    return True
+
+
+def _custom_order(db, access, name, pid, *, grouping=False):
+    """Restrict each field to the projects where the viewer can see its values."""
+    fid = int(CUSTOM_FIELD.fullmatch(name)[1])
+    field = db.execute("""
+        SELECT field_format, multiple, visible, is_for_all FROM custom_fields
+        WHERE type='IssueCustomField' AND id=?
+    """, (fid,)).fetchone()
+    formats = CUSTOM_GROUPS if grouping else CUSTOM_SORTS
+    if not field or field["multiple"] != 0 or field["field_format"] not in formats:
+        raise InvalidProjectQuery
+    projects = set(access.trackers)
+    if not _boolean(field["visible"]) and not access.admin:
+        rows = db.execute("SELECT role_id FROM custom_fields_roles WHERE custom_field_id=? LIMIT ?",
+                          (fid, MAX_VALUES + 1)).fetchall()
+        if len(rows) > MAX_VALUES:
+            raise ValueError("Too many custom field roles")
+        roles = {r[0] for r in rows}
+        projects = {p for p in projects if any(r["id"] in roles for r in access.roles[p])}
+    if not projects:
+        raise InvalidProjectQuery
+    marks = ",".join("?" for _ in projects)
+    scope = [f"p.id IN ({marks})"]
+    args = list(projects)
+    if pid:
+        scope.append("EXISTS (SELECT 1 FROM projects root WHERE root.id=? AND p.lft>=root.lft AND p.rgt<=root.rgt)")
+        args.append(pid)
+    if not _boolean(field["is_for_all"]):
+        scope.append("EXISTS (SELECT 1 FROM custom_fields_projects cp WHERE cp.project_id=p.id AND cp.custom_field_id=?)")
+        args.append(fid)
+    allowed = [r[0] for r in db.execute("SELECT p.id FROM projects p WHERE " + " AND ".join(scope), args)]
+    if not allowed:
+        raise InvalidProjectQuery
+    marks = ",".join("?" for _ in allowed)
+    applies = (f"i.project_id IN ({marks}) AND EXISTS (SELECT 1 FROM custom_fields_trackers ct "
+               "WHERE ct.custom_field_id=? AND ct.tracker_id=i.tracker_id)")
+    return fid, field["field_format"], applies, [*allowed, fid]
+
+
+def _value_sql(kind, applies=None):
+    value = """(SELECT cv.value FROM custom_values cv WHERE cv.customized_type='Issue'
+        AND cv.customized_id=i.id AND cv.custom_field_id=? ORDER BY cv.id DESC LIMIT 1)"""
+    if applies:
+        value = f"CASE WHEN {applies} THEN {value} END"
+    if kind in ("int", "float"):
+        return f"CAST(NULLIF({value}, '') AS decimal(30,3))"
+    return f"COALESCE({value}, '')"
+
+
+def custom_group(db, access, group, pid, clauses, args, *, saved):
+    if not group or not CUSTOM_FIELD.fullmatch(group):
+        return None
+    try:
+        fid, kind, applies, bindings = _custom_order(db, access, group, pid, grouping=True)
+    except InvalidProjectQuery as error:
+        if saved:
+            raise ValueError("Unavailable saved grouping field") from error
+        raise
+    # Only groups remove inapplicable rows from the count and the selection.
+    clauses.append(applies)
+    args.extend(bindings)
+    return _value_sql(kind), fid
 
 
 def private_allowed(db, access):
@@ -113,15 +191,12 @@ def _hours_sql(access, name, args):
             f"(SELECT COALESCE(SUM(t.hours),0) FROM {source} WHERE {match} AND {scope}) END")
 
 
-def build(db, access, raw, group, custom):
-    terms = raw.split(",")
-    if not 1 <= len(terms) <= 3:
+def build(db, access, raw, group, custom, pid):
+    if not valid_issue_order(raw):
         raise InvalidProjectQuery
     keys = []
-    for term in terms:
-        name, sep, direction = term.partition(":")
-        if (sep and direction not in ("asc", "desc")) or name not in SORTS and name != group:
-            raise InvalidProjectQuery
+    for term in raw.split(","):
+        name, _, direction = term.partition(":")
         keys.append((name, " DESC" if direction == "desc" else " ASC"))
     if group:
         if group not in GROUPS and custom is None:
@@ -146,6 +221,10 @@ def build(db, access, raw, group, custom):
             order.args.append(field_id)
         elif index == 0 and group in TIMESTAMPS:
             expression = _day_sql(db, access.uid, SIMPLE[group], order.args)
+        elif CUSTOM_FIELD.fullmatch(name):
+            fid, kind, applies, bindings = _custom_order(db, access, name, pid)
+            expression = _value_sql(kind, applies)
+            order.args.extend((*bindings, fid))
         elif name in people:
             columns.extend(key + suffix for key in people[name])
             continue

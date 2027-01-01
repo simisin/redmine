@@ -20,7 +20,7 @@ from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
 from python_core_issue_links import HISTORY, history_expression
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
-from python_core_issue_order import GROUPS, SORTS, valid_issue_order
+from python_core_issue_order import GROUPS, SORTS, custom_keys, valid_issue_order
 from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import ISSUE_DATES, ISSUE_FILTER, issue_numbers, query_page
@@ -51,9 +51,13 @@ for key in SORTS:
         SORT.setdefault(key + suffix, f"{COLUMN_NAMES[key]} · {caption}")
 
 
-def order_options(available):
+def order_options(available, custom):
     sorts = {key: title for key, title in SORT.items() if key.split(":")[0] in available or key in ("id", "id:desc")}
     groups = {"": "No grouping", **{key: COLUMN_NAMES[key] for key in sorted(GROUPS) if key in available}}
+    for key in custom_keys(custom):
+        sorts[key] = f"{available[key]} · ascending"
+        sorts[key + ":desc"] = f"{available[key]} · descending"
+    groups.update({key: available[key] for key in custom_keys(custom, grouping=True)})
     return sorts, groups
 
 
@@ -209,12 +213,12 @@ def record_controls(db, access, pid, params):
     return record_filters.controls(fields, params)
 
 
-def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total, total_picker):
+def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers, available, selected, custom, save_action, total, total_picker):
     parts = [f'<form method="get" action="{base}">']
     if bulk_selection(params):
         parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">'
                      f'<span>Selected issues · <a href="{base}">Show all</a></span>')
-    sorts, groups = order_options(available)
+    sorts, groups = order_options(available, custom)
     if "query_id" in params:
         identifier = escape(params["query_id"])
         parts.append(f'<input type="hidden" name="query_id" value="{identifier}"><span>Saved query #{identifier}</span>')
@@ -336,7 +340,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     trackers, available, selected, custom = choices(db, access, pid, params)
     total_picker, total_fields = totals.picker(db, params, available, custom)
     parts.append(_controls(db, access, pid, base, params, metadata["limit"], group, page_sizes, trackers, available,
-                           selected, save_action, metadata["total_count"], total_picker))
+                           selected, custom, save_action, metadata["total_count"], total_picker))
     parts.append(totals.summary(db, access, total_fields, custom, *selection))
     parts.append(_navigation(base, params, **metadata))
     blocks = {}

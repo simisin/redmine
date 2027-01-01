@@ -19,7 +19,7 @@ from python_core_issue_columns import _preferences, _selection, choices
 from python_core_issue_includes import _rows
 from python_core_issue_links import HISTORY
 from python_core_ranges import QueryDates
-from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls, order_options
+from python_core_issue_list import FILTERS, SCRIPT, STYLE, _column_picker, _parameters, _select, filter_controls, order_options
 from python_core_issue_order import valid_issue_order
 from python_core_issues import (
     _collection_scope, editor_snapshot, project_access, project_scope, schedule_allowed,
@@ -92,7 +92,7 @@ def _validate_text(value):
 
 def _options(db, access, pid, params, *, schedule, browser, projects, explicit=None):
     order = params.get("sort", "id:desc")
-    if (order not in SORT and not (browser and valid_issue_order(order))
+    if (not valid_issue_order(order)
             or params.get("author_id", "me") != "me"
             or (params.get("assigned_to_id", "") not in ("", "me", "*", "!*")
                 and not params["assigned_to_id"].startswith(tuple(HISTORY)))
@@ -104,9 +104,9 @@ def _options(db, access, pid, params, *, schedule, browser, projects, explicit=N
     if len(subject) > (256 if "search_field" in params else 128):
         raise InvalidProjectQuery
     trackers, available, selected, custom = choices(db, access, pid, params)
-    sorts, groups = order_options(available)
-    if params.get("group_by", "") not in groups or any(
-            term.split(":")[0] not in available and term.split(":")[0] != "id" for term in order.split(",")):
+    sorts, groups = order_options(available, custom)
+    if (params.get("group_by", "") not in groups or (not browser and order not in sorts)
+            or any(term.removesuffix(":asc") not in sorts for term in order.split(","))):
         raise InvalidProjectQuery
     controls = filter_controls(db, params, trackers, editor=True)
     if explicit is None:
