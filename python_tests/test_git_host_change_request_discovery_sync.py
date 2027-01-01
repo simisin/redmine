@@ -206,6 +206,26 @@ class DiscoverySyncTest(unittest.TestCase):
         self.assertEqual(43, self.get.call_count)
         self.assertEqual(1, result["comparisons"]["same"])
 
+    def test_history_preserves_two_page_order_and_missing_events(self):
+        from types import SimpleNamespace
+        from python_core_git_discovery import history
+
+        first, second = list(range(20, 10, -1)), list(range(10, 0, -1))
+        page = list_payload("github", first)
+        details = [detail("github", n) for n in first + second]
+        self.get.side_effect = [page, *details[:10], list_payload("github", second), *details[10:], page, *details]
+        self.reconcile(pages=2)
+        self.db.executescript("""
+            ALTER TABLE projects ADD COLUMN identifier DEFAULT 'cookbook';
+            ALTER TABLE git_host_connections ADD COLUMN public_id;
+        """)
+        self.db.row_factory = sqlite3.Row
+        data, _ = history(self.db, SimpleNamespace(admin=True), "cookbook", 41, run_id=1)
+        self.assertEqual(2, data["run"]["pages"])
+        self.assertEqual(first + second, [item["number"] for item in data["items"]])
+        self.assertEqual([7], [item["number"] for item in data["items"] if item["present"]])
+        self.assertEqual(19, sum(item["result"]["comparison"] == "missing_from_journal" for item in data["items"]))
+
     def test_cli_refuses_incomplete_approval_and_root(self):
         for args in (("--fetch",), ("--persist",), ("--fet", "--persist"), ("--pages", "3", "--fetch", "--persist")):
             code, out, err = self.cli(*args)

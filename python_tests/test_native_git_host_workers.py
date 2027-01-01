@@ -24,7 +24,17 @@ from tools import git_host_change_request_snapshot as pages
 from tools import git_host_rails_broker as broker
 from python_tests.test_git_host_change_request_readback import binding, provider_payload
 
-SCHEMA = """
+DISCOVERY_SCHEMA = """
+CREATE TABLE git_host_change_request_discovery_runs(id INTEGER PRIMARY KEY,git_host_connection_id,repository_id,
+    run_id,requested_state,coverage,operator_binding_sha256,db_identity_sha256,provider_checked_at,recorded_at,
+    item_count,provider_page_listed_count,provider_page_full,result_sha256,second_page_listed_count,second_page_request_sha256);
+CREATE TABLE git_host_change_request_discovery_items(discovery_run_id,ordinal,number,journal_event_present);
+CREATE TABLE git_host_change_request_discovered_state_observations(id INTEGER PRIMARY KEY,git_host_connection_id,
+    repository_id,discovery_run_id,run_id,number,provider_state,provider_fetched_at,journal_status,journal_state,
+    journal_event_at,comparison,operator_binding_sha256,db_identity_sha256,provider_input_sha256,result_sha256,recorded_at);
+"""
+
+SCHEMA = DISCOVERY_SCHEMA + """
 CREATE TABLE settings(name);
 CREATE TABLE schema_migrations(version);
 CREATE TABLE projects(id,status);
@@ -43,13 +53,6 @@ CREATE TABLE git_host_change_request_provider_snapshot_runs(id INTEGER PRIMARY K
     repository_id,run_id,binding_sha256,db_identity_sha256,after_number,has_more,item_count,page_sha256,recorded_at);
 CREATE TABLE git_host_change_request_provider_snapshots(id INTEGER PRIMARY KEY,git_host_connection_id,number,
     provider_snapshot_run_id,provider_state,journal_status,journal_state,journal_event_at,comparison,fetched_at);
-CREATE TABLE git_host_change_request_discovery_runs(id INTEGER PRIMARY KEY,git_host_connection_id,repository_id,
-    run_id,requested_state,coverage,operator_binding_sha256,db_identity_sha256,provider_checked_at,recorded_at,
-    item_count,provider_page_listed_count,provider_page_full,result_sha256,second_page_listed_count,second_page_request_sha256);
-CREATE TABLE git_host_change_request_discovery_items(discovery_run_id,ordinal,number,journal_event_present);
-CREATE TABLE git_host_change_request_discovered_state_observations(id INTEGER PRIMARY KEY,git_host_connection_id,
-    repository_id,discovery_run_id,run_id,number,provider_state,provider_fetched_at,journal_status,journal_state,
-    journal_event_at,comparison,operator_binding_sha256,db_identity_sha256,provider_input_sha256,result_sha256,recorded_at);
 INSERT INTO projects VALUES(5,1);
 INSERT INTO enabled_modules VALUES(5,'repository');
 INSERT INTO repositories VALUES(10,5,'Repository::Git',1,NULL,NULL);

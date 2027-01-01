@@ -5713,6 +5713,36 @@ and an active project. The connection index supports up to 256 entries.
 Set `REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE=1` separately in the browser
 service for historical comparisons. Provider URLs are displayed as text.
 
+#### Review discovery history
+
+With historical comparisons enabled, open **Git hosts**, select **Change requests**
+and follow **Discovery history**. This link also appears when no event has arrived.
+The browser uses the existing repository management permission and requires an
+active, synchronized connection with a unique reference-only Git repository.
+On a server database, the browser reader also needs SELECT on
+`git_host_change_request_discovery_runs`, `git_host_change_request_discovery_items`
+and `git_host_change_request_discovered_state_observations`.
+
+The list shows 20 runs per page for the current repository binding, ordered by
+descending database ID. Select a run
+to review its provider filter, bounded page count and requests in provider order.
+The display number identifies a local run. The page shows whether an event
+existed at discovery and separately compares states saved by the
+[discovery sync command](#schedule-pr-and-mr-discovery-and-state-comparison).
+**Review** counts missing events, different states and inconclusive comparisons.
+**Not compared** means the run has no matching sync observation for that number.
+This can occur for a discovery-only run or after an interrupted pass. Separate
+manual observations never fill those gaps.
+
+The browser checks database identity and the stored comparison digest. It has
+no access to operator configuration or tokens and cannot independently verify
+provider input or confirm current host state. Reopen the list after a new sync
+to review newer evidence. A changed binding or inconsistent record can make
+history unavailable. Disable the historical comparison flag and restart the
+browser service to hide these pages without deleting records.
+
+#### Git host changes
+
 Both write options require the shared `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR`
 described above. The `links` option permits users who can manage issue relations
 to link a connection ID and request number with a current provider snapshot.

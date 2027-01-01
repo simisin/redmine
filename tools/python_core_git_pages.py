@@ -12,6 +12,8 @@ from uuid import uuid4
 from urllib.parse import urlencode
 
 from python_core_field_forms import revision
+from python_core_git_discovery import history
+from python_core_git_discovery_html import render as discovery_page
 from python_core_git_events import require
 from python_core_git_evidence import Refused, connections, manager
 from python_core_git_host import _identifier, _management
@@ -27,7 +29,8 @@ GIT_PAGE = re.compile(
     r"/projects/(?P<project>[a-z0-9][a-z0-9_-]{0,99})/(?:"
     r"issues/(?P<issue>[1-9][0-9]{0,18})/git_host_change_requests|"
     r"git_host_connections(?:/(?P<cid>[1-9][0-9]{0,18})(?P<events>/change_requests"
-    r"(?:/[1-9][0-9]{0,18}/(?P<detail>observation|reconciliation_evidence))?)?)?)"
+    r"(?:/[1-9][0-9]{0,18}/(?P<detail>observation|reconciliation_evidence)|"
+    r"(?P<discovery>/discovery_runs)(?:/(?:(?P<before>before)/)?(?P<run>[1-9][0-9]{0,18}))?)?)?)?)"
 )
 MAX_CONNECTIONS = 256
 
@@ -98,6 +101,11 @@ def _read(database, route, session, now):
     with session.snapshot(database) as (db, caller):
         if route["issue"]:
             data, fingerprint = list_links(db, caller, route["project"], _identifier(route["issue"]), now)
+        elif route["discovery"]:
+            key = _identifier(route["run"]) if route["run"] else None
+            data, fingerprint = history(db, caller, route["project"], _identifier(route["cid"]),
+                                        before=key if route["before"] else None,
+                                        run_id=None if route["before"] else key)
         elif route["events"]:
             data, fingerprint = _management(db, caller, route[0].split("/"), now)
         else:
@@ -127,18 +135,20 @@ class GitPages:
                 raise ValueError("Git host management requires a derived 32-byte key")
 
     def _show(self, database, route, session):
-        evidence = route["detail"] == "reconciliation_evidence"
+        evidence = route["detail"] == "reconciliation_evidence" or route["discovery"]
         require(not evidence or self.evidence, 404)
         now = datetime.now(UTC)
         result = _read(database, route, session, now)
         data, fingerprint, _, admin = result
         path, project = route[0], route["project"]
+        if route["issue"] or evidence:
+            require(result == _read(database, route, session, now), 409)
+        if route["discovery"]:
+            return discovery_page(project, route["cid"], data, older=bool(route["before"]))
         title = "Change requests" if route["events"] or route["issue"] else "Git hosts"
         parts = [_start(title, STYLE), f'<a href="/projects/{project}">{project}</a>', f"<h1>{title}</h1>"]
         if route["events"] or route["issue"]:
             parts.append("<p>Historical observations. The provider may have changed since the last update.</p>")
-        if route["issue"] or evidence:
-            require(result == _read(database, route, session, now), 409)
         if route["issue"]:
             writable = self.links and fingerprint[1]
             parts.append(f'<h2>Issue #{route["issue"]}</h2>')
@@ -152,6 +162,8 @@ class GitPages:
                 parts.extend(["<h2>Link a new request</h2>", _link_form(path, session)])
         elif route["events"]:
             parts.append(f'<a href="/projects/{project}/git_host_connections">Git hosts</a>')
+            if self.evidence and not route["detail"]:
+                parts.append(f' · <a href="{path}/discovery_runs">Discovery history</a>')
             if route["detail"]:
                 parts.append(_details(data))
             elif not data:
