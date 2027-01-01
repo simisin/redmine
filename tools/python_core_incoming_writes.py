@@ -11,6 +11,7 @@ from python_catalog import WriteOperation
 from python_core_attachment_writes import _check_upload, _name, stage_file
 from python_core_auth import Caller, _user
 from python_core_content_writes import _authorize, _bind, save_comment
+from python_core_incoming_archive import archived_target
 from python_core_issue_includes import _rows
 from python_core_issue_mail import suppress_updates
 from python_core_issue_moves import allowed
@@ -58,7 +59,7 @@ def user_id(db, address):
     return None
 
 
-def queued_target(db, token, uid):
+def queued_target(db, token, uid, notice, chain):
     # Different addresses of the same user share the Rails message ID.
     # Never fall back to the subject for an unresolved private journal.
     canonical = token.startswith("<redmine.")
@@ -72,6 +73,10 @@ def queued_target(db, token, uid):
             if canonical:
                 require(token.startswith(f"<redmine.{kind}-{row[0]}.") and token.split("@", 1)[0].endswith(f".{uid}"))
             matches.append((kind, row[0], row[1]))
+    if notice:
+        target = archived_target(db, token, uid, notice, chain["In-Reply-To"], chain["References"])
+        require(not matches or matches == [target])
+        return target
     require(len(matches) == 1)
     return matches[0]
 
@@ -199,7 +204,7 @@ def post(db, caller, kind, rid, message, notify, upload):
         save_comment(db, caller, project, rid, stamp, None, message["body"], notify=notify)
 
 
-def deliver(db, stack, path, files, message, options, mail_from):
+def deliver(db, stack, path, files, message, options, mail_from, archive):
     sender = message["sender"]
     require(sender.casefold() != parseaddr(mail_from)[1].casefold())
     uid = user_id(db, sender)
@@ -208,8 +213,20 @@ def deliver(db, stack, path, files, message, options, mail_from):
     caller = Caller(_user(db, uid, now), None)
     kind, target = message["target"]
     expected_issue = None
+    chain = message["chain"]
+    if archive:
+        require(chain is not None)
+    notice = archive.get(target)
     if kind == "queued":
-        kind, target, expected_issue = queued_target(db, target, uid)
+        kind, target, expected_issue = queued_target(db, target, uid, notice, chain)
+    if archive and not notice:
+        # A later native update may reference the archived issue root. An
+        # archived journal must never be displaced by another reply target.
+        for key, tokens in chain.items():
+            for token in tokens:
+                if prior := archive.get(token):
+                    require(key == "References" and prior.kind == "issue" and kind == "journal"
+                            and prior.issue == expected_issue and prior.uid == uid)
     rid = identifier(target) if target else None
     notify = options.get("no_notification") != "1"
 

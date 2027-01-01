@@ -3,14 +3,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require_relative '../../test_helper'
-require_relative 'python_reminder_comparison'
+require_relative 'python_mail_comparison'
 require 'open3'
 require 'tmpdir'
 require 'redmine/git_host/db_identity'
 
 # Use isolated, committed fixtures because the Python ASGI requests open independent connections.
 class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
-  include PythonReminderComparison
+  include PythonMailComparison
   self.use_transactional_tests = false
 
   PATHS = %w[

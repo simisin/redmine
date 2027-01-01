@@ -10029,7 +10029,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 "SELECT count(*) FROM issues WHERE project_id=1 AND status_id=2").fetchone())
             self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_issue_notifications").fetchone())
 
-    def _relay(self, root=None):
+    def _relay(self, root=None, *, archive=None):
         self.handler_key = secrets.token_hex(20)
         with self.db:
             self.db.execute("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
@@ -10037,7 +10037,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 ("mail_handler_api_enabled", "1"), ("mail_handler_api_key", self.handler_key),
                 ("mail_handler_body_delimiters", "Reply above"), ("mail_handler_excluded_filenames", "logo*.png"),
             ])
-        self.incoming = incoming.Incoming(self.path, "relay.example", root)
+        self.incoming = incoming.Incoming(self.path, "relay.example", root, rails_archive=archive)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.incoming), base_url="https://relay.example")
 
     def _email(self, subject="New report", body="Test", sender="test@example.test", parent=None):
@@ -10191,6 +10191,127 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(422, await self._send_mail(client, reply))
             self.db.executescript("DELETE FROM python_issue_updates;")
             self.assertEqual(422, await self._send_mail(client, reply))
+
+    def _archived_notice(self, folder, *, kind="issue", uid=21, address="Test@example.test"):
+        reference = f"<redmine.issue-1.20250101000000.{uid}@example.net>"
+        token = f"<redmine.{kind}.20250101000000.{uid}@example.net>" if kind != "issue" else reference
+        notice = EmailMessage()
+        notice["From"] = "Tracker <redmine@example.net>"
+        notice["To"] = address
+        notice["X-Mailer"] = "Redmine"
+        notice["X-Redmine-Project"] = "cookbook"
+        notice["X-Redmine-Issue-Id"] = "1"
+        notice["X-Redmine-Host"] = "redmine.example"
+        notice["Auto-Submitted"] = "auto-generated"
+        notice["Message-ID"] = token
+        notice["References"] = reference
+        notice.set_content("Not part of the index")
+        path = folder / f"{kind}.eml"
+        path.touch(mode=0o600)
+        path.write_bytes(notice.as_bytes(policy=email.policy.SMTP))
+        return token
+
+    async def test_incoming_mail_archive_private_journal_and_recipient_checks(self):
+        _, _, root = self._update_credentials()
+        archive = self.path.parent / "archive"
+        archive.mkdir(mode=0o700)
+        issue = self._archived_notice(archive)
+        journal = self._archived_notice(archive, kind="journal-2")
+        reply = self._email("[#2]", "Archived private", sender="other@example.test")
+        reply["In-Reply-To"] = journal
+        reply["References"] = f"{issue} {journal}"
+        async with self._relay(root, archive=archive) as client:
+            self.assertEqual(201, await self._send_mail(client, reply, no_notification="1"))
+            self.assertEqual((1, 1, 21), self.db.execute(
+                "SELECT journalized_id,private_notes,user_id FROM journals WHERE notes='Archived private'").fetchone())
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_issue_updates").fetchone())
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_issue_notifications").fetchone())
+            for header, value in (("From", "reader@example.test"), ("In-Reply-To", journal.replace(".21@", ".23@")),
+                                  ("In-Reply-To", journal.replace("000000.", "000001.")),
+                                  ("In-Reply-To", f"{issue} {journal}"),
+                                  ("References", issue.replace("issue-1.", "issue-2."))):
+                original = reply[header]
+                reply.replace_header(header, value)
+                self.assertEqual(422, await self._send_mail(client, reply), header)
+                reply.replace_header(header, original)
+            conflicting = self._email("[#2]", "Do not publish", parent="issue-1")
+            conflicting["References"] = journal
+            self.assertEqual(422, await self._send_mail(client, conflicting))
+            duplicate = f"In-Reply-To: {issue}\r\n" + reply.as_string(policy=email.policy.SMTP)
+            result = await client.post("/mail_handler", data={"key": self.handler_key, "email": duplicate})
+            self.assertEqual(422, result.status_code)
+            for change, undo in (
+                    ("UPDATE projects SET identifier='renamed' WHERE id=1",
+                     "UPDATE projects SET identifier='cookbook' WHERE id=1"),
+                    ("UPDATE settings SET value='other.example' WHERE name='host_name'",
+                     "UPDATE settings SET value='redmine.example' WHERE name='host_name'"),
+                    ("UPDATE email_addresses SET user_id=23 WHERE address='Test@example.test'",
+                     "UPDATE email_addresses SET user_id=21 WHERE address='Test@example.test'"),
+                    ("UPDATE journals SET journalized_id=2 WHERE id=2", "UPDATE journals SET journalized_id=1 WHERE id=2"),
+                    ("UPDATE journals SET user_id=23 WHERE id=2", "UPDATE journals SET user_id=21 WHERE id=2"),
+                    ("UPDATE journals SET private_notes=0,updated_by_id=21 WHERE id=2",
+                     "UPDATE journals SET private_notes=1,updated_by_id=NULL WHERE id=2"),
+                    ("UPDATE issues SET created_on='2024-03-03' WHERE id=1",
+                     "UPDATE issues SET created_on='2025-01-01' WHERE id=1"),
+                    ("UPDATE users SET status=3 WHERE id=21", "UPDATE users SET status=1 WHERE id=21")):
+                self.db.executescript(change)
+                self.assertEqual(422, await self._send_mail(client, reply), change)
+                self.db.executescript(undo)
+            self.db.executescript("DELETE FROM journals WHERE id=2;")
+            self.assertEqual(422, await self._send_mail(client, reply))
+            self.assertEqual((1,), self.db.execute(
+                "SELECT count(*) FROM journals WHERE notes='Archived private'").fetchone())
+
+    async def test_incoming_mail_archive_factory_and_live_visibility(self):
+        self._update_credentials()
+        archive = self.path.parent / "archive"
+        archive.mkdir(mode=0o700)
+        token = self._archived_notice(archive)
+        reply = self._email("[#2]", "From archive")
+        reply["References"] = token
+        async with self._relay() as client:
+            self.assertEqual(422, await self._send_mail(client, reply))
+        env = {"REDMINE_PYTHON_INCOMING_SQLITE_DB": str(self.path), "REDMINE_PYTHON_INCOMING_HOST": "relay.example",
+               "REDMINE_PYTHON_INCOMING_RAILS_ARCHIVE": str(archive)}
+        with patch.dict(os.environ, env, clear=True):
+            service = incoming.create_app()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service), base_url="https://relay.example") as client:
+            self.assertEqual(201, await self._send_mail(client, reply, no_notification="1"))
+            self.assertEqual((1, 0), self.db.execute(
+                "SELECT journalized_id,private_notes FROM journals WHERE notes='From archive'").fetchone())
+            with self.db:
+                self.db.execute("""
+                    INSERT INTO python_issue_notifications(issue_id,issue_stamp,author_id,user_id,address_id,address,message_id)
+                    VALUES(2,'2025-01-01',21,21,2,'Test@example.test',?)
+                """, (token,))
+            self.assertEqual(422, await self._send_mail(client, reply))
+            self.db.executescript("DELETE FROM python_issue_notifications; DELETE FROM enabled_modules WHERE name='issue_tracking';")
+            self.assertEqual(422, await self._send_mail(client, reply))
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM journals WHERE notes='From archive'").fetchone())
+
+    def test_incoming_mail_archive_refuses_ambiguous_and_unsafe_inputs(self):
+        archive = self.path.parent / "archive"
+        archive.mkdir(mode=0o700)
+        self._archived_notice(archive)
+        source = archive / "issue.eml"
+        other = archive / "other.eml"
+        other.symlink_to(source)
+        with self.assertRaises(ValueError):
+            incoming.load_archive(archive)
+        other.unlink()
+        other.touch(mode=0o600)
+        other.write_bytes(source.read_bytes())
+        self.assertEqual(1, len(incoming.load_archive(archive)))
+        for raw in (b"X" * 65536, b"From: invalid\r\n\r\n",
+                    source.read_bytes().replace(b"cookbook", b"another"),
+                    b"Message-ID: <extra@example.test>\r\n" + source.read_bytes()):
+            other.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                incoming.load_archive(archive)
+        other.unlink()
+        source.chmod(0o644)
+        with self.assertRaises(ValueError):
+            incoming.load_archive(archive)
 
     async def test_incoming_mail_forum_and_news(self):
         _, _, root = self._forum_credentials()

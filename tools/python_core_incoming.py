@@ -18,6 +18,7 @@ from urllib.parse import unquote_to_bytes
 from python_catalog import ApiDisabled, _snapshot
 from python_core_auth import InvalidCredential
 from python_core_field_forms import InvalidField
+from python_core_incoming_archive import load_archive
 from python_core_incoming_writes import DEFAULTS, OPERATIONS, deliver
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_server import ServerDatabase, configured_database
@@ -105,10 +106,11 @@ def arguments(body, keys):
 
 
 class Incoming:
-    def __init__(self, database, host, files=None):
+    def __init__(self, database, host, files=None, *, rails_archive=None):
         if isinstance(database, ServerDatabase) and not database.writer:
             raise ValueError("Configure a dedicated incoming mail writer")
         self.database, self.host, self.files = database, host.lower().encode("ascii"), files
+        self.archive = load_archive(rails_archive) if rails_archive is not None else {}
         self.busy = threading.Lock()
 
     def transaction(self, operation=None):
@@ -128,7 +130,7 @@ class Incoming:
         # FileChanges must see rollback after the write transaction unwinds.
         with ExitStack() as stack, self.transaction(OPERATIONS[message["target"][0]]) as db:
             check(settings(db, key) == initial, 403)
-            deliver(db, stack, self.database, self.files, message, options, initial.get("mail_from", ""))
+            deliver(db, stack, self.database, self.files, message, options, initial.get("mail_from", ""), self.archive)
         return 201, b""
 
     async def request(self, scope, receive):
@@ -203,4 +205,6 @@ class Incoming:
 def create_app():
     prefix = "REDMINE_PYTHON_INCOMING_"
     files = os.getenv(prefix + "FILES")
-    return Incoming(configured_database(prefix=prefix), os.environ[prefix + "HOST"], Path(files) if files else None)
+    archive = os.getenv(prefix + "RAILS_ARCHIVE")
+    return Incoming(configured_database(prefix=prefix), os.environ[prefix + "HOST"], Path(files) if files else None,
+                    rails_archive=Path(archive) if archive is not None else None)

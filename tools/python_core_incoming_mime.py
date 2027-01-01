@@ -127,8 +127,16 @@ def decode(raw, settings):
             raise ValueError
     order = ("html", "plain") if settings["preferred_body_part"] == "html" else ("plain", "html")
     body = next((text for kind in order if (text := "\n".join(parts[kind]).strip())), "")
-    return dict(sender=sender.addresses[0].addr_spec, recipients=recipients, blind=blind,
-                subject=subject, target=target(message, subject), body=clean(body, settings), files=files)
+    route = target(message, subject)
+    chain = {}
+    for name in ("In-Reply-To", "References"):
+        headers = message.get_all(name, [])
+        if len(headers) > 1 or headers and len(str(headers[0])) > 8192:
+            chain = None
+            break
+        chain[name] = ["<" + token.strip("<>") + ">" for token in str(message.get(name, "")).split()]
+    return dict(sender=sender.addresses[0].addr_spec, recipients=recipients, blind=blind, chain=chain,
+                subject=subject, target=route, body=clean(body, settings), files=files)
 
 
 if __name__ == "__main__":
