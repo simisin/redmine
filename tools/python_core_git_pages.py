@@ -30,7 +30,9 @@ GIT_PAGE = re.compile(
     r"issues/(?P<issue>[1-9][0-9]{0,18})/git_host_change_requests|"
     r"git_host_connections(?:/(?P<cid>[1-9][0-9]{0,18})(?P<events>/change_requests"
     r"(?:/[1-9][0-9]{0,18}/(?P<detail>observation|reconciliation_evidence)|"
-    r"(?P<discovery>/discovery_runs)(?:/(?:(?P<before>before)/)?(?P<run>[1-9][0-9]{0,18}))?)?)?)?)"
+    r"(?P<discovery>/discovery_runs)(?:/(?P<run>[1-9][0-9]{0,18})|"
+    r"(?:/(?P<state>open|closed|merged))?(?:/before/(?P<before>[1-9][0-9]{0,18}))?)"
+    r")?)?)?)"
 )
 MAX_CONNECTIONS = 256
 
@@ -102,10 +104,10 @@ def _read(database, route, session, now):
         if route["issue"]:
             data, fingerprint = list_links(db, caller, route["project"], _identifier(route["issue"]), now)
         elif route["discovery"]:
-            key = _identifier(route["run"]) if route["run"] else None
             data, fingerprint = history(db, caller, route["project"], _identifier(route["cid"]),
-                                        before=key if route["before"] else None,
-                                        run_id=None if route["before"] else key)
+                                        state=route["state"],
+                                        before=_identifier(route["before"]) if route["before"] else None,
+                                        run_id=_identifier(route["run"]) if route["run"] else None)
         elif route["events"]:
             data, fingerprint = _management(db, caller, route[0].split("/"), now)
         else:

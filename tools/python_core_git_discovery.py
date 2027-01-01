@@ -95,7 +95,7 @@ def _items(db, cid, run, summary):
     return list(items.values()), [tuple(row) for row in saved]
 
 
-def history(db, caller, project, cid, *, run_id=None, before=None):
+def history(db, caller, project, cid, *, run_id=None, before=None, state=None):
     pid = manager(db, caller, project, checking=True)
     c = connection(db, pid, cid)
     require(c, 404)
@@ -111,11 +111,17 @@ def history(db, caller, project, cid, *, run_id=None, before=None):
 
     args = (cid, c["repository_id"], identity)
     query = base + " AND repository_id=? AND db_identity_sha256=?"
+    if state is not None:
+        require(state in STATES, 404)
+        query += " AND requested_state=?"
+        args += (state,)
     if before is not None:
         query += " AND id<?"
         args += (before,)
     query += " ORDER BY id DESC LIMIT 21"
     rows = db.execute(query, args).fetchall()
+    if state is not None:
+        require(all(row["requested_state"] == state for row in rows), 409)
     runs = [_summary(row, c, identity) for row in rows[:PAGE_SIZE]]
     older = runs[-1]["id"] if len(rows) > PAGE_SIZE else None
-    return dict(provider=c["provider"], runs=runs, older=older), (identity, [tuple(row) for row in rows])
+    return dict(provider=c["provider"], runs=runs, older=older, state=state), (identity, [tuple(row) for row in rows])
