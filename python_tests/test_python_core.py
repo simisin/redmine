@@ -23394,6 +23394,138 @@ Last & final' WHERE id=1;
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
 
+    def _scalar_column_fields(self):
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(1,2);
+            UPDATE issues SET status_id=2 WHERE id=5;
+            INSERT INTO custom_fields(id,type,position,name,visible,is_for_all,multiple,field_format,format_store) VALUES
+                (171,'IssueCustomField',1,'Regions & cities',0,1,1,'list',
+                 '---\nfull_width_layout: "1"\nurl_pattern: "https://map.example/%project_identifier%/%value%?id=%id%"\n'),
+                (172,'IssueCustomField',2,'Cost',1,1,0,'float','---\nthousands_delimiter: "1"\n'),
+                (173,'IssueCustomField',3,'Reviewed',1,1,0,'bool','---\nurl_pattern: "/review/%value%"\n'),
+                (174,'IssueCustomField',4,'Release',1,1,0,'date','---\nurl_pattern: "/release/%value%"\n'),
+                (175,'IssueCustomField',5,'Budget',1,1,0,'int','---\nthousands_delimiter: "1"\n');
+            INSERT INTO custom_fields_roles VALUES(171,9);
+            INSERT INTO custom_fields_trackers VALUES
+                (171,1),(172,1),(172,2),(173,1),(173,2),(174,1),(174,2),(175,1),(175,2);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'Zurich / CH'),('Issue',1,171,'Austin, TX & <area>'),('Issue',1,171,''),
+                ('Issue',5,171,'Hidden region'),('Issue',1,172,'1234.5'),('Issue',5,172,'1.5'),
+                ('Issue',1,173,'0'),('Issue',5,173,'1'),('Issue',1,174,'2024-02-29'),
+                ('Issue',5,174,''),('Issue',1,175,'+0012345'),('Issue',5,175,'2');
+        """)
+
+    async def test_issue_scalar_columns_html_totals_csv_pdf_and_visibility(self):
+        password, _ = self._browser_query_login()
+        self._scalar_column_fields()
+        base = "/projects/1/issues"
+        fields = "?status_id=*&sort=id&c[]=cf_171&c[]=cf_172&c[]=cf_173&c[]=cf_174&c[]=cf_175"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            page = await client.get(base + fields + "&t[]=cf_172&t[]=cf_175")
+            self.assertEqual(200, page.status_code)
+            self.assertIn('id="issue-1-cf_171"><td colspan="5"', page.text)
+            self.assertIn('href="https://map.example/cookbook/Austin%2C%20TX%20%26%20%3Carea%3E?id=1"', page.text)
+            self.assertIn(">Austin, TX &amp; &lt;area&gt;</a>, <a ", page.text)
+            self.assertIn('href="https://map.example/cookbook/Zurich%20%2F%20CH?id=1"', page.text)
+            self.assertEqual(2, page.text.count('href="https://map.example/'))
+            self.assertNotIn("Hidden region", page.text)
+            self.assertIn('href="/review/false" rel="noreferrer">No</a>', page.text)
+            self.assertIn('href="/review/true" rel="noreferrer">Yes</a>', page.text)
+            self.assertIn('href="/release/2024-02-29" rel="noreferrer">02/29/2024</a>', page.text)
+            self.assertIn(">1,234.50</td>", page.text)
+            self.assertIn(">12,345</td>", page.text)
+            self.assertIn("Cost: 1,236.00", page.text)
+            self.assertIn("Budget: 12,347", page.text)
+            grouped = await client.get(base + fields + "&group_by=cf_175")
+            self.assertIn("Budget · 12345", grouped.text)
+            export = await client.get(base + ".csv" + fields)
+            self.assertEqual(200, export.status_code)
+            self.assertIn('1,"Austin, TX & <area>, Zurich / CH",1234.50,No,02/29/2024,"12,345"', export.text)
+            self.assertNotIn("https://", export.text)
+            self.assertNotIn("Hidden region", export.text)
+            pdf = await client.get(base + ".pdf" + fields)
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            auto = await client.get(base + "?c[]=all_inline")
+            self.assertEqual(200, auto.status_code)
+            self.assertNotIn("Austin", auto.text)
+            chart = fields.replace("&sort=id", "") + "&draw_selected_columns=1"
+            gantt = await client.get(base + "/gantt" + chart)
+            self.assertEqual(200, gantt.status_code)
+            self.assertIn('href="/review/false"', gantt.text)
+            self.assertNotIn("Austin", gantt.text)
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=171;")
+            for suffix in ("", ".csv", ".pdf"):
+                self.assertEqual(400, (await client.get(base + suffix + fields)).status_code)
+
+    async def test_issue_scalar_columns_typed_patterns_and_legacy_values(self):
+        password, _ = self._browser_query_login()
+        self._scalar_column_fields()
+        self.db.executescript("""
+            UPDATE custom_fields SET format_store='---\nurl_pattern: "https://%value%/test"\n' WHERE id=171;
+            UPDATE custom_fields SET format_store='---\nurl_pattern: "/lookup/%value%"\n' WHERE id IN (172,175);
+            UPDATE custom_values SET value='0.00001' WHERE customized_id=5 AND custom_field_id=172;
+            UPDATE custom_values SET value='1e15' WHERE customized_id=1 AND custom_field_id=172;
+            UPDATE custom_values SET value='2024-02-30' WHERE customized_id=5 AND custom_field_id=174;
+            UPDATE custom_values SET value='<missing>' WHERE customized_id=5 AND custom_field_id=175;
+        """)
+        base = "/projects/1/issues?status_id=*&c[]=cf_171&c[]=cf_172&c[]=cf_174&c[]=cf_175"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            page = await client.get(base)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Austin, TX &amp; &lt;area&gt;, Zurich / CH</td>", page.text)
+            self.assertNotIn("/test", page.text.split("<tbody>")[1])
+            self.assertIn('href="/lookup/1.0e-05"', page.text)
+            self.assertIn('href="/lookup/1.0e%2B15"', page.text)
+            self.assertIn('href="/lookup/12345"', page.text)
+            self.assertIn(">&lt;missing&gt;</td>", page.text)
+            self.assertIn(">2024-02-30</td>", page.text)
+            self.assertNotIn('href="/release/2024-02-30"', page.text)
+            self.db.executescript("""
+                UPDATE custom_fields SET format_store='---\nurl_pattern: "/tags/%value%"\n' WHERE id=171;
+                UPDATE custom_values SET value='=Risk' WHERE custom_field_id=171 AND value LIKE 'Austin%';
+            """)
+            export = await client.get("/projects/1/issues.csv?c[]=cf_171")
+            self.assertIn('"\t=Risk, Zurich / CH"', export.text)
+
+    async def test_issue_scalar_columns_float_precision_and_scientific_notation(self):
+        password, _ = self._browser_query_login()
+        self._scalar_column_fields()
+        self.db.executescript("""
+            UPDATE custom_fields SET format_store='---\nurl_pattern: "/amount/%value%"\n' WHERE id=172;
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            for raw, label, token in (("0.005", "0.01", "0.005"), ("-0.005", "-0.01", "-0.005"),
+                                      ("2.675", "2.68", "2.675"), ("1.125", "1.12", "1.125"),
+                                      ("1.1000000000000001e15", "1100000000000000.12", "1100000000000000.1"),
+                                      ("1.1000000000000001e17", "110000000000000016.00", "1.1000000000000002e%2B17")):
+                with self.db:
+                    self.db.execute("UPDATE custom_values SET value=? WHERE customized_id=1 AND custom_field_id=172",
+                                    (raw,))
+                page = await client.get("/projects/1/issues?c[]=cf_172")
+                self.assertEqual(200, page.status_code)
+                self.assertIn(f'href="/amount/{token}" rel="noreferrer">{label}</a>', page.text)
+
+    async def test_issue_scalar_columns_related_table_and_saved_list(self):
+        password, _ = self._browser_relation_login()
+        self._scalar_column_fields()
+        self.db.executescript("""
+            INSERT INTO issue_relations VALUES(1,7,1,'blocks',NULL);
+            INSERT INTO settings VALUES('related_issues_default_columns','---\n- cf_171\n- cf_173\n');
+            UPDATE custom_fields SET format_store='---\nurl_pattern: "/tags/%value%"\n' WHERE id=171;
+            UPDATE queries SET column_names='---\n- cf_171\n- cf_173\n' WHERE id=1;
+        """)
+        async with self._browser(browser_issue_mode="read", browser_relation_mode="read") as client:
+            await self._sign_in(client, password)
+            for path in ("/issues/7", "/projects/1/issues?query_id=1"):
+                page = await client.get(path)
+                self.assertEqual(200, page.status_code)
+                self.assertIn('href="/tags/Zurich%20%2F%20CH"', page.text)
+                self.assertIn('href="/review/false"', page.text)
+                self.assertNotIn("Hidden region", page.text)
+
     def _text_column_fields(self):
         self.db.executescript("""
             INSERT INTO projects_trackers VALUES(1,2);

@@ -317,6 +317,9 @@ def _extras(db, access, rows, selected, resolve, custom):
             if (kind in text_columns.FORMATS and field["options"] is not None
                     and isinstance(value, str) and value.strip()):
                 extras[iid][name] = text_columns.TextValue(value, kind, field["options"])
+            elif (kind in text_columns.SCALARS and field["options"] is not None and value
+                  and (kind == "list" or not field["multiple"])):
+                extras[iid][name] = text_columns.scalar_value(kind, value, field["options"])
             elif kind == "progressbar" and value:
                 extras[iid][name] = Progress(max(0, min(100, int(value))))
             elif kind == "attachment":
@@ -380,7 +383,7 @@ def value_for(name, row, settings, people, extra):
         return str(ratio)
     if name.startswith("cf_") or name == "attachments":
         value = extra.get(name)
-        if isinstance(value, (RecordLabels, text_columns.TextValue)):
+        if isinstance(value, (RecordLabels, text_columns.TextValue, text_columns.ScalarValue)):
             return value.text
         if isinstance(value, Progress):
             return str(value.percent)
@@ -389,6 +392,8 @@ def value_for(name, row, settings, people, extra):
 
 
 def _cell(name, row, settings, people, extra, thumbnails, *, links=True, time_links=False, blocks=None):
+    if isinstance(extra.get(name), text_columns.ScalarValue):
+        return extra[name].display(row, links)
     if isinstance(extra.get(name), text_columns.TextValue):
         return extra[name].display(row, links, blocks, name)
     if name == "relations":
@@ -485,10 +490,8 @@ def _group_value(group, row, settings, people, extra, access, dates, custom):
             return extra[group].ids, label
         if kind == "progressbar":
             return label, f"{label}%"
-        if kind == "int":
-            label = str(int(label))
-        elif kind == "bool":
-            label = "Yes" if label == "1" else "No"
+        if kind == "int" and isinstance(extra[group], text_columns.ScalarValue):
+            label = extra[group].items[0][1]
         return label, label
     if group in ("author", "assigned_to", "project", "status", "tracker", "priority", "category", "fixed_version"):
         return row[group + "_id"], label

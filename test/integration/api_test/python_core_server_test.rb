@@ -4,6 +4,7 @@
 
 require_relative '../../test_helper'
 require_relative 'python_mail_comparison'
+require 'csv'
 require 'open3'
 require 'tmpdir'
 require 'redmine/git_host/db_identity'
@@ -801,6 +802,55 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     ensure
       User.current = nil
       saved&.destroy!
+    end
+  end
+
+  test 'direct issue scalar columns match Rails labels links and exports' do
+    with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      options = {:is_for_all => true, :tracker_ids => [1], :is_filter => false}
+      fields = []
+      fields << IssueCustomField.generate!(
+        options.merge(:field_format => 'list', :possible_values => ['Zulu / 3', 'Alpha, Beta'], :multiple => true,
+                      :url_pattern => 'https://labels.example/%project_identifier%/%value%')
+      )
+      %w[int float date bool].each do |kind|
+        fields << IssueCustomField.generate!(options.merge(:field_format => kind, :url_pattern => 'https://data.example/%value%'))
+      end
+      %w[int float].each do |kind|
+        fields << IssueCustomField.generate!(options.merge(:field_format => kind, :thousands_delimiter => '1'))
+      end
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user)
+      values = [['Zulu / 3', 'Alpha, Beta'], '+002', '1.50', '2024-02-29', '0', '12345', '1234.50']
+      issue.custom_field_values = fields.map {|f| f.id.to_s}.zip(values).to_h
+      issue.save!
+      issue.reload
+      columns = fields.map {|field| QueryCustomFieldColumn.new(field)}
+      filter = columns.map {|column| "c[]=#{column.name}"}.join('&')
+      page = browse("#{base}?#{filter}")
+      row = page.at_css("#issue-#{issue.id}")
+      with_locale 'en' do
+        helper = IssuesController.helpers
+        columns.each do |column|
+          expected = Nokogiri::HTML.fragment(helper.column_content(column, issue))
+          cell = row.at_css("td[data-column='#{column.name}']")
+          assert_equal expected.text, cell.text, column.caption
+          links = expected.css('a').pluck('href')
+          if column.custom_field.field_format == 'list'
+            # Python keeps each substituted value inside one URL component.
+            prefix = "https://labels.example/#{project.identifier}/"
+            assert_equal ["#{prefix}Alpha,%20Beta", "#{prefix}Zulu%20/%203"], links
+            links = ["#{prefix}Alpha%2C%20Beta", "#{prefix}Zulu%20%2F%203"]
+          end
+          assert_equal links, cell.css('a').pluck('href'), column.caption
+        end
+        csv = browse("#{base}.csv?#{filter}", :raw => true)
+        expected = columns.map {|column| helper.csv_content(column, issue).to_s}
+        assert_equal [issue.id.to_s, *expected], CSV.parse(csv).last
+      end
+    ensure
+      User.current = nil
+      fields&.each(&:destroy!)
     end
   end
 
