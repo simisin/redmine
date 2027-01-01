@@ -22,7 +22,7 @@ VERSIONS = ("open", "locked", "closed")
 OPTIONS = {
     "url_pattern": FORMATS - {"attachment"},
     "full_width_layout": {"string", "text", "link", "list"},
-    "text_formatting": {"string", "link"},
+    "text_formatting": {"string", "link", "text"},
     "thousands_delimiter": {"int", "float"},
     "default_value_mode": {"date"},
     "edit_tag_style": MULTIPLE | {"bool"},

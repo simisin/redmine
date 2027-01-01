@@ -128,7 +128,7 @@ def _options(db, access, pid, params, *, schedule, browser, projects, explicit=N
     controls += (f'<label class="watch"><input type="checkbox" name="default_columns" value="1"{checked}>'
                  'Reset columns to site defaults on save</label>')
     # Rails stores the default order as nil so future site changes still apply.
-    defaults = _selection(db, pid, {}, available)
+    defaults = _selection(db, pid, {}, available, custom)
     use_defaults = list(selected) == list(defaults)
     if explicit is None:
         fields = definition(params, selected, use_defaults=use_defaults, schedule=schedule,

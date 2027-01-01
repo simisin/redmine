@@ -6,7 +6,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from html import escape
 
-from python_catalog import MAX_VALUES, _boolean, custom_field
+import python_core_issue_text_columns as text_columns
+from python_catalog import MAX_BODY, MAX_VALUES, _boolean, custom_field
 from python_core_issue_file_display import IssueFile, file_values
 from python_core_issue_includes import MAX_ISSUE_PROSE, _rows, issue_prose, relations_for
 from python_core_issue_links import OTHER, RELATION_LABELS
@@ -58,7 +59,12 @@ def _preferences(raw):
     return fields
 
 
-def _selection(db, pid, params, available):
+def block_columns(custom):
+    return BLOCK_COLUMNS.keys() | {name for name, (field, _) in custom.items()
+                                   if field["options"] and field["options"].get("full_width_layout") == "1"}
+
+
+def _selection(db, pid, params, available, custom):
     fields = params.get("c[]")
     if fields is None:
         if "query_id" in params:
@@ -73,7 +79,8 @@ def _selection(db, pid, params, available):
     elif any(name not in available and name not in ("id", "all_inline") for name in fields):
         raise InvalidProjectQuery
     if "all_inline" in fields:
-        fields = [name for name in available if name not in BLOCK_COLUMNS] + list(fields)
+        blocks = block_columns(custom)
+        fields = [name for name in available if name not in blocks] + list(fields)
     return {name: available[name] for name in fields if name in available}
 
 
@@ -111,13 +118,13 @@ def _assignments(db, sql, ids):
 
 
 CUSTOM_COLUMN_SQL = """(field_format IN ('string','list','int','float','date','bool','user','version','enumeration')
-    OR (field_format IN ('attachment','progressbar') AND multiple=FALSE))"""
+    OR (field_format IN ('attachment','progressbar','text','link') AND multiple=FALSE))"""
 
 
 def _custom_columns(db, access, pairs):
     # Read each association once. Joining all three multiplies the result by every role and project.
     fields = _rows(db, f"""
-        SELECT id,name,visible,is_for_all,multiple,field_format FROM custom_fields
+        SELECT id,name,visible,is_for_all,multiple,field_format,format_store FROM custom_fields
         WHERE type='IssueCustomField' AND {CUSTOM_COLUMN_SQL}
         ORDER BY position,id
     """, ())
@@ -135,7 +142,7 @@ def _custom_columns(db, access, pairs):
                    if pair[1] in trackers[fid] and (field["is_for_all"] == 1 or pair[0] in projects[fid])
                    and (field["visible"] == 1 or access.admin or roles[fid] & grants[pair[0]])}
         if allowed:
-            columns[f"cf_{fid}"] = (field, allowed)
+            columns[f"cf_{fid}"] = (dict(field, options=text_columns.options(field)), allowed)
     return columns
 
 
@@ -155,7 +162,7 @@ def choices(db, access, pid, params):
     custom = _custom_columns(db, access, pairs)
     available.update({name: _text(field["name"], required=True) for name, (field, _) in custom.items()})
     available.update({key: label for key, label in BLOCK_COLUMNS.items() if key not in hidden})
-    selected = _selection(db, pid, params, available)
+    selected = _selection(db, pid, params, available, custom)
     return trackers, available, selected, custom
 
 
@@ -283,14 +290,21 @@ def _extras(db, access, rows, selected, resolve, custom):
         pairs = {r["id"]: (r["project_id"], r["tracker_id"]) for r in rows}
         values = defaultdict(list)
         links = defaultdict(dict)
+        remaining = MAX_BODY
         for vid, iid, fid, value in _rows(db, f"""
-            SELECT id,customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Issue'
+            SELECT id,customized_id,custom_field_id,substr(value,1,{MAX_ISSUE_PROSE + 1})
+            FROM custom_values WHERE customized_type='Issue'
             AND customized_id IN ({_marks(extras)}) AND custom_field_id IN ({_marks(ids)}) ORDER BY id
         """, (*extras, *ids), MAX_VALUES):
             name = ids[fid]
             if pairs[iid] in custom[name][1]:
-                values[iid, name].append(_text(value))
                 kind = custom[name][0]["field_format"]
+                value = issue_prose(value, kind == "text")
+                if kind == "text" and value:
+                    remaining -= len(value.encode())
+                    if remaining < 0:
+                        raise ValueError("Excessive issue field text")
+                values[iid, name].append(value)
                 if kind in RECORDS and value:
                     links[kind][_id(vid)] = (iid, name)
         requested = {}
@@ -300,7 +314,10 @@ def _extras(db, access, rows, selected, resolve, custom):
             kind = field["field_format"]
             if kind in RECORDS:
                 continue
-            if kind == "progressbar" and value:
+            if (kind in text_columns.FORMATS and field["options"] is not None
+                    and isinstance(value, str) and value.strip()):
+                extras[iid][name] = text_columns.TextValue(value, kind, field["options"])
+            elif kind == "progressbar" and value:
                 extras[iid][name] = Progress(max(0, min(100, int(value))))
             elif kind == "attachment":
                 if value:
@@ -363,7 +380,7 @@ def value_for(name, row, settings, people, extra):
         return str(ratio)
     if name.startswith("cf_") or name == "attachments":
         value = extra.get(name)
-        if isinstance(value, RecordLabels):
+        if isinstance(value, (RecordLabels, text_columns.TextValue)):
             return value.text
         if isinstance(value, Progress):
             return str(value.percent)
@@ -371,7 +388,9 @@ def value_for(name, row, settings, people, extra):
     return _text(row[name + "_name"], required=name == "status")
 
 
-def _cell(name, row, settings, people, extra, thumbnails, *, links=True, time_links=False):
+def _cell(name, row, settings, people, extra, thumbnails, *, links=True, time_links=False, blocks=None):
+    if isinstance(extra.get(name), text_columns.TextValue):
+        return extra[name].display(row, links, blocks, name)
     if name == "relations":
         relations = _relations(row["id"], extra[name], links=links)
         return f"<span>{relations}</span>" if relations else ""
@@ -486,8 +505,9 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks
     people, extras = _extras(db, access, rows, fields, resolve, custom)
     dates = QueryDates(db, access.uid)
     previous = object()
-    inline = {key: label for key, label in selected.items() if key not in BLOCK_COLUMNS}
-    prose = [key for key in selected if key in BLOCK_COLUMNS]
+    full_width = block_columns(custom)
+    inline = {key: label for key, label in selected.items() if key not in full_width}
+    prose = [key for key in selected if key in full_width]
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
              '<table><thead><tr><th scope="col" data-column="id">#</th>']
     for name, label in inline.items():
@@ -523,21 +543,30 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks
                          f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}">⋯</a>')
         parts.append("</th>")
         for name, label in inline.items():
-            content = _cell(name, row, settings, people, extras[iid], thumbnails, time_links=time_links)
-            parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
+            content = _cell(name, row, settings, people, extras[iid], thumbnails, time_links=time_links, blocks=blocks)
+            parts.append(f'<td data-column="{name}" data-label="{escape(label)}">')
+            if isinstance(content, tuple):
+                parts.extend(['<div class="wiki">', content, '</div>'])
+            else:
+                parts.append(content)
+            parts.append("</td>")
         parts.append("</tr>")
         for key in prose:
-            text = extras[iid][key]
+            text = value_for(key, row, settings, people, extras[iid])
             if not text or not text.strip():
                 continue
             anchor = f"issue-{iid}-{key}"
-            blocks[anchor] = text
-            label = BLOCK_COLUMNS[key]
+            if key in BLOCK_COLUMNS:
+                blocks[anchor] = text
+                content = (anchor,)
+            else:
+                content = _cell(key, row, settings, people, extras[iid], thumbnails, blocks=blocks)
+            label = escape(selected[key])
             parts.append(f'<tr class="issue-block" id="{anchor}"><td colspan="{len(inline) + 1}" '
                          f'aria-label="{label} for issue #{iid}">')
             if len(prose) > 1:
                 parts.append(f'<strong>{label}</strong>')
-            parts.extend(['<div class="wiki">', (anchor,), '</div></td></tr>'])
+            parts.extend(['<div class="wiki">', content, '</div></td></tr>'])
     parts.append("</tbody></table></div>")
     if actions:
         parts.insert(0, '<form class="batch" method="get" action="/issues/context_menu">')

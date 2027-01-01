@@ -46,7 +46,7 @@ PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "group_by
 BASE = " FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN projects p ON p.id=i.project_id "
 LIST_COLUMNS = """
     SELECT i.id, i.is_private, parent.id AS parent_id, i.lft, i.rgt, p.status AS project_status,
-           p.name AS project_name, tr.name AS tracker_name, s.name AS status_name,
+           p.identifier AS project_identifier, p.name AS project_name, tr.name AS tracker_name, s.name AS status_name,
            s.is_closed, s.default_done_ratio, pr.name AS priority_name, i.assigned_to_id, i.subject,
            i.done_ratio, i.updated_on, i.author_id, i.project_id, i.tracker_id, i.start_date, i.due_date, i.estimated_hours,
            i.created_on, i.closed_on, c.name AS category_name, v.name AS fixed_version_name,
