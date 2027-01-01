@@ -430,6 +430,23 @@ class PythonFrontController(_PythonFrontController):
         return self._test_admitted
 
 
+class OversizedStream(httpx.AsyncByteStream):
+    """Cross the real response limit by one byte without preallocating the whole body."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.sent = 0
+
+    async def __aiter__(self):
+        chunk = b"x" * (16 * 1024)
+        while self.sent < self.limit:
+            size = min(len(chunk), self.limit - self.sent)
+            self.sent += size
+            yield chunk[:size]
+        self.sent += 1
+        yield b"x"
+
+
 class Backend:
     def __init__(self):
         self.requests = []
@@ -909,6 +926,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                         ) + [(599, [], [b"unused"])]
                         send_count = 0
                         marked_requests = []
+                        oversized = OversizedStream(front.limits.response_bytes)
 
                         async def inject_marked_fault(client, request, *args, **kwargs):
                             nonlocal send_count
@@ -935,9 +953,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                             if fault == "oversized-body":
                                 return httpx.Response(
                                     200, headers=headers,
-                                    stream=httpx.ByteStream(
-                                        b"x" * (front.limits.response_bytes + 1),
-                                    ), request=request,
+                                    stream=oversized, request=request,
                                 )
                             return httpx.Response(
                                 200, headers=headers, content=b"x", request=request,
@@ -959,6 +975,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(1, len(self.backend.scripted_responses))
                         self.assertEqual(0, getattr(front, counter))
                         self.assertEqual(1 if phase == "first" else 2, send_count)
+                        if fault == "oversized-body":
+                            self.assertEqual(front.limits.response_bytes + 1, oversized.sent)
                         self.assertTrue(all(
                             [value for header, value in request.headers.raw
                              if header.lower() == preflight] == [token]

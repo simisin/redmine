@@ -3552,7 +3552,9 @@ An ordinary issue edit records uploads in request order and removals by creation
 
 The worker formats the visible journal for each recipient when claiming the notification. Check the localized changes in both the plain text and HTML parts. Compare status names, dates, grouped list additions and removals, private notes and file changes with Rails. In HTML, an added file links to its attachment page only while it belongs to this issue. Removed files keep their historical names without links. Description and long text field changes use a summary and a link to the authorized journal diff. File fields use only a change summary in the journal. The issue summary below the journal can still show current visible values.
 
-Mail rendering does not add detail IDs to webhook payloads. The standalone worker still uses simplified formatting for notes, the issue summary and some custom field formats. Full template and plugin parity remain unverified. Default routing and plugin callbacks stay on Rails.
+Creation and update messages share the issue heading, status badge, enabled fields, visible custom values, description and current attachment list. Check the parent in its own project as the recipient. Verify that a hidden parent is absent from both parts and that a disabled assignee has no mail header. Compare attachment order, localized sizes and download links independently from the journal.
+
+The HTML part uses the isolated formatter for descriptions and notes. It receives only current issue files and authorized issue references. It excludes Wiki inclusions and external images. If formatting is unavailable, the worker escapes the source text. Plain-only delivery skips the formatter. Mail rendering does not add detail IDs to webhook payloads. Full template, custom format and plugin parity remain unverified. Default routing and plugin callbacks stay on Rails.
 
 #### Parent and child issues
 

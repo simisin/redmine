@@ -161,7 +161,7 @@ def _line(translate, label, old, new, *, added=False, summary=False, link=None, 
     return plain, html
 
 
-def journal_body(db, access, entry, files, locale, translate, origin, url, number, private):
+def journal_body(db, access, entry, files, locale, translate, origin, url, number, private, notes_html):
     details = entry["details"]
     fields = _fields(db, details)
     names = _references(db, access, details, fields)
@@ -206,6 +206,6 @@ def journal_body(db, access, entry, files, locale, translate, origin, url, numbe
     html.append("</ul>")
     if entry["notes"]:
         text.extend(("", entry["notes"]))
-        html.append(f'<pre>{escape(entry["notes"])}</pre>')
+        html.append(notes_html)
     html.append("<hr />")
     return "\n".join(text), "".join(html)

@@ -4480,6 +4480,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f'href="https://redmine.example/journals/5/diff?detail_id={detail}"', html)
         self.assertIn(f'href="https://redmine.example/attachments/{upload["id"]}">proof &amp; review.txt</a>', html)
         self.assertIn("<i>After &lt;review&gt;</i>", html)
+        self.assertIn("proof & review.txt (5 Bytes)", text)
+        self.assertIn('<fieldset class="attachments">', html)
+        self.assertIn('<h1><a href="https://redmine.example/issues/1#change-5">', html)
         self.assertNotIn("<script>", html)
         self.assertIn("&lt;script&gt;note&lt;/script&gt;", html)
 
@@ -4495,7 +4498,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             INSERT INTO journal_details(journal_id,property,prop_key,old_value,value) VALUES
                 (5,'cf','180','Old',NULL),(5,'cf','180',NULL,'First'),(5,'cf','180',NULL,'<Second>'),
                 (5,'attr','status_id','2','1'),(5,'cf','181','Old text','New text'),
-                (5,'attachment','3',NULL,'Moved.txt'),(5,'attachment','2','Removed.txt',NULL);
+                (5,'attachment','3',NULL,'Moved.txt'),(5,'attachment','99','Removed.txt',NULL);
         """)
         _, mail = issue_mail.updates.claim(self.path)
         text = mail.get_body(("plain",)).get_content()
@@ -4504,7 +4507,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                       "File deleted (Removed.txt)\nLevels & tiers First, <Second> added\nLevels & tiers deleted (Old)", text)
         self.assertIn("<strong>Levels &amp; tiers</strong> <i>First, &lt;Second&gt;</i> added", html)
         self.assertIn("<del><i>Removed.txt</i></del>", html)
-        self.assertNotIn("/attachments/", html)
+        self.assertNotIn("/attachments/", html.split("</ul>", 1)[0])
+        self.assertNotIn("/attachments/download/3/", html)
+        self.assertNotIn("/attachments/download/99/", html)
+        self.assertIn("/attachments/download/2/info.pdf", html)
         self.assertNotIn("Old text", text + html)
         self.assertNotIn("New text", text + html)
         self.assertIn("/journals/5/diff?detail_id=", html)
@@ -10126,12 +10132,87 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             _, message = issue_mail.queue.claim(self.path)
             self.assertEqual("reader@example.test", str(message["To"]))
             self.assertIn("Release & review", str(message["Subject"]))
-            self.assertIn("https://redmine.example/issues/6", message.get_body(("plain",)).get_content())
+            text = message.get_body(("plain",)).get_content()
+            html = message.get_body(("html",)).get_content()
+            self.assertIn("https://redmine.example/issues/6", text)
+            self.assertIn("report.txt (6 Bytes)", text)
+            self.assertIn('<h1><a href="https://redmine.example/issues/6">Bug #6: Release &amp; review</a>', html)
+            self.assertIn('class="badge badge-status-open"', html)
+            self.assertIn(f'href="https://redmine.example/attachments/download/{upload["id"]}/report.txt"', html)
+            self.assertIn('report.txt</a> (6 Bytes)', html)
             self.assertIsNone(issue_mail.queue.claim(self.path))
             hook = self.db.execute("SELECT payload FROM python_webhook_deliveries").fetchone()
             self.assertEqual("Release & review", json.loads(hook[0])["data"]["issue"]["subject"])
             self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
             self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+
+    def test_issue_mail_storage_sizes(self):
+        for size, expected in ((0, "0 Bytes"), (1, "1 Byte"), (1023, "1023 Bytes"), (1024, "1 KB"),
+                               (1536, "1.5 KB"), (1024 ** 2, "1 MB")):
+            self.assertEqual(expected, content_mail._size(size))
+        self.assertEqual("1,5 ko", content_mail._size(1536, "fr"))
+        self.assertEqual("2 octets", content_mail._size(2, "fr"))
+        self.assertEqual("1 020 ko", content_mail._size(1024 ** 2 - 1, "fr"))
+        self.assertEqual("1.020 KB", content_mail._size(1024 ** 2 - 1, "pt-br"))
+        self.assertEqual("1020 KB", content_mail._size(1024 ** 2 - 1, "no"))
+        with self.assertRaises(ValueError):
+            content_mail._size(-1)
+
+    async def test_issue_mail_recipient_summary_and_renderer(self):
+        oauth, _, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            UPDATE issues SET subject='Parent <review>' WHERE id=1;
+            UPDATE issues SET subject='Secret parent' WHERE id=2;
+            UPDATE issues SET subject='Other project parent' WHERE id=3;
+        """)
+        async with self._account_client(issue_write_mode="oauth") as client:
+            attrs = {"subject": "Review", "description": "**Bold** & <script>no</script>", "watcher_user_ids": [23]}
+            result = await client.post("/projects/1/issues.json", headers=oauth, json={"issue": attrs})
+            self.assertEqual(201, result.status_code)
+        self.db.row_factory = sqlite3.Row
+        row = self.db.execute("SELECT * FROM python_issue_notifications WHERE user_id=23").fetchone()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,is_for_all,field_format) VALUES
+                (173,3,'IssueCustomField','Reviewers',1,1,1,'user'),
+                (174,4,'IssueCustomField','Accepted',1,0,1,'bool'),
+                (175,5,'IssueCustomField','Tier',1,1,1,'enumeration');
+            INSERT INTO custom_fields_trackers VALUES(173,1),(174,1),(175,1);
+            INSERT INTO custom_field_enumerations VALUES(8,175,1,1,'A & B'),(9,999,1,1,'Unrelated choice');
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',6,173,'23'),('Issue',6,173,'999'),('Issue',6,174,'0'),('Issue',6,175,'8'),('Issue',6,175,'9');
+        """)
+        self.db.execute("UPDATE issues SET parent_id=1, assigned_to_id=23 WHERE id=?", (row["issue_id"],))
+        message = issue_mail._message(self.db, row)
+        self.assertEqual("other", message["X-Redmine-Issue-Assignee"])
+        html = message.get_body(("html",)).get_content()
+        self.assertIn("Bug #1: Parent &lt;review&gt;", html)
+        self.assertIn("<strong>Tier: </strong>A &amp; B</li>", html)
+        self.assertIn("<strong>Accepted: </strong>No</li>", html)
+        self.assertIn("<strong>Reviewers: </strong>Other User</li>", html)
+        self.assertNotIn("Unrelated choice", html)
+        self.assertIn("<strong>Bold</strong>", html)
+        self.assertNotIn("<script>", html)
+        self.db.execute("UPDATE issues SET parent_id=2, assigned_to_id=22, status_id=1 WHERE id=?", (row["issue_id"],))
+        with patch("python_core_issue_mail_summary._render", side_effect=ValueError):
+            message = issue_mail._message(self.db, row)
+        self.assertEqual("Group (QA & Ops)", message["X-Redmine-Issue-Assignee"])
+        html = message.get_body(("html",)).get_content()
+        self.assertIn("badge-status-closed", html)
+        self.assertIn("<pre>**Bold** &amp; &lt;script&gt;no&lt;/script&gt;</pre>", html)
+        self.assertNotIn("Secret parent", html + message.get_body(("plain",)).get_content())
+        self.db.execute("UPDATE issues SET parent_id=3 WHERE id=?", (row["issue_id"],))
+        self.db.execute("UPDATE trackers SET fields_bits=513 WHERE id=1")
+        self.db.execute("INSERT INTO settings VALUES('plain_text_mail','1')")
+        with patch("python_core_issue_mail_summary._render") as worker:
+            message = issue_mail._message(self.db, row)
+            worker.assert_not_called()
+        self.assertIsNone(message["X-Redmine-Issue-Assignee"])
+        self.assertIsNone(message.get_body(("html",)))
+        text = message.get_body(("plain",)).get_content()
+        self.assertNotIn("Other project parent", text)
+        self.assertNotIn("* Priority:", text)
+        self.assertNotIn("QA & Ops", text)
 
     async def test_issue_create_tracker_restrictions_and_mixed_roles(self):
         oauth, _, _ = self._creation_credentials()
@@ -10174,6 +10255,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
             _, message = issue_mail.queue.claim(self.path)
             self.assertNotIn("Internal", message.get_body(("plain",)).get_content())
+            self.assertNotIn("Internal", message.get_body(("html",)).get_content())
 
     async def test_issue_create_xml_transition_and_mail_revocation(self):
         _, key, _ = self._creation_credentials()
@@ -12659,7 +12741,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         for expected in ("File rapid.txt added", "File deleted (rapid.txt)"):
             _, mail = issue_mail.updates.claim(self.path)
             self.assertIn(expected, mail.get_body(("plain",)).get_content())
-            self.assertNotIn("/attachments/", mail.get_body(("html",)).get_content())
+            html = mail.get_body(("html",)).get_content()
+            self.assertNotIn("/attachments/", html.split("</ul>", 1)[0])
+            self.assertNotIn(f'/attachments/download/{upload["id"]}/', html)
+            self.assertNotIn("rapid.txt", html.split("</ul>", 1)[1])
 
     async def test_attachment_write_issue_removal_is_not_an_addition(self):
         oauth, key, root = self._update_credentials()
