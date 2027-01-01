@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from python_catalog import MAX_VALUES, _boolean
+from python_core_linked_fields import RECORDS, record_join
 from python_core_projects import InvalidProjectQuery, global_permission, timestamp, user_order
 from python_core_queries import CUSTOM_FIELD
 from python_core_ranges import QueryDates
@@ -26,8 +27,8 @@ GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", 
           "author", "assigned_to", "fixed_version", "is_private", *TIMESTAMPS}
 
 
-CUSTOM_SORTS = {"string", "int", "float", "list", "date", "bool"}
-CUSTOM_GROUPS = {"list", "date", "bool", "int"}
+CUSTOM_GROUPS = {"list", "date", "bool", "int", "progressbar", *RECORDS}
+CUSTOM_SORTS = CUSTOM_GROUPS | {"string", "float"}
 
 
 def custom_keys(custom, *, grouping=False):
@@ -90,7 +91,7 @@ def _value_sql(kind, applies=None):
         AND cv.customized_id=i.id AND cv.custom_field_id=? ORDER BY cv.id DESC LIMIT 1)"""
     if applies:
         value = f"CASE WHEN {applies} THEN {value} END"
-    if kind in ("int", "float"):
+    if kind in ("int", "float", "progressbar"):
         return f"CAST(NULLIF({value}, '') AS decimal(30,3))"
     return f"COALESCE({value}, '')"
 
@@ -107,7 +108,7 @@ def custom_group(db, access, group, pid, clauses, args, *, saved):
     # Only groups remove inapplicable rows from the count and the selection.
     clauses.append(applies)
     args.extend(bindings)
-    return _value_sql(kind), fid
+    return fid, kind
 
 
 def private_allowed(db, access):
@@ -146,14 +147,18 @@ class Order:
     args: list = field(default_factory=list)
 
 
+def _user_format(db):
+    settings = db.execute("SELECT value FROM settings WHERE name='user_format' LIMIT 2").fetchall()
+    if len(settings) > 1:
+        raise ValueError("Ambiguous user format")
+    return settings[0][0] if settings else None
+
+
 def _join_people(db, access, fields, order):
     people = fields & PEOPLE.keys()
     if not people:
         return {}
-    settings = db.execute("SELECT value FROM settings WHERE name='user_format' LIMIT 2").fetchall()
-    if len(settings) > 1:
-        raise ValueError("Ambiguous user format")
-    fmt = settings[0][0] if settings else None
+    fmt = _user_format(db)
     result = {}
     for name, alias in PEOPLE.items():
         if name not in people:
@@ -166,6 +171,30 @@ def _join_people(db, access, fields, order):
         order.joins += f" LEFT JOIN users {alias} ON {alias}.id={key} "
         result[name] = user_order(fmt, alias)
     return result
+
+
+def _version_order(alias):
+    return (f"CASE WHEN {alias}.effective_date IS NULL THEN 1 ELSE 0 END",
+            f"{alias}.effective_date", f"{alias}.name", f"{alias}.id")
+
+
+def _join_record(db, access, order, index, kind, fid, applies, bindings):
+    alias = f"issue_record_{index}"
+    table = {"user": "users", "version": "versions", "enumeration": "custom_field_enumerations"}[kind]
+    order.join_args.extend((*bindings, fid))
+    joins, scope, _, identifier = record_join(db, access, kind, "i.project_id", order.join_args)
+    # Resolve the latest link first so a hidden or retired target cannot revive an older value.
+    order.joins += f""" LEFT JOIN {table} {alias} ON {alias}.id=(
+        SELECT {identifier} FROM custom_values link {joins}
+        WHERE {applies or 'TRUE'} AND link.id=(
+            SELECT MAX(cv.id) FROM custom_values cv WHERE cv.customized_type='Issue'
+            AND cv.customized_id=i.id AND cv.custom_field_id=?)
+        AND ({scope})) """
+    if kind == "user":
+        return user_order(_user_format(db), alias)
+    if kind == "version":
+        return _version_order(alias)
+    return (f"{alias}.position",)
 
 
 def _hours_sql(access, name, args):
@@ -216,21 +245,25 @@ def build(db, access, raw, group, custom, pid):
         order.join_args.extend(access.trackers)
     columns = []
     for index, (name, suffix) in enumerate(keys):
-        if index == 0 and custom:
-            expression, field_id = custom
-            order.args.append(field_id)
-        elif index == 0 and group in TIMESTAMPS:
-            expression = _day_sql(db, access.uid, SIMPLE[group], order.args)
-        elif CUSTOM_FIELD.fullmatch(name):
-            fid, kind, applies, bindings = _custom_order(db, access, name, pid)
+        if CUSTOM_FIELD.fullmatch(name):
+            if index == 0 and custom:
+                fid, kind = custom
+                applies, bindings = None, ()
+            else:
+                fid, kind, applies, bindings = _custom_order(db, access, name, pid)
+            if kind in RECORDS:
+                keys_for_record = _join_record(db, access, order, index, kind, fid, applies, bindings)
+                columns.extend(key + suffix for key in keys_for_record)
+                continue
             expression = _value_sql(kind, applies)
             order.args.extend((*bindings, fid))
+        elif index == 0 and group in TIMESTAMPS:
+            expression = _day_sql(db, access.uid, SIMPLE[group], order.args)
         elif name in people:
             columns.extend(key + suffix for key in people[name])
             continue
         elif name == "fixed_version":
-            columns.extend(key + suffix for key in ("CASE WHEN target.effective_date IS NULL THEN 1 ELSE 0 END",
-                                                    "target.effective_date", "target.name", "target.id"))
+            columns.extend(key + suffix for key in _version_order("target"))
             continue
         elif name == "parent":
             columns.extend(("i.root_id" + suffix, "i.lft ASC"))
