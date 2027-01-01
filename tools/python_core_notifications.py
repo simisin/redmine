@@ -155,6 +155,10 @@ DEFAULT_FOOTER = (
 def render(row, settings, project, login, url, subject, text, html, *, author=None):
     stamp = datetime.fromisoformat(row["created_on"]).replace(tzinfo=UTC)
     message = envelope(settings, row, url, stamp, subject, login)
+    return format_notification(message, settings, text, html, author=author, project=project)
+
+
+def format_notification(message, settings, text, html, *, author, project=None):
     sender = message["From"].addresses[0]
     if author and not sender.display_name and "(" not in settings.get("mail_from", ""):
         message.replace_header("From", Address(display_name=" ".join(author.splitlines()), addr_spec=sender.addr_spec))
@@ -162,8 +166,11 @@ def render(row, settings, project, login, url, subject, text, html, *, author=No
     message["X-Redmine-Host"] = settings.get("host_name", "localhost:3000")
     message["X-Redmine-Site"] = settings.get("app_title", "Redmine")
     message["X-Auto-Response-Suppress"] = "All"
-    message["X-Redmine-Project"] = project["identifier"]
-    message["List-Id"] = f"<{project['identifier']}.{sender.addr_spec.replace('@', '.')}>"
+    list_id = sender.addr_spec.replace("@", ".")
+    if project is not None:
+        message["X-Redmine-Project"] = project["identifier"]
+        list_id = f"{project['identifier']}.{list_id}"
+    message["List-Id"] = f"<{list_id}>"
     intro = settings.get("emails_header") or ""
     # The Redmine default is used when the setting has never been saved.
     footer = settings.get("emails_footer", DEFAULT_FOOTER) or ""

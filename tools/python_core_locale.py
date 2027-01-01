@@ -22,7 +22,8 @@ def label(locale: str, key: str, *, indent: int = 2, form: str | None = None) ->
     source = LOCALES[locale].read_text(encoding="utf-8")
     prefix = rf"^{' ' * indent}{re.escape(key)}:"
     if form is not None:
-        prefix += rf"\n(?:    .+\n)*?    {re.escape(form)}:"
+        child = " " * (indent + 2)
+        prefix += rf"\n(?:{child}.+\n)*?{child}{re.escape(form)}:"
     labels = re.findall(prefix + r" (.+)$", source, re.M)
     if not labels and key == "too_long" and indent == 8:
         # Some bundled validation messages use a separate non-singular form.
