@@ -23394,6 +23394,128 @@ Last & final' WHERE id=1;
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
 
+    def _text_column_fields(self):
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(1,2);
+            UPDATE issues SET status_id=2 WHERE id=5;
+            INSERT INTO custom_fields(id,type,position,name,visible,is_for_all,multiple,field_format,format_store) VALUES
+                (171,'IssueCustomField',1,'Notes & <steps>',0,1,0,'text','---\nfull_width_layout: "1"\n'),
+                (172,'IssueCustomField',2,'Reference',1,1,0,'link',NULL),
+                (173,'IssueCustomField',3,'Build',1,1,0,'string',
+                    '---\nurl_pattern: "https://ci.example/%project_identifier%/%value%?i=%id%&p=%project_id%"\n'),
+                (174,'IssueCustomField',4,'Summary',1,1,0,'text','---\ntext_formatting: full\n');
+            INSERT INTO custom_fields_roles VALUES(171,9);
+            INSERT INTO custom_fields_trackers VALUES(171,1),(171,2),(172,1),(172,2),(173,1),(174,1);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'Zebra <step>\r\nnext\n\nEnd'),('Issue',5,171,'Alpha'),
+                ('Issue',1,172,'z.example/tasks/123456789012345678901234567890?x=1&y=2'),
+                ('Issue',5,172,'https://a.example/'),('Issue',1,173,'QA / B&2'),
+                ('Issue',5,173,'Invisible build'),('Issue',1,174,'**Ready**');
+        """)
+
+    async def test_issue_text_columns_scope_layout_links_and_source_exports(self):
+        password, _ = self._browser_query_login()
+        self._text_column_fields()
+        base = "/projects/1/issues"
+        fields = "?status_id=*&c[]=cf_171&c[]=cf_172&c[]=cf_173&c[]=cf_174"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            for name in ("cf_171", "cf_172"):
+                page = await client.get(base + fields + "&sort=" + name)
+                self.assertEqual(200, page.status_code)
+                self.assertLess(page.text.index('id="issue-5"'), page.text.index('id="issue-1"'))
+                self.assertEqual(400, (await client.get(base + "?group_by=" + name)).status_code)
+            self.assertIn('id="issue-1-cf_171"><td colspan="4" aria-label="Notes &amp; &lt;steps&gt; for issue #1"', page.text)
+            self.assertIn("<p>Zebra &lt;step&gt;<br>next</p><p>End</p>", page.text)
+            self.assertIn('href="https://ci.example/cookbook/QA%20%2F%20B%262?i=1&amp;p=1"', page.text)
+            self.assertNotIn("Invisible build", page.text)
+            link = "z.example/tasks/123456789012345678901234567890?x=1&y=2"
+            self.assertIn('href="http://' + link.replace("&", "&amp;") + '"', page.text)
+            self.assertIn(">" + link[:37] + "...</a>", page.text)
+            export = await client.get(base + ".csv" + fields)
+            self.assertEqual(200, export.status_code)
+            self.assertIn(link + ",QA / B&2,**Ready**", export.text)
+            self.assertIn("Zebra <step>\r\nnext\n\nEnd", export.text)
+            self.assertNotIn("Invisible build", export.text)
+            inline = await client.get(base + "?c[]=all_inline")
+            self.assertEqual(200, inline.status_code)
+            self.assertNotIn("Zebra", inline.text)
+            self.assertIn("QA / B&amp;2", inline.text)
+            gantt = await client.get(base + "/gantt" + fields + "&draw_selected_columns=1")
+            self.assertIn('href="http://z.example/tasks/', gantt.text)
+            self.assertNotIn("Zebra", gantt.text)
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=171;")
+            for suffix in ("", ".csv"):
+                self.assertEqual(400, (await client.get(base + suffix + fields)).status_code)
+            self.assertEqual(400, (await client.get(base + "?sort=cf_171")).status_code)
+
+    async def test_issue_text_columns_plain_fallback_and_formatting_limits(self):
+        password, _ = self._browser_query_login()
+        self._text_column_fields()
+        base = "/projects/1/issues?c[]=cf_171&c[]=cf_172&c[]=cf_173&c[]=cf_174"
+        self.db.executescript("""
+            UPDATE settings SET value='common_mark' WHERE name='text_formatting';
+            UPDATE custom_fields SET format_store='---\nfull_width_layout: "1"\ntext_formatting: full\n' WHERE id=171;
+            UPDATE custom_fields SET format_store='---\nurl_pattern: "https://%value%/test"\n' WHERE id=173;
+            UPDATE custom_values SET value='**Start**' WHERE custom_field_id=171 AND customized_id=1;
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            for invalid in ("javascript:alert(1)", "//host.example", "https://a.example:99999", "https://a.example@b.example",
+                            "https://a.example/\"test", "https://a.example\\@other.example", "data:text/plain,hello"):
+                with self.db:
+                    self.db.execute("UPDATE custom_values SET value=? WHERE custom_field_id=172 AND customized_id=1",
+                                    (invalid,))
+                page = await client.get(base)
+                self.assertEqual(200, page.status_code)
+                row = page.text.split('id="issue-1"')[1].split("</tr>")[0]
+                self.assertNotIn('rel="noreferrer"', row)
+                self.assertIn("<strong>Ready</strong>", row)
+                self.assertIn("<strong>Start</strong>", page.text)
+            for size, status in ((6000, 200), (49153, 503)):
+                with self.db:
+                    self.db.execute("UPDATE custom_values SET value=? WHERE custom_field_id=171 AND customized_id=1",
+                                    ("T" * size,))
+                result = await client.get(base)
+                self.assertEqual(status, result.status_code)
+                if status == 200:
+                    self.assertIn("T" * size, result.text)
+
+    async def test_issue_text_columns_unsupported_settings_keep_plain_values(self):
+        password, _ = self._browser_query_login()
+        self._text_column_fields()
+        self.db.executescript("""
+            UPDATE custom_fields SET format_store='---\nurl_pattern:\n- https://a.example/\n' WHERE id=172;
+            UPDATE custom_fields SET format_store='legacy' WHERE id=173;
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            self.assertEqual(200, (await client.get("/projects/1/issues?c[]=subject")).status_code)
+            page = await client.get("/projects/1/issues?c[]=cf_172&c[]=cf_173")
+            self.assertEqual(200, page.status_code)
+            self.assertIn("QA / B&amp;2", page.text)
+            self.assertIn("z.example/tasks/", page.text)
+            self.assertNotIn('rel="noreferrer"', page.text)
+
+    async def test_issue_text_columns_related_links_and_pattern_fallback(self):
+        password, _ = self._browser_relation_login()
+        self._text_column_fields()
+        self.db.executescript("""
+            INSERT INTO issue_relations VALUES(1,1,7,'blocks',NULL);
+            INSERT INTO settings VALUES('related_issues_default_columns','---\n- cf_172\n- cf_173\n');
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',7,172,'Review / 7'),('Issue',7,173,'Step 42');
+            UPDATE custom_fields SET format_store='---\nurl_pattern: "/search?q=%value%"\n' WHERE id=172;
+            UPDATE custom_fields SET format_store='---\nurl_pattern: "https://ci.example/%m1%"\n' WHERE id=173;
+        """)
+        async with self._browser(browser_issue_mode="read", browser_relation_mode="read") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/issues/1")
+            self.assertEqual(200, page.status_code)
+            self.assertIn('href="/search?q=Review%20%2F%207"', page.text)
+            self.assertIn('aria-label="Build">Step 42</td>', page.text)
+            self.assertNotIn("%m1%", page.text)
+
     def _record_column_fields(self):
         self.db.executescript("""
             INSERT INTO projects_trackers VALUES(1,2);
@@ -30570,6 +30692,7 @@ db.close()
         credentials = self._browser_project_login(activity=True)
         self.db.executescript("""
             ALTER TABLE custom_fields ADD COLUMN field_format TEXT DEFAULT 'string';
+            ALTER TABLE custom_fields ADD COLUMN format_store TEXT;
             ALTER TABLE custom_fields ADD COLUMN is_filter INTEGER DEFAULT 0;
             ALTER TABLE queries ADD COLUMN options TEXT;
             ALTER TABLE queries ADD COLUMN description TEXT;

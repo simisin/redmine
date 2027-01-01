@@ -28,7 +28,7 @@ GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", 
 
 
 CUSTOM_GROUPS = {"list", "date", "bool", "int", "progressbar", *RECORDS}
-CUSTOM_SORTS = CUSTOM_GROUPS | {"string", "float"}
+CUSTOM_SORTS = CUSTOM_GROUPS | {"string", "float", "text", "link"}
 
 
 def custom_keys(custom, *, grouping=False):

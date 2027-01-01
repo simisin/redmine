@@ -804,6 +804,51 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct issue text columns and saved order match Rails' do
+    with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      options = {:is_for_all => true, :tracker_ids => [1], :is_filter => false}
+      notes = IssueCustomField.generate!(options.merge(:field_format => 'text', :full_width_layout => '1'))
+      link = IssueCustomField.generate!(options.merge(:field_format => 'link'))
+      build = IssueCustomField.generate!(
+        options.merge(:field_format => 'string', :url_pattern => 'https://ci.example/%project_identifier%/%id%/%value%')
+      )
+      fields = [notes, link, build]
+      keys = fields.map {|f| "cf_#{f.id}"}
+      issues = [%w[Zulu alpha], %w[Alpha zulu]].map do |note, host|
+        issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user)
+        values = ["#{note} <item>\nNext", "#{host}.example", 'QA / 1']
+        issue.custom_field_values = fields.map {|f| f.id.to_s}.zip(values).to_h
+        issue.save!
+        issue
+      end
+      path = "/projects/#{project.id}/queries"
+      form = browser_fields("#{path}/new?sort=#{keys.first}", path)
+      data = {'query[name]' => 'Review details', 'status_id' => '*', 'c[]' => keys, 'sort' => keys.first}
+      browse(path, form.merge(data), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'Review details')
+      assert_equal keys, saved.column_names.map(&:to_s)
+      page = browse("#{base}?query_id=#{saved.id}")
+      assert_equal saved.issues.map {|item| "issue-#{item.id}"}, page.css('tr.ticket').pluck('id')
+      assert_equal 2, page.css('tr.issue-block').size
+      assert_includes page.css('tr.issue-block').text, 'Zulu <item>'
+      assert_equal 2, page.css('tr.issue-block br').size
+      issues.each do |issue|
+        row = page.at_css("#issue-#{issue.id}")
+        assert_equal "http://#{issue.custom_field_value(link)}", row.at_css("td[data-column='#{keys[1]}'] a")['href']
+        expected = "https://ci.example/#{project.identifier}/#{issue.id}/QA%20%2F%201"
+        assert_equal expected, row.at_css("td[data-column='#{keys[2]}'] a")['href']
+      end
+      saved.sort_criteria = [[keys[1], 'asc']]
+      page = browse("#{base}?query_id=#{saved.id}&sort=#{keys[1]}")
+      assert_equal saved.issues.map {|item| "issue-#{item.id}"}, page.css('tr.ticket').pluck('id')
+    ensure
+      User.current = nil
+      saved&.destroy!
+      fields&.each(&:destroy!)
+    end
+  end
+
   test 'direct issue record columns and query order match Rails' do
     with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
       User.current = user
