@@ -10131,6 +10131,113 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(201, await self._send_mail(client, self._email(parent="issue-2", body="Notified")))
             self.assertGreater(self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone()[0], 0)
 
+    def _mail_field_credentials(self):
+        _, _, root = self._update_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :view_members\n' WHERE id=9;
+            INSERT INTO settings VALUES('issue_group_assignment','1'),('user_format','lastname_comma_firstname');
+            UPDATE users SET language='ja' WHERE id=21;
+            INSERT INTO user_preferences(user_id,hide_mail) VALUES(23,0);
+            UPDATE user_preferences SET hide_mail=1 WHERE user_id=21;
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_for_all,possible_values) VALUES
+                (181,3,'IssueCustomField','Impacted platforms','list',1,1,1,'---\n- Web\n- Web, mobile\n- CLI\n'),
+                (182,4,'IssueCustomField','Test release','version',1,0,1,NULL),
+                (183,5,'IssueCustomField','Reviewers','user',1,1,1,NULL),
+                (184,6,'IssueCustomField','Channel','enumeration',1,0,1,NULL),
+                (185,7,'IssueCustomField','Approved','bool',1,0,1,NULL);
+            INSERT INTO custom_field_enumerations VALUES(31,184,1,1,'Public'),(32,184,2,0,'Retired');
+            INSERT INTO custom_fields_trackers VALUES(181,1),(182,1),(183,1),(184,1),(185,1);
+        """)
+        return root
+
+    async def test_incoming_mail_shared_versions_people_and_typed_fields(self):
+        root = self._mail_field_credentials()
+        async with self._relay(root) as client:
+            message = self._email(body="プロジェクト: cookbook\n対象バージョン: Child release\n"
+                                       "Assignee: OTHER USER\nImpacted platforms: web, mobile, cli\n"
+                                       "Reviewers: User, Other, test\nChannel: PUBLIC\n"
+                                       "Approved: はい\nTest release: child RELEASE\nDescription")
+            self.assertEqual(201, await self._send_mail(client, message, allow_override="all"))
+            self.assertEqual((13, 23, "Description"), self.db.execute(
+                "SELECT fixed_version_id,assigned_to_id,description FROM issues WHERE id=6").fetchone())
+
+            def values():
+                return self.db.execute("""
+                    SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue'
+                    AND customized_id=6 AND custom_field_id>=181 ORDER BY custom_field_id,value
+                """).fetchall()
+
+            self.assertEqual([(181, "CLI"), (181, "Web, mobile"), (182, "13"), (183, "21"),
+                              (183, "23"), (184, "31"), (185, "1")], values())
+            reply = self._email("[#6]", "担当者: QA & Ops\nTarget version: Next\nApproved: いいえ\n"
+                                         "Reviewers: reader@example.test\nImpacted platforms: Web\n"
+                                         "Test release: Next\nUpdated")
+            self.assertEqual(201, await self._send_mail(client, reply, allow_override="all"))
+            self.assertEqual((9, 22), self.db.execute("SELECT fixed_version_id,assigned_to_id FROM issues WHERE id=6").fetchone())
+            self.assertEqual([(181, "Web"), (182, "9"), (183, "23"), (184, "31"), (185, "0")], values())
+            self.assertEqual(("Updated",), self.db.execute("SELECT notes FROM journals WHERE journalized_id=6").fetchone())
+            for name, expected in (("Reader@example.test", 23), ("me", 21), ("User, Other", 23), ("OTHER", 23)):
+                reply = self._email("[#6]", f"Assigned to: {name}\nAnother change")
+                self.assertEqual(201, await self._send_mail(client, reply, allow_override="assigned_to"))
+                self.assertEqual((expected,), self.db.execute("SELECT assigned_to_id FROM issues WHERE id=6").fetchone())
+
+    async def test_incoming_mail_field_visibility_and_ambiguous_choices_roll_back(self):
+        root = self._mail_field_credentials()
+        async with self._relay(root) as client:
+            self.db.executescript("""
+                UPDATE user_preferences SET hide_mail=1 WHERE user_id=23;
+                UPDATE settings SET value='0' WHERE name='issue_group_assignment';
+                UPDATE versions SET status='locked' WHERE id=13;
+                DELETE FROM member_roles WHERE member_id=5;
+                INSERT INTO versions(id,project_id,name,sharing) VALUES(186,6,'NEXT','hierarchy');
+                UPDATE users SET firstname='Test' WHERE id=23;
+            """)
+            for line in ("Assignee: reader@example.test", "Assignee: Test User", "Assignee: QA & Ops",
+                         "Target version: NEXT", "Target version: Shared", "Target version: Child release",
+                         "Test release: Private", "Test release: Next", "Channel: Retired", "Approved: maybe",
+                         "Impacted platforms: Web, missing", "Reviewers: test, unknown", "Hidden: secret"):
+                message = self._email("[#1]", f"{line}\nDiscard")
+                self.assertEqual(422, await self._send_mail(client, message, allow_override="all"), line)
+            self.assertEqual((4,), self.db.execute("SELECT count(*) FROM journals").fetchone())
+            self.assertFalse(self.db.execute("SELECT 1 FROM watchers WHERE watchable_type='Issue'").fetchone())
+            self.db.executescript("""
+                INSERT INTO workflows VALUES('WorkflowPermission',9,1,2,0,0,0,'181','readonly');
+                INSERT INTO workflows VALUES('WorkflowPermission',8,1,2,0,0,0,'181','readonly');
+            """)
+            self.assertEqual(422, await self._send_mail(client, self._email("[#1]", "Impacted platforms: Web\nDiscard"),
+                                                       allow_override="impacted_platforms"))
+            self.assertEqual(422, await self._send_mail(client, self._email(body="Project: cookbook\nApproved: unknown"),
+                                                       allow_override="approved"))
+            self.assertEqual((5,), self.db.execute("SELECT max(id) FROM issues").fetchone())
+
+    async def test_incoming_mail_self_assignment_never_targets_another_login(self):
+        root = self._mail_field_credentials()
+        self.db.executescript("""
+            UPDATE issues SET author_id=23 WHERE id=1;
+            UPDATE users SET login='me' WHERE id=23;
+            DELETE FROM member_roles WHERE member_id=1 AND role_id=8;
+            UPDATE roles SET assignable=0 WHERE id=9;
+        """)
+        async with self._relay(root) as client:
+            reply = self._email("[#1]", "Assignee: ME\nDiscard")
+            self.assertEqual(422, await self._send_mail(client, reply, allow_override="assigned_to"))
+            self.assertEqual((4,), self.db.execute("SELECT count(*) FROM journals").fetchone())
+            reply = self._email("[#1]", "Assignee: Other User\nAssign by full name")
+            self.assertEqual(201, await self._send_mail(client, reply, allow_override="assigned_to"))
+            self.assertEqual((23,), self.db.execute("SELECT assigned_to_id FROM issues WHERE id=1").fetchone())
+
+    async def test_incoming_mail_defaults_and_permitted_aliases_only(self):
+        root = self._mail_field_credentials()
+        async with self._relay(root) as client:
+            defaults = {"issue[project]": "cookbook", "issue[fixed_version]": "Child release",
+                        "issue[assigned_to]": "User, Other"}
+            message = self._email(body="担当者: QA & Ops\nChannel: Public\nApproved: はい\nDescription")
+            self.assertEqual(201, await self._send_mail(client, message, allow_override="approved", **defaults))
+            self.assertEqual((13, 23, "担当者: QA & Ops\r\nChannel: Public\r\nDescription"), self.db.execute(
+                "SELECT fixed_version_id,assigned_to_id,description FROM issues WHERE id=6").fetchone())
+            self.assertEqual((1,), self.db.execute(
+                "SELECT count(*) FROM custom_values WHERE customized_id=6 AND custom_field_id=185 AND value='1'").fetchone())
+
     async def test_incoming_mail_private_and_atomic_rollback(self):
         _, _, root = self._update_credentials()
         async with self._relay(root) as client:
