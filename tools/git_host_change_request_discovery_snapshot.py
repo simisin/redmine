@@ -20,6 +20,7 @@ from tools import git_host_change_request_discover as discover  # noqa: E402
 from tools import git_host_change_request_readback as readback  # noqa: E402
 from tools import git_host_change_request_snapshot as snapshot  # noqa: E402
 from tools import git_host_rails_broker_client as broker  # noqa: E402
+from tools.git_host_discovery_keys import digest as _sha  # noqa: E402
 
 BRIDGE = readback.ROOT / "tools" / "git_host_change_request_discovery_snapshot_bridge.rb"
 MAX_OUTPUT_BYTES = 8192
@@ -30,10 +31,6 @@ MAX_PASS_SECONDS = 300
 class DiscoverySnapshotParser(argparse.ArgumentParser):
     def error(self, _message: str) -> None:
         raise readback.ReadbackError("argument_invalid")
-
-
-def _sha(value: object) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def _binding_values(binding: readback.Binding) -> list[object]:

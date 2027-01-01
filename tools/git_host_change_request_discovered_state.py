@@ -21,6 +21,7 @@ from tools import git_host_change_request_discovery_snapshot as discovery_audit 
 from tools import git_host_change_request_readback as readback  # noqa: E402
 from tools import git_host_change_request_snapshot as snapshot  # noqa: E402
 from tools import git_host_rails_broker_client as broker  # noqa: E402
+from tools.git_host_discovery_keys import result_sha256  # noqa: E402
 
 BRIDGE = readback.ROOT / "tools" / "git_host_change_request_discovered_state_bridge.rb"
 MAX_OUTPUT_BYTES = 8192
@@ -56,13 +57,6 @@ def provider_input_sha256(
 ) -> str:
     return discovery_audit._sha([
         *discovery_audit._binding_values(binding), source_run_id, run_id, number, state, fetched_at,
-    ])
-
-
-def result_sha256(input_digest: str, journal_status: str, journal_state: str | None,
-                  journal_event_at: str | None, comparison: str, checked_at: str) -> str:
-    return discovery_audit._sha([
-        input_digest, journal_status, journal_state, journal_event_at, comparison, checked_at,
     ])
 
 

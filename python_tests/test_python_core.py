@@ -7817,6 +7817,173 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(403, (await client.get(self.git_index)).status_code)
                 self.assertEqual(404, (await client.get(self.git_links)).status_code)
 
+    def _git_discovery_login(self):
+        from python_tests.test_native_git_host_workers import DISCOVERY_SCHEMA
+
+        password = self._git_login()
+        self.db.executescript(DISCOVERY_SCHEMA)
+        self.git_history = self.git_events + "/discovery_runs"
+        return password
+
+    def _git_discover(self, provider="github", *, empty=False, changed=False):
+        from dataclasses import replace
+        from uuid import uuid4
+        from python_core_git_worker import dispatch
+        from python_tests.test_git_host_change_request_readback import binding, provider_payload
+        from tools import git_host_change_request_discovery_sync as sync
+        from tools import git_host_change_request_readback as readback
+
+        b = replace(binding(provider), connection_id=1, project_id=1)
+        with self.db:
+            self.db.execute("UPDATE git_host_connections SET provider=?,provider_instance=?,external_repository_id=? "
+                            "WHERE id=1", (provider, b.provider_instance, b.external_repository_id))
+
+        def call(script, args, **kwargs):
+            return dispatch(self.path, self.locks, script, args)
+
+        key = {"github": "number", "gitlab": "iid", "bitbucket": "id", "azure_devops": "pullRequestId"}[provider]
+        listing = [] if empty else [{key: 7}]
+        if provider in ("bitbucket", "azure_devops"):
+            listing = {"values" if provider == "bitbucket" else "value": listing}
+        payload = provider_payload(provider)
+        latest = dict(payload, state="closed", merged=True) if changed else payload
+        with (patch.object(readback.broker, "call", side_effect=call),
+              patch.object(readback, "_safe_owned_file", return_value=b"offline-value"),
+              patch.object(readback, "fetch_json_value", side_effect=[listing, payload, latest])):
+            return sync.reconcile(b, "open", str(uuid4()), binding_recheck=lambda: b)
+
+    async def test_browser_git_host_discovery_from_worker_without_webhooks(self):
+        password = self._git_discovery_login()
+        self.db.executescript("DELETE FROM git_host_change_request_events;")
+        with patch.dict(os.environ, REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="1"):
+            client = self._browser(browser_project_mode="read", browser_git_host_mode="read")
+        async with client:
+            self.assertEqual("/login", (await client.get(self.git_history)).headers["location"])
+            await self._sign_in(client, password)
+            self.assertIn("No discovery runs", (await client.get(self.git_history)).text)
+            events = await client.get(self.git_events)
+            self.assertIn("No events recorded", events.text)
+            self.assertIn(f'href="{self.git_history}"', events.text)
+            for provider, name in (("github", "GitHub"), ("gitlab", "GitLab"),
+                                   ("bitbucket", "Bitbucket Cloud"), ("azure_devops", "Azure DevOps")):
+                self.db.executescript("DELETE FROM git_host_change_request_discovery_items;"
+                                      "DELETE FROM git_host_change_request_discovered_state_observations;"
+                                      "DELETE FROM git_host_change_request_discovery_runs;")
+                saved = self._git_discover(provider)
+                url = self.git_history + "/1"
+                self.assertIn(f'href="{url}"', (await client.get(self.git_history)).text)
+                page = await client.get(url)
+                self.assertEqual(200, page.status_code)
+                for text in (name, "Request #7", "No event at discovery", "No event</span>", "Historical results"):
+                    self.assertIn(text, page.text)
+                for private in ("private-field", "offline-value", saved["discovery_run_id"],
+                                saved["observations"][0]["run_id"], "https://", "sha256"):
+                    self.assertNotIn(private, page.text)
+                self.assertEqual(b"", (await client.head(url)).content)
+            self.assertEqual(400, (await client.get(url + "?more=1")).status_code)
+            self.assertEqual(405, (await client.post(url)).status_code)
+            self.assertEqual(404, (await client.get(self.git_history + "/2")).status_code)
+            self.assertEqual(403, (await client.get(url, headers={"X-Redmine-API-Key": "invalid"})).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_changesets\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get(url)).status_code)
+
+    async def test_browser_git_host_discovery_pagination_and_partial_results(self):
+        password = self._git_discovery_login()
+        with patch.dict(os.environ, REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="0"):
+            async with self._browser(browser_project_mode="read", browser_git_host_mode="read") as client:
+                await self._sign_in(client, password)
+                self.assertNotIn("Discovery history", (await client.get(self.git_events)).text)
+                self.assertEqual(404, (await client.get(self.git_history)).status_code)
+        self._git_discover()
+        for _ in range(20):
+            self._git_discover(empty=True)
+        with patch.dict(os.environ, REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="1"):
+            client = self._browser(browser_project_mode="read", browser_git_host_mode="read")
+        async with client:
+            await self._sign_in(client, password)
+            index = await client.get(self.git_history)
+            self.assertIn(f'href="{self.git_history}/before/2"', index.text)
+            self.assertNotIn("Run #1</a>", index.text)
+            older = await client.get(self.git_history + "/before/2")
+            self.assertIn("Run #1</a>", older.text)
+            self.assertNotIn("Older runs", older.text)
+            self.assertIn("No requests matched", (await client.get(self.git_history + "/21")).text)
+            url = self.git_history + "/1"
+            self.assertIn("Matched</span>", (await client.get(url)).text)
+            self.db.executescript("UPDATE git_host_change_request_discovered_state_observations "
+                                  "SET run_id='12345678-1234-4123-8123-123456789abc';")
+            partial = await client.get(url)
+            self.assertIn("Not compared</span>", partial.text)
+            self.assertNotIn("Matched</span>", partial.text)
+            self.db.executescript("UPDATE git_host_connections SET external_repository_id='999' WHERE id=1;")
+            self.assertEqual(409, (await client.get(url)).status_code)
+            self._git_discover("gitlab")
+            rebound = await client.get(self.git_history)
+            self.assertEqual(200, rebound.status_code)
+            self.assertIn("Run #22</a>", rebound.text)
+            self.assertNotIn("Run #21</a>", rebound.text)
+            self.assertEqual(409, (await client.get(url)).status_code)
+            self.db.executescript("UPDATE git_host_connections SET active=0 WHERE id=1;")
+            self.assertEqual(404, (await client.get(url)).status_code)
+
+    async def test_browser_git_host_discovery_keeps_saved_disagreements_after_new_events(self):
+        password = self._git_discovery_login()
+        self._git_discover(changed=True)
+        self.db.executescript("""
+            INSERT INTO git_host_change_request_events
+            SELECT 2,git_host_connection_id,number,title,'closed','closed',url,event_at,latest_signal_at
+            FROM git_host_change_request_events WHERE id=1;
+        """)
+        self._git_discover()
+        self.db.executescript("DELETE FROM git_host_change_request_events;")
+        with patch.dict(os.environ, REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="1"):
+            client = self._browser(browser_project_mode="read", browser_git_host_mode="read")
+        async with client:
+            await self._sign_in(client, password)
+            changed = await client.get(self.git_history + "/1")
+            self.assertIn("State differed", changed.text)
+            self.assertIn("Provider <strong>merged", changed.text)
+            self.assertIn("Journal <strong>open", changed.text)
+            conflict = await client.get(self.git_history + "/2")
+            self.assertIn("Inconclusive", conflict.text)
+            self.assertIn("Journal <strong>conflict", conflict.text)
+
+    async def test_browser_git_host_discovery_refuses_changed_and_inconsistent_receipts(self):
+        from python_core_git_pages import _read
+
+        password = self._git_discovery_login()
+        self._git_discover()
+        url = self.git_history + "/1"
+        with patch.dict(os.environ, REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="1"):
+            client = self._browser(browser_project_mode="read", browser_git_host_mode="read")
+        async with client:
+            await self._sign_in(client, password)
+            for update in ("discovery_runs SET requested_state='<script>'", "discovery_runs SET item_count=0",
+                           "discovery_items SET ordinal=2", "discovered_state_observations SET number=8",
+                           "discovered_state_observations SET comparison='different'",
+                           "discovered_state_observations SET result_sha256='invalid'",
+                           "discovered_state_observations SET repository_id=111"):
+                with self.subTest(update=update):
+                    self.db.execute("UPDATE git_host_change_request_" + update)
+                    self.db.commit()
+                    response = await client.get(url)
+                    self.assertEqual(409, response.status_code)
+                    self.assertNotIn("Request #7", response.text)
+                    self.db.executescript("DELETE FROM git_host_change_request_discovered_state_observations;"
+                                          "DELETE FROM git_host_change_request_discovery_items;"
+                                          "DELETE FROM git_host_change_request_discovery_runs;")
+                    self._git_discover()
+
+            def changed(*args):
+                result = _read(*args)
+                with sqlite3.connect(self.path) as db:
+                    db.execute("DELETE FROM git_host_change_request_discovered_state_observations")
+                db.close()
+                return result
+
+            with patch("python_core_git_pages._read", changed):
+                self.assertEqual(409, (await client.get(url)).status_code)
+
     async def test_browser_git_host_links_use_rendered_versions(self):
         from python_core_git_pages import _read
 

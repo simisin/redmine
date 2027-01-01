@@ -10,7 +10,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Callable
-from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -18,6 +17,7 @@ from tools import git_host_change_request_discovered_state as states  # noqa: E4
 from tools import git_host_change_request_discovery_snapshot as discovery  # noqa: E402
 from tools import git_host_change_request_readback as readback  # noqa: E402
 from tools import git_host_change_request_snapshot as snapshot  # noqa: E402
+from tools.git_host_discovery_keys import observation_key  # noqa: E402
 
 MAX_PASS_SECONDS = 540
 MAX_OUTPUT_BYTES = 8192
@@ -25,8 +25,7 @@ MAX_OUTPUT_BYTES = 8192
 
 def observation_id(binding: readback.Binding, run_id: str, number: int) -> str:
     """Derive a stable retry key in the UUID format accepted by the v1 broker."""
-    digest = discovery._sha(["discovery-sync-v1", discovery.binding_sha256(binding), run_id, number])
-    return str(UUID(hex=digest[:32], version=4))
+    return observation_key(discovery.binding_sha256(binding), run_id, number)
 
 
 def reconcile(
