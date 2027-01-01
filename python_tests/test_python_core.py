@@ -4456,6 +4456,59 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(1, 2), (2, 2), (5, 1)], self.db.execute(
                 "SELECT id,status_id FROM issues WHERE id IN (1,2,5) ORDER BY id").fetchall())
 
+    async def test_issue_update_mail_localizes_changes_and_keeps_detail_ids_out_of_webhooks(self):
+        oauth, _, root = self._update_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='ja' WHERE id=23;
+            UPDATE issues SET description='Old description',subject='Before %{new}' WHERE id=1;
+        """)
+        async with self._account_client(files=root, issue_update_mode="oauth", attachment_write_mode="oauth") as client:
+            upload = await self._binary(client, oauth, b"proof", "proof & review.txt")
+            attrs = {"subject": "After <review>", "description": "Body", "notes": "<script>note</script>",
+                     "uploads": [{"token": upload["token"]}]}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json={"issue": attrs})).status_code)
+        [(payload,)] = self.db.execute("SELECT payload FROM python_webhook_deliveries")
+        self.assertNotIn("detail_id", payload.decode())
+        detail, = self.db.execute("SELECT id FROM journal_details WHERE journal_id=5 AND prop_key='description'").fetchone()
+        _, mail = issue_mail.updates.claim(self.path)
+        text = mail.get_body(("plain",)).get_content()
+        html = mail.get_body(("html",)).get_content()
+        self.assertIn("題名 を Before %{new} から After <review> に変更", text)
+        self.assertIn("説明 を更新", text)
+        self.assertIn("ファイル proof & review.txt を追加", text)
+        self.assertNotIn("Old description", text + html)
+        self.assertIn(f'href="https://redmine.example/journals/5/diff?detail_id={detail}"', html)
+        self.assertIn(f'href="https://redmine.example/attachments/{upload["id"]}">proof &amp; review.txt</a>', html)
+        self.assertIn("<i>After &lt;review&gt;</i>", html)
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;note&lt;/script&gt;", html)
+
+    async def test_issue_update_mail_groups_custom_fields_and_hides_long_text(self):
+        oauth, _, _ = self._update_credentials()
+        async with self._account_client(issue_update_mode="oauth") as client:
+            data = {"issue": {"notes": "Changes"}}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json=data)).status_code)
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,position,name,field_format,visible,multiple) VALUES
+                (180,'IssueCustomField',4,'Levels & tiers','list',1,1),
+                (181,'IssueCustomField',5,'Large','text',1,0);
+            INSERT INTO journal_details(journal_id,property,prop_key,old_value,value) VALUES
+                (5,'cf','180','Old',NULL),(5,'cf','180',NULL,'First'),(5,'cf','180',NULL,'<Second>'),
+                (5,'attr','status_id','2','1'),(5,'cf','181','Old text','New text'),
+                (5,'attachment','3',NULL,'Moved.txt'),(5,'attachment','2','Removed.txt',NULL);
+        """)
+        _, mail = issue_mail.updates.claim(self.path)
+        text = mail.get_body(("plain",)).get_content()
+        html = mail.get_body(("html",)).get_content()
+        self.assertIn("Status changed from Open & <new> to Closed\nLarge updated\nFile Moved.txt added\n"
+                      "File deleted (Removed.txt)\nLevels & tiers First, <Second> added\nLevels & tiers deleted (Old)", text)
+        self.assertIn("<strong>Levels &amp; tiers</strong> <i>First, &lt;Second&gt;</i> added", html)
+        self.assertIn("<del><i>Removed.txt</i></del>", html)
+        self.assertNotIn("/attachments/", html)
+        self.assertNotIn("Old text", text + html)
+        self.assertNotIn("New text", text + html)
+        self.assertIn("/journals/5/diff?detail_id=", html)
+
     async def test_issue_update_private_split_and_delivery_revocation(self):
         oauth, _, _ = self._update_credentials()
         self.db.executescript("""
@@ -12603,6 +12656,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("rapid.txt", journals[-1]["details"][0]["old_value"])
         self.assertEqual([(5,), (6,)], self.db.execute(
             "SELECT journal_id FROM python_issue_updates ORDER BY journal_stamp,id").fetchall())
+        for expected in ("File rapid.txt added", "File deleted (rapid.txt)"):
+            _, mail = issue_mail.updates.claim(self.path)
+            self.assertIn(expected, mail.get_body(("plain",)).get_content())
+            self.assertNotIn("/attachments/", mail.get_body(("html",)).get_content())
 
     async def test_attachment_write_issue_removal_is_not_an_addition(self):
         oauth, key, root = self._update_credentials()
@@ -17691,8 +17748,9 @@ Last & final' WHERE id=1;
         self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
         _, email = issue_mail.updates.claim(self.path)
         body = email.get_body(("plain",)).get_content()
-        self.assertIn("start_date", body)
-        self.assertNotIn("follows", body)
+        self.assertIn("Start date", body)
+        self.assertNotIn("Follows", body)
+        self.assertNotIn("/issues/3", email.get_body(("html",)).get_content())
 
     async def test_relation_callbacks_partial_validation_and_deletion_without_date_changes(self):
         oauth, key = self._relation_notifications()
@@ -20651,7 +20709,7 @@ Last & final' WHERE id=1;
         self.assertEqual([(1, "issue.updated"), (2, "version.updated")], self.db.execute(
             "SELECT project_id,event FROM python_webhook_deliveries ORDER BY project_id").fetchall())
         _, mail = issue_mail.updates.claim(self.path)
-        self.assertIn("fixed_version_id", mail.get_body(("plain",)).get_content())
+        self.assertIn("Target version deleted", mail.get_body(("plain",)).get_content())
 
     async def test_version_webhook_failure_rolls_back_writes(self):
         _, key = self._version_webhook_credentials()

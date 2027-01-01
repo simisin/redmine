@@ -3548,7 +3548,11 @@ Before upgrading a standalone copy, stop writers and workers. Run `python3 tools
 
 An ordinary issue edit records uploads in request order and removals by creation time and ID. The first removal saves pending field changes. With a private note, later removals belong to the private journal. When the issue row itself does not change, expect an `issue.updated` webhook for each removal and one more on commit. Three removals alone produce four events with 1, 2, 3 and 3 details. The worker checks intermediate events against the final journal visible to the subscriber and skips changed snapshots. This differs from deleting an attachment directly.
 
-Keep plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template parity still needs comparison. Default routing remains on Rails.
+#### Issue update mail
+
+The worker formats the visible journal for each recipient when claiming the notification. Check the localized changes in both the plain text and HTML parts. Compare status names, dates, grouped list additions and removals, private notes and file changes with Rails. In HTML, an added file links to its attachment page only while it belongs to this issue. Removed files keep their historical names without links. Description and long text field changes use a summary and a link to the authorized journal diff. File fields use only a change summary in the journal. The issue summary below the journal can still show current visible values.
+
+Mail rendering does not add detail IDs to webhook payloads. The standalone worker still uses simplified formatting for notes, the issue summary and some custom field formats. Full template and plugin parity remain unverified. Default routing and plugin callbacks stay on Rails.
 
 #### Parent and child issues
 

@@ -132,8 +132,9 @@ def eligible_project(db, row, module, event_name, *, wiki=None, forum=None):
     return project, author[0]
 
 
-def translator(db, uid):
-    locale = anonymous_locale(caller_language(db, uid, language_settings(db)), b"")
+def translator(db, uid, *, locale=None):
+    if locale is None:
+        locale = anonymous_locale(caller_language(db, uid, language_settings(db)), b"")
 
     def translate(key, form=None):
         try:

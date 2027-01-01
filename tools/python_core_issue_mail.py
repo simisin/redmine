@@ -17,6 +17,8 @@ from python_core_auth import Caller
 from python_core_custom_fields import _list_values
 from python_core_issue_file_display import IssueFile, display_fields
 from python_core_issue_includes import _rows, visible_journal
+from python_core_issue_mail_details import journal_body
+from python_core_locale import anonymous_locale, caller_language, language_settings
 from python_core_issues import _marks, issue_item, project_access
 from python_core_notifications import NotificationQueue, _suppress_self, render, translator
 from python_core_project_mail import mail_settings
@@ -237,8 +239,12 @@ def _message(db, row):
         return None
     item = issue_item(db, issue["id"], access)
     keys = [d["prop_key"] for d in entry["details"] if d["property"] == "cf"] if entry else []
-    custom, file_labels = display_fields(db, item, keys)
-    translate = translator(db, user["id"])
+    custom, _ = display_fields(db, item, keys)
+    locale = anonymous_locale(caller_language(db, user["id"], language_settings(db)), b"")
+    translate = translator(db, user["id"], locale=locale)
+    files = {str(aid): name for aid, name in _rows(db, """
+        SELECT id,filename FROM attachments WHERE container_type='Issue' AND container_id=? ORDER BY created_on,id
+    """, (issue["id"],))}
     url = origin + "/issues/" + str(issue["id"])
     number = "#" + str(issue["id"])
     title = item["tracker"]["name"] + " " + number
@@ -249,19 +255,8 @@ def _message(db, row):
     subject += " " + item["subject"]
     if event:
         url += "#change-" + str(entry["id"])
-        intro = translate("text_issue_updated").replace("%{id}", number).replace("%{author}", entry["user"]["name"])
-        if event["private"]:
-            intro = "(" + translate("field_private_notes") + ") " + intro
-        for detail in entry["details"]:
-            key = detail["prop_key"]
-            if detail["property"] == "cf":
-                if key in file_labels:
-                    intro += "\n* " + translate("text_journal_changed_no_detail").replace("%{label}", file_labels[key])
-                    continue
-                key = next((f["name"] for f in item.get("custom_fields", []) if str(f["id"]) == key), key)
-            intro += f"\n* {key}: {detail['old_value'] or ''} → {detail['value'] or ''}"
-        if entry["notes"]:
-            intro += "\n\n" + entry["notes"]
+        intro, journal_html = journal_body(db, access, entry, files, locale, translate, origin, url, number,
+                                           event["private"])
     else:
         intro = translate("text_issue_added").replace("%{id}", number).replace("%{author}", item["author"]["name"])
     attrs = []
@@ -272,13 +267,14 @@ def _message(db, row):
     for name, value in custom:
         attrs.append(name + ": " + (value.name if isinstance(value, IssueFile) else value))
     heading = title + ": " + item["subject"]
-    text = intro + "\n\n" + "-" * 40 + "\n" + heading + "\n" + url + "\n\n"
-    text += "\n".join("* " + a for a in attrs) + "\n" + "-" * 40 + "\n" + (item["description"] or "")
-    files = _rows(db, "SELECT filename FROM attachments WHERE container_type='Issue' AND container_id=? ORDER BY id",
-                  (issue["id"],))
+    summary = heading + "\n" + url + "\n\n" + "\n".join("* " + a for a in attrs)
+    summary += "\n" + "-" * 40 + "\n" + (item["description"] or "")
     if files:
-        text += "\n\n" + translate("label_attachment_plural") + "\n" + "\n".join(f[0] for f in files)
-    html = f'<a href="{escape(url)}">{escape(heading)}</a><pre>{escape(text)}</pre>'
+        summary += "\n\n" + translate("label_attachment_plural") + "\n" + "\n".join(files.values())
+    text = intro + "\n\n" + "-" * 40 + "\n" + summary
+    html = f'<a href="{escape(url)}">{escape(heading)}</a><pre>{escape(summary if event else text)}</pre>'
+    if event:
+        html = journal_html + html
     message = render(row, settings, project, actor["login"], url, subject, text, html)
     message["X-Redmine-Issue-Id"] = str(issue["id"])
     message["X-Redmine-Issue-Tracker"] = item["tracker"]["name"]
