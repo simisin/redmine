@@ -203,6 +203,8 @@ def _issue_details(db, access, rows, ids, selected, settings, resolve, custom):
     for row in displayed:
         disabled = {name.removesuffix("_id") for index, name in enumerate(CORE_FIELDS)
                     if bits.get(row["tracker_id"], -1) & (1 << index)}
+        if "estimated_hours" in disabled:
+            disabled.update(("total_estimated_hours", "estimated_remaining_hours"))
         fields = [("Project", row["project_name"])]
         if "assigned_to" not in disabled:
             fields.append(("Assignee", people.get(row["assigned_to_id"], {}).get("name")))

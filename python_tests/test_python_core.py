@@ -23308,7 +23308,7 @@ Last & final' WHERE id=1;
             data = self._admin_fields(page, path) | {"sudo_password": password}
             self.assertIn("Budget &lt;A&gt;", page.text)
             self.assertNotIn("[cf_172]", page.text)
-            for name in re.findall(r'name="(settings\[\w+\]\[column_names\]\[\w+\])"', page.text):
+            for name in re.findall(r'name="(settings\[\w+\]\[column_names\]\[[\w.]+\])"', page.text):
                 data[name] = ""
             days = "settings[non_working_week_days][]"
             totals = "settings[issue_list_default_totals][]"
@@ -23317,6 +23317,7 @@ Last & final' WHERE id=1;
             subject = "settings[issue_list_default_columns][column_names][subject]"
             data.update({days: ["", "1", "7"], totals: ["", "estimated_hours", "cf_171"], query: "4", offset: "0",
                          subject: "2", "settings[issue_list_default_columns][column_names][status]": "1",
+                         "settings[issue_list_default_columns][column_names][parent.subject]": "3",
                          "settings[cross_project_issue_relations]": "1", "settings[link_copied_issue]": "yes",
                          "settings[copy_attachments_on_issue_copy]": "no", "settings[cross_project_subtasks]": "",
                          "settings[close_duplicate_issues]": "1", "settings[issue_group_assignment]": "1",
@@ -23341,7 +23342,7 @@ Last & final' WHERE id=1;
             self.assertEqual("/settings?tab=issues", saved.headers["location"])
             self.assertEqual(409, (await client.post(path, headers=origin, data=data)).status_code)
             settings = dict(self.db.execute("SELECT name,value FROM settings"))
-            self.assertEqual("---\n- status\n- subject\n", settings["issue_list_default_columns"])
+            self.assertEqual("---\n- status\n- subject\n- parent.subject\n", settings["issue_list_default_columns"])
             self.assertEqual("--- []\n", settings["related_issues_default_columns"])
             self.assertEqual("4", settings["default_issue_query"])
             draft = await client.get("/projects/1/issues/new")
@@ -23392,6 +23393,115 @@ Last & final' WHERE id=1;
             saved = await client.get(path + "query_id=1")
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
+
+    async def test_issue_list_hierarchy_columns_use_separate_time_and_issue_grants(self):
+        oauth, key = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            UPDATE issues SET rgt=6,subject='Prepare & <review>' WHERE id=1;
+            UPDATE issues SET root_id=1,parent_id=1,lft=2,rgt=3,subject='Restricted task' WHERE id=2;
+            UPDATE issues SET root_id=1,parent_id=1,lft=4,rgt=5 WHERE id=5;
+            UPDATE time_entries SET user_id=21 WHERE issue_id=5;
+            UPDATE roles SET permissions=permissions || '- :set_own_issues_private\n' WHERE id=9;
+        """)
+        base = "/projects/1/issues"
+        columns = "?status_id=*&sort=parent:desc&c[]=parent&c[]=parent.subject&c[]=total_estimated_hours"
+        full = columns + "&c[]=spent_hours&c[]=total_spent_hours&c[]=is_private"
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            page = await client.get(base + full, headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertLess(page.text.index('id="issue-1"'), page.text.index('id="issue-5"'))
+            self.assertIn('<a href="/issues/1" title="Prepare &amp; &lt;review&gt;">Bug #1</a>', page.text)
+            self.assertIn('data-label="Parent task subject">Prepare &amp; &lt;review&gt;', page.text)
+            self.assertNotIn("Restricted task", page.text)
+            csv = await client.get(base + ".csv" + full, headers=key)
+            self.assertIn("Parent task,Parent task subject,Total estimated time,Spent time,Total spent time,Private",
+                          csv.text)
+            self.assertIn('1,"","",7.50,1.25,21.50,No\n', csv.text)
+            self.assertIn('5,1,Prepare & <review>,5.00,20.00,20.00,No\n', csv.text)
+            self.assertNotIn("Restricted task", csv.text)
+            partial = await client.get(base + columns + "&limit=1", headers=oauth)
+            self.assertIn('data-label="Total estimated hours">7.50', partial.text)
+            self.assertNotIn('id="issue-5"', partial.text)
+            for name in ("total_spent_hours", "is_private"):
+                self.assertEqual(400, (await client.get(base + "?c[]=" + name, headers=oauth)).status_code)
+            self.db.executescript("""
+                UPDATE roles SET time_entries_visibility='own' WHERE id=9;
+                UPDATE oauth_access_tokens SET scopes='view_issues view_time_entries set_own_issues_private';
+                UPDATE issues SET is_private=1,author_id=21 WHERE id=5;
+            """)
+            own = await client.get(base + ".csv" + full, headers=oauth)
+            self.assertIn('1,"","",7.50,0.00,20.00,No\n', own.text)
+            self.assertIn('5,1,Prepare & <review>,5.00,20.00,20.00,Yes\n', own.text)
+            self.db.executescript("UPDATE trackers SET fields_bits=64;")
+            self.assertEqual(400, (await client.get(base + columns, headers=key)).status_code)
+
+    async def test_issue_list_hierarchy_columns_recheck_parents_and_saved_queries(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE issues SET subject='External parent' WHERE id=3;
+            UPDATE issues SET parent_id=3,estimated_hours=NULL,status_id=2 WHERE id=5;
+            UPDATE queries SET column_names='---\n- :parent\n- :parent.subject\n- :total_estimated_hours\n'
+                WHERE id=1;
+        """)
+        base = "/projects/1/issues"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            page = await client.get(base + "?query_id=1&status_id=*")
+            self.assertEqual(400, page.status_code)
+            url = "?status_id=*&issue_id=5&c[]=parent&c[]=parent.subject&c[]=total_estimated_hours"
+            visible = await client.get(base + url)
+            self.assertIn('href="/issues/3" title="External parent"', visible.text)
+            self.assertNotIn('id="issue-3"', visible.text)
+            csv = await client.get(base + ".csv" + url)
+            self.assertIn('5,3,External parent,""\n', csv.text)
+            self.db.executescript("UPDATE member_roles SET role_id=8 WHERE member_id=5;")
+            for selection in (url, "?query_id=1"):
+                private = await client.get(base + selection)
+                self.assertIn('data-label="Parent task">#3</td>', private.text)
+                self.assertNotIn('href="/issues/3"', private.text)
+                self.assertNotIn("External parent", private.text)
+                csv = await client.get(base + ".csv" + selection)
+                self.assertIn('5,3,"",""\n', csv.text)
+            pdf = await client.get(base + ".pdf" + url)
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            self.db.executescript("UPDATE issues SET parent_id=997 WHERE id=5;")
+            self.assertNotIn('#997', (await client.get(base + url)).text)
+
+    async def test_issue_list_hierarchy_columns_time_navigation_and_gantt(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE time_entries SET hours=1.5 WHERE id=1;
+            INSERT INTO time_entries(id,project_id,issue_id,user_id,author_id,activity_id,hours,comments,spent_on)
+                VALUES(9,1,5,21,21,1,3.25,'Descendant work','2025-01-02');
+        """)
+        base = "/projects/1/issues"
+        columns = "?status_id=*&c[]=parent&c[]=parent.subject&c[]=spent_hours&c[]=total_spent_hours"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            page = await client.get(base + columns)
+            self.assertIn('href="/projects/1/time_entries?issue_id=1">1.50</a>', page.text)
+            link = "/projects/1/time_entries?issue_id=~1"
+            self.assertIn(f'href="{link}">4.75</a>', page.text)
+            subtree = await client.get(link)
+            self.assertIn("Descendant work", subtree.text)
+            self.assertIn("Test &amp; verify", subtree.text)
+            self.assertNotIn("Follow up", subtree.text)
+            gantt = await client.get(base + "/gantt" + columns + "&draw_selected_columns=1")
+            self.assertIn('data-column="parent.subject">Paint &amp; &lt;test&gt;', gantt.text)
+            self.assertIn('data-column="total_spent_hours">4.75', gantt.text)
+
+    async def test_my_page_hierarchy_columns_round_trip(self):
+        _, key = self._my_page_credentials()
+        self.db.executescript("UPDATE issues SET assigned_to_id=21,is_private=0,status_id=2 WHERE id=5;")
+        async with self._my_page_client() as client:
+            await self._my_page_post(client, key, "page", {
+                "settings[issuesassignedtome][columns][]": ["parent.subject", "total_estimated_hours"],
+                "settings[issuesassignedtome][sort]": "parent:desc"})
+            self.assertIn("    - parent.subject\n    - total_estimated_hours", self._my_page_raw())
+            page = await client.get("/my/page", headers=key)
+            self.assertIn('class="parent.subject">Paint &amp; &lt;test&gt;', page.text)
+            self.assertIn('class="total_estimated_hours">5.00', page.text)
 
     async def test_issue_list_history_columns_use_independent_visible_journals(self):
         password, _ = self._browser_query_login()

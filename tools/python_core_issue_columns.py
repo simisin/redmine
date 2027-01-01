@@ -5,14 +5,16 @@ import re
 from collections import defaultdict
 from html import escape
 
-from python_catalog import MAX_VALUES, custom_field
+from python_catalog import MAX_VALUES, _boolean, custom_field
 from python_core_issue_file_display import IssueFile, file_values
 from python_core_issue_includes import MAX_ISSUE_PROSE, _rows, issue_prose, relations_for
 from python_core_issue_links import OTHER, RELATION_LABELS
 from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS
-from python_core_issues import BASE, LINKS, LIST_COLUMNS, _hours, _issue_settings, _marks, done_ratio
-from python_core_projects import InvalidProjectQuery, timestamp
+from python_core_issues import (
+    BASE, LINKS, LIST_COLUMNS, _hours, _issue_settings, _marks, descendant_estimates, done_ratio, spent_by_issue,
+)
+from python_core_projects import InvalidProjectQuery, global_permission, timestamp
 from python_core_text import journal_scope
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -21,7 +23,10 @@ from python_versions_route import _date
 DEFAULT = ("tracker", "status", "priority", "subject", "assigned_to", "updated_on")
 RELATED_DEFAULT = ("status", "assigned_to", "start_date", "due_date", "done_ratio")
 BLOCK_COLUMNS = {"description": "Description", "last_notes": "Last notes"}
+TIME_COLUMNS = {"spent_hours": "Spent hours", "total_spent_hours": "Total spent hours"}
+PRIVATE_COLUMN = {"is_private": "Private"}
 LABELS = {
+    "parent": "Parent task", "parent.subject": "Parent task subject", "total_estimated_hours": "Total estimated hours",
     "last_updated_by": "Last updated by", "watcher_users": "Watchers",
     "project": "Project", "tracker": "Tracker", "status": "Status", "priority": "Priority",
     "subject": "Subject", "author": "Author", "assigned_to": "Assignee", "updated_on": "Updated",
@@ -89,6 +94,8 @@ def _tracker_choices(db, access, pid):
         trackers[str(_id(tid))] = _text(name, required=True)
         disabled = (bits or 0) if disabled is None else disabled & (bits or 0)
     hidden = {name.removesuffix("_id") for i, name in enumerate(CORE_FIELDS) if (disabled or 0) & (1 << i)}
+    if "estimated_hours" in hidden:
+        hidden.update(("estimated_remaining_hours", "total_estimated_hours"))
     return trackers, pairs, hidden
 
 
@@ -125,14 +132,20 @@ def _custom_columns(db, access, pairs):
     return columns
 
 
+def optional_columns(db, access, projects):
+    columns = {}
+    if access.show_hours.intersection(projects):
+        columns.update(TIME_COLUMNS)
+    if any(global_permission(db, access.caller, permission)
+           for permission in ("set_issues_private", "set_own_issues_private")):
+        columns.update(PRIVATE_COLUMN)
+    return columns
+
+
 def choices(db, access, pid, params):
     trackers, pairs, hidden = _tracker_choices(db, access, pid)
     available = {key: label for key, label in LABELS.items() if key not in hidden}
-    if "estimated_hours" in hidden:
-        available.pop("estimated_remaining_hours", None)
-    time_projects = access.show_hours & access.trackers.keys()
-    if time_projects and (pid is None or pid in time_projects):
-        available["spent_hours"] = "Spent hours"
+    available.update(optional_columns(db, access, {pid} if pid else access.trackers))
     custom = _custom_columns(db, access, pairs)
     available.update({name: _text(field["name"], required=True) for name, (field, _) in custom.items()})
     available.update({key: label for key, label in BLOCK_COLUMNS.items() if key not in hidden})
@@ -180,10 +193,29 @@ def _watcher_ids(db, access, rows):
     return watchers
 
 
+def _parents(db, access, rows, extras):
+    ids = {_id(row["parent_id"]) for row in rows if row["parent_id"] is not None}
+    if not ids:
+        return
+    visible, args = access.visible()
+    parents = {iid: (tracker, subject) for iid, tracker, subject in db.execute(f"""
+        SELECT i.id,tr.name,i.subject FROM issues i JOIN trackers tr ON tr.id=i.tracker_id
+        WHERE i.id IN ({_marks(ids)}) AND {visible}
+    """, (*ids, *args))}
+    for row in rows:
+        if parent := parents.get(row["parent_id"]):
+            tracker, subject = parent
+            extra = extras[row["id"]]
+            extra["parent_tracker"] = _text(tracker, required=True)
+            extra["parent.subject"] = _text(subject, required=True)
+
+
 def _extras(db, access, rows, selected, resolve, custom):
     users = {_id(r[key + "_id"]) for r in rows for key in ("assigned_to", "author")
              if key in selected and r[key + "_id"]}
     extras = {r["id"]: {} for r in rows}
+    if "parent" in selected or "parent.subject" in selected:
+        _parents(db, access, rows, extras)
     _history(db, access, selected, extras, users)
     watchers = _watcher_ids(db, access, rows) if "watcher_users" in selected else {}
     users.update(uid for ids in watchers.values() for uid in ids)
@@ -199,15 +231,16 @@ def _extras(db, access, rows, selected, resolve, custom):
             AND container_id IN ({_marks(extras)}) ORDER BY created_on,id
         """, tuple(extras), MAX_VALUES):
             extras[iid].setdefault("attachments", []).append(IssueFile(aid, name))
-    if "spent_hours" in selected:
-        scope, args = access.time_scope()
-        times = dict(db.execute(f"""
-            SELECT t.issue_id,coalesce(sum(t.hours),0.0) FROM time_entries t
-            WHERE t.issue_id IN ({_marks(extras)}) AND {scope} GROUP BY t.issue_id
-        """, (*extras, *args)))
+    if "total_estimated_hours" in selected:
+        estimates = descendant_estimates(db, rows, access)
+        for row in rows:
+            extras[row["id"]]["total_estimated_hours"] = estimates.get(row["id"], row["estimated_hours"])
+    if TIME_COLUMNS.keys() & selected:
+        times = spent_by_issue(db, rows, access, descendants="total_spent_hours" in selected)
         for row in rows:
             if row["project_id"] in access.show_hours:
-                extras[row["id"]]["spent_hours"] = f'{_hours(times.get(row["id"], 0)):.2f}'
+                direct, total = times.get(row["id"], (0.0, 0.0))
+                extras[row["id"]].update(spent_hours=direct, total_spent_hours=total)
     ids = {custom[name][0]["id"]: name for name in selected if name in custom}
     if ids:
         pairs = {r["id"]: (r["project_id"], r["tracker_id"]) for r in rows}
@@ -252,7 +285,11 @@ def value_for(name, row, settings, people, extra):
     """Resolve one authorized plain value before HTML or export formatting."""
     if name == "relations":
         return _relations(row["id"], extra[name], links=False)
-    if name in BLOCK_COLUMNS:
+    if name == "parent":
+        return str(_id(row["parent_id"])) if row["parent_id"] is not None else None
+    if name == "is_private":
+        return "Yes" if _boolean(row["is_private"]) else "No"
+    if name in BLOCK_COLUMNS or name == "parent.subject":
         return extra.get(name)
     if name == "last_updated_by":
         return people.get(extra.get(name), {}).get("name")
@@ -269,21 +306,21 @@ def value_for(name, row, settings, people, extra):
     if name == "estimated_remaining_hours":
         hours = _hours(row["estimated_hours"]) or 0
         return f'{hours * (100 - (done_ratio(row, settings) or 0)) / 100:.2f}'
-    if name == "estimated_hours":
-        hours = _hours(row[name])
+    if name in TIME_COLUMNS or name in ("estimated_hours", "total_estimated_hours"):
+        hours = _hours(row[name] if name == "estimated_hours" else extra.get(name))
         return f"{hours:.2f}" if hours is not None else None
     if name == "done_ratio":
         ratio = done_ratio(row, settings)
         if type(ratio) is not int or not 0 <= ratio <= 100:
             raise ValueError("Invalid issue progress")
         return str(ratio)
-    if name.startswith("cf_") or name in ("spent_hours", "attachments"):
+    if name.startswith("cf_") or name == "attachments":
         value = extra.get(name)
         return "\n".join(file.name for file in value) if isinstance(value, list) else value
     return _text(row[name + "_name"], required=name == "status")
 
 
-def _cell(name, row, settings, people, extra, thumbnails, *, links=True):
+def _cell(name, row, settings, people, extra, thumbnails, *, links=True, time_links=False):
     if name == "relations":
         relations = _relations(row["id"], extra[name], links=links)
         return f"<span>{relations}</span>" if relations else ""
@@ -295,6 +332,17 @@ def _cell(name, row, settings, people, extra, thumbnails, *, links=True):
         return f'<span class="files">{files}</span>'
     value = value_for(name, row, settings, people, extra)
     text = escape(value or "")
+    if name == "parent" and value:
+        if "parent_tracker" not in extra:
+            return f"#{value}"
+        label = f'{escape(extra["parent_tracker"])} #{value}'
+        subject = extra["parent.subject"]
+        title = escape(subject if len(subject) <= 60 else subject[:57] + "...")
+        return f'<a href="/issues/{value}" title="{title}">{label}</a>' if links else label
+    if name in TIME_COLUMNS and time_links and value and extra[name] > 0:
+        prefix = "~" if name == "total_spent_hours" else ""
+        url = f'/projects/{_id(row["project_id"])}/time_entries?issue_id={prefix}{_id(row["id"])}'
+        return f'<a href="{url}">{text}</a>'
     if name == "subject" and links:
         return f'<a class="subject" href="/issues/{_id(row["id"])}">{text}</a>'
     if name == "status":
@@ -328,8 +376,7 @@ def related_table(db, access, links, language, thumbnails):
         raise ValueError("Related issue selection changed")
     pairs = {(row["project_id"], row["tracker_id"]) for row in rows}
     available = dict(LABELS)
-    if access.show_hours & {pid for pid, _ in pairs}:
-        available["spent_hours"] = "Spent hours"
+    available.update(optional_columns(db, access, {pid for pid, _ in pairs}))
     custom = _custom_columns(db, access, pairs) if any(k.startswith("cf_") for k in names) else {}
     available.update({key: _text(field["name"], required=True) for key, (field, _) in custom.items()})
     selected = {k: available[k] for k in names if k in available and k not in ("subject", "tracker")}
@@ -354,7 +401,7 @@ def related_table(db, access, links, language, thumbnails):
 
 
 def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks, bulk_enabled=False, copy_enabled=False,
-          delete_enabled=False, thumbnails=None, menus=True):
+          delete_enabled=False, thumbnails=None, menus=True, time_links=False):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
     inline = {key: label for key, label in selected.items() if key not in BLOCK_COLUMNS}
     prose = [key for key in selected if key in BLOCK_COLUMNS]
@@ -387,7 +434,7 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks
                          f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}">⋯</a>')
         parts.append("</th>")
         for name, label in inline.items():
-            content = _cell(name, row, settings, people, extras[iid], thumbnails)
+            content = _cell(name, row, settings, people, extras[iid], thumbnails, time_links=time_links)
             parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
         parts.append("</tr>")
         for key in prose:

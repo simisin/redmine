@@ -804,6 +804,42 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser hierarchy columns and parent order match Rails' do
+    with_issue_browser('QUERY_MODE' => 'edit', 'TIME_MODE' => 'read') do |user, project, base|
+      User.current = user
+      attrs = {:project => project, :tracker_id => 1}
+      parent = Issue.generate!(attrs.merge(:subject => 'Parent & scope', :estimated_hours => 2))
+      child = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :estimated_hours => 3.25, :is_private => true))
+      other = Issue.generate!(attrs)
+      TimeEntry.generate!(:project => project, :user => user, :issue => child, :hours => 1.5)
+      TimeEntry.generate!(:project => project, :user => user, :issue => parent, :hours => 2.25)
+      path = "/projects/#{project.id}/queries"
+      form = browser_fields("#{path}/new?f[]=", path)
+      columns = %w[parent parent.subject total_estimated_hours spent_hours total_spent_hours is_private]
+      browse(path, form.merge('query[name]' => 'Hierarchy', 'c[]' => columns, 'sort' => 'parent:desc'), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'Hierarchy')
+      assert_equal columns.map(&:to_sym), saved.column_names
+      issues = saved.issues
+      assert_equal [other.id, parent.id, child.id], issues.map(&:id)
+      page = browse("#{base}?query_id=#{saved.id}")
+      assert_equal issues.map {|issue| "issue-#{issue.id}"}, page.css('tr.ticket').pluck('id')
+      row = page.at_css("#issue-#{child.id}")
+      assert_equal "/issues/#{parent.id}", row.at_css("td[data-column='parent'] a")['href']
+      assert_equal parent.subject, row.at_css("td[data-column='parent.subject']").text
+      assert_equal 'Yes', row.at_css("td[data-column='is_private']").text
+      current = issues.detect {|issue| issue.id == parent.id}
+      row = page.at_css("#issue-#{parent.id}")
+      assert_equal current.total_estimated_hours, row.at_css("td[data-column='total_estimated_hours']").text.to_f
+      assert_equal current.spent_hours, row.at_css("td[data-column='spent_hours']").text.to_f
+      assert_equal current.total_spent_hours, row.at_css("td[data-column='total_spent_hours']").text.to_f
+      link = row.at_css("td[data-column='total_spent_hours'] a")
+      assert_equal "/projects/#{project.id}/time_entries?issue_id=~#{parent.id}", link['href']
+    ensure
+      User.current = nil
+      saved&.destroy!
+    end
+  end
+
   test 'direct browser history columns agree with Rails issue queries' do
     with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
       User.current = user

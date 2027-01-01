@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from python_catalog import MAX_ROWS
 from python_core_activity import events, hours_text
 from python_core_calendar import _month
-from python_core_issue_columns import _cell, _extras, _preferences, _tracker_choices
+from python_core_issue_columns import LABELS, _cell, _extras, _preferences, _tracker_choices, optional_columns
 import python_core_project_filters as project_filters
 from python_core_issues import BASE, LINKS, LIST_COLUMNS, _filter, _marks, _sort
 from python_core_my_layout import COLUMNS, DEFAULT_COLUMNS
@@ -57,7 +57,8 @@ def issue_options(db, access, name, options, queries):
     elif not order:
         order = "priority:desc,updated_on:desc" if name == "issuesassignedtome" else "updated_on:desc"
     _, _, hidden = _tracker_choices(db, access, pid)
-    available = [name for name in COLUMNS if name not in hidden]
+    choices = LABELS | optional_columns(db, access, {pid} if pid else access.trackers)
+    available = [name for name in COLUMNS if name in choices and name not in hidden]
     selected = [col for col in (columns or DEFAULT_COLUMNS) if col in available]
     return dict(options, columns=selected, available=available, sort=order, custom_sort=custom_sort)
 
