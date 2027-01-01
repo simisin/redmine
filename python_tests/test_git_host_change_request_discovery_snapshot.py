@@ -290,7 +290,11 @@ class DiscoverySnapshotTest(unittest.TestCase):
               mock.patch.object(readback, "fetch_json_value", return_value=[]) as list_get,
               mock.patch.object(readback, "fetch_json", return_value={}) as detail_get):
             remaining = mock.Mock(side_effect=[100, 80, 10, 5, 2])
-            self.assertEqual({"finished": True}, audit._bounded_discover(item, "open", [], remaining))
+            confirm = mock.Mock()
+            self.assertEqual({"finished": True}, audit._bounded_discover(
+                item, "open", [], remaining, confirm_binding=confirm,
+            ))
+            self.assertEqual(2, confirm.call_count)
             self.assertEqual([
                 mock.call("binding", "41", timeout=60),
                 mock.call("observed", "41", "7", timeout=5),

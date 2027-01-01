@@ -145,6 +145,7 @@ def discovered_state(
     fetch: Callable[..., dict[str, object]] = readback.fetch_json,
     token_reader: Callable[[Path], str] = readback._read_token,
     binding_recheck: Callable[[], readback.Binding],
+    pass_deadline: float | None = None,
 ) -> dict[str, object]:
     readback._validate_binding(binding)
     readback._positive_id(number)
@@ -152,6 +153,10 @@ def discovered_state(
             or source_run_id == run_id):
         raise readback.ReadbackError("argument_invalid")
     deadline = time.monotonic() + MAX_PASS_SECONDS
+    if pass_deadline is not None:
+        if not math.isfinite(pass_deadline):
+            raise readback.ReadbackError("argument_invalid")
+        deadline = min(deadline, pass_deadline)
 
     def remaining() -> float:
         value = deadline - time.monotonic()
@@ -190,6 +195,7 @@ def discovered_state(
     try:
         token = token_reader(binding.token_file)
         host, path, headers = readback._request(binding, number, token)
+        confirm_binding()
         provider = readback.normalize(binding, number, fetch(host, path, headers, timeout=min(20, remaining())))
     except (readback.ReadbackError, TimeoutError) as exc:
         if time.monotonic() >= deadline:
