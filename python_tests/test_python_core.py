@@ -23393,6 +23393,98 @@ Last & final' WHERE id=1;
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
 
+    async def test_issue_list_visible_relation_columns_and_exports(self):
+        password, _ = self._browser_relation_login()
+        self.db.executescript("""
+            INSERT INTO issue_relations VALUES(1,1,2,'blocks',NULL),(2,7,1,'precedes',-1),
+                (3,1,3,'duplicates',NULL),(4,1,8,'copied_to',NULL);
+            UPDATE queries SET column_names='---\n- :relations\n' WHERE id=1;
+        """)
+        async with self._browser(browser_issue_mode="read", browser_relation_mode="read") as client:
+            await self._sign_in(client, password)
+            url = "/projects/1/issues"
+            params = "?status_id=*&c[]=relations&sort=id"
+            page = await client.get(url + params)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('Follows (-1 day) <a href="/issues/7">#7</a>', page.text)
+            self.assertIn('Precedes (-1 day) <a href="/issues/1">#1</a>', page.text)
+            self.assertIn('Copied from <a href="/issues/1">#1</a>', page.text)
+            self.assertNotIn('href="/issues/2"', page.text)
+            self.assertIn('Duplicates <a href="/issues/3">#3</a>', page.text)
+            self.db.executescript("UPDATE member_roles SET role_id=8 WHERE member_id=5;")
+            self.assertNotIn('href="/issues/3"', (await client.get(url + params)).text)
+            self.assertIn('data-column="relations"', (await client.get(url + "?query_id=1")).text)
+            csv = await client.get(url + ".csv" + params)
+            self.assertEqual(200, csv.status_code)
+            self.assertIn('1,"Follows (-1 day) #7, Copied to #8"', csv.text)
+            for hidden in ("#2", "#3", "<a ", "peer"):
+                self.assertNotIn(hidden, csv.text)
+            pdf = await client.get(url + ".pdf" + params)
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            self.db.executescript("UPDATE issues SET is_private=1,author_id=23,assigned_to_id=NULL WHERE id=7;")
+            self.assertNotIn("Follows", (await client.get(url + ".csv" + params)).text)
+            self.assertNotIn('href="/issues/7"', (await client.get(url + params)).text)
+
+    async def test_issue_list_requested_totals_pagination_and_permissions(self):
+        oauth, key = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            UPDATE roles SET time_entries_visibility='own' WHERE id=9;
+            UPDATE time_entries SET user_id=21 WHERE issue_id=1;
+            INSERT INTO time_entries(issue_id,user_id,hours) VALUES(1,23,12);
+            INSERT INTO settings VALUES('issue_list_default_totals','---\n- estimated_hours\n');
+        """)
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            path = "/projects/1/issues?status_id=*&limit=1&c[]=subject&t[]="
+            for bad in ("spent_hours", "relations", "cf_172", "estimated_hours&t[]=estimated_hours",
+                        "estimated_hours&query[totalable_names][]=spent_hours"):
+                self.assertEqual(400, (await client.get(path + bad, headers=oauth)).status_code, bad)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues view_time_entries';")
+            for headers in (oauth, key):
+                empty = await client.get(path, headers=headers)
+                self.assertNotIn('class="issue-totals"', empty.text)
+                self.assertRegex(empty.text, r'rel="next" href="[^"]*t%5B%5D=&amp;[^"]*page=2')
+                page = await client.get(path + "spent_hours", headers=headers)
+                self.assertIn('name="t[]" value="spent_hours" checked', page.text)
+                self.assertIn("t%5B%5D=spent_hours", page.text)
+                self.assertIn("Spent hours: 1.25", page.text)
+                self.assertNotIn("Estimated hours:", page.text)
+                self.assertNotIn("13.25", page.text)
+                self.assertNotIn("t%5B%5D", page.text.split("</header>")[0])
+
+    async def test_browser_queries_totals_clear_restore_and_preserve_options(self):
+        password, _ = self._browser_query_login()
+        origin = {"Origin": "https://redmine.example"}
+        path = "/projects/1/queries"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            form = await client.get(path + "/new?t[]=estimated_hours&c[]=relations")
+            self.assertIn('name="t[]" value="estimated_hours" checked', form.text)
+            fields = {"query[name]": "Totals", "status_id": "*", "sort": "id", "c[]": ["relations"],
+                      "t[]": ["", "estimated_hours", "estimated_remaining_hours"]}
+            result = await client.post(path, headers=origin, data=self._query_form_fields(form) | fields)
+            self.assertEqual(302, result.status_code)
+            url = result.headers["location"]
+            member = "/queries/9"
+            with self.db:
+                self.db.execute("UPDATE queries SET options=options || ? WHERE id=9", (":draw_relations: '0'\n",))
+            listing = await client.get(url)
+            self.assertIn("Estimated hours:", listing.text)
+            self.assertIn('data-column="relations"', listing.text)
+            self.assertNotIn('class="issue-totals"', (await client.get(url + "&t[]=")).text)
+            edit = await client.get(member + "/edit")
+            self.assertIn('name="t[]" value="estimated_remaining_hours" checked', edit.text)
+            fields.update(self._query_form_fields(edit))
+            fields["t[]"] = ""
+            self.assertEqual(302, (await client.post(member, headers=origin, data=fields)).status_code)
+            self.assertEqual(409, (await client.post(member, headers=origin, data=fields)).status_code)
+            options = self.db.execute("SELECT options FROM queries WHERE id=9").fetchone()[0]
+            self.assertIn(":totalable_names: []\n", options)
+            self.assertIn(":draw_relations: '0'\n", options)
+            self.assertNotIn('class="issue-totals"', (await client.get(url)).text)
+            for extra in ("type=TimeEntryQuery", "gantt=1", "calendar=1"):
+                self.assertEqual(400, (await client.get(path + "/new?t[]=estimated_hours&" + extra)).status_code)
+
     async def test_related_issue_columns_and_optional_headers(self):
         password, _ = self._browser_relation_login()
         self.db.executescript("""

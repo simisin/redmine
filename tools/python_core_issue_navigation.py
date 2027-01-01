@@ -88,6 +88,7 @@ class IssueNavigation:
     def remember(self, session, uid, project, params, limit):
         options = dict(params, per_page=str(limit))
         options.pop("page", None)
+        options.pop("t[]", None)
         options.pop("limit", None)
         if "query_id" not in options:
             options["without_default"] = "1"

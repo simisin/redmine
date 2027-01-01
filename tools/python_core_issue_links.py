@@ -11,6 +11,7 @@ RELATION_LABELS = {
     "copied_to": "Copied to", "copied_from": "Copied from",
 }
 REVERSE = {"duplicated": "duplicates", "blocked": "blocks", "follows": "precedes", "copied_from": "copied_to"}
+OTHER = {**REVERSE, **{v: k for k, v in REVERSE.items()}, "relates": "relates"}
 HISTORY = {"ev": "Has been", "!ev": "Has never been", "cf": "Changed from"}
 HISTORY_FIELDS = {"status_id", "tracker_id", "priority_id", "assigned_to_id", "category_id", "fixed_version_id"}
 OPERATORS = {

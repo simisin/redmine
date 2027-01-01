@@ -7,7 +7,8 @@ from html import escape
 
 from python_catalog import MAX_VALUES, custom_field
 from python_core_issue_file_display import IssueFile, file_values
-from python_core_issue_includes import _rows
+from python_core_issue_includes import _rows, relations_for
+from python_core_issue_links import OTHER, RELATION_LABELS
 from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import BASE, LINKS, LIST_COLUMNS, _hours, _issue_settings, _marks, done_ratio
@@ -24,7 +25,7 @@ LABELS = {
     "category": "Category", "fixed_version": "Target version", "start_date": "Start date",
     "due_date": "Due date", "estimated_hours": "Estimated hours", "done_ratio": "Progress",
     "estimated_remaining_hours": "Estimated remaining hours",
-    "created_on": "Created", "closed_on": "Closed", "attachments": "Files",
+    "created_on": "Created", "closed_on": "Closed", "attachments": "Files", "relations": "Related issues",
 }
 
 
@@ -139,6 +140,9 @@ def _extras(db, access, rows, selected, resolve, custom):
     people = resolve({_id(r[key + "_id"]) for r in rows for key in ("assigned_to", "author")
                       if key in selected and r[key + "_id"]})
     extras = {r["id"]: {} for r in rows}
+    if "relations" in selected and extras:
+        for iid, entries in relations_for(db, access, list(extras)).items():
+            extras[iid]["relations"] = entries
     if "attachments" in selected:
         for iid, aid, name in _rows(db, f"""
             SELECT container_id,id,filename FROM attachments WHERE container_type='Issue'
@@ -179,8 +183,25 @@ def _extras(db, access, rows, selected, resolve, custom):
     return people, extras
 
 
+def _relations(iid, entries, *, links):
+    parts = []
+    for relation in entries:
+        outgoing = relation["issue_id"] == iid
+        peer = relation["issue_to_id"] if outgoing else relation["issue_id"]
+        kind = relation["relation_type"]
+        label = RELATION_LABELS[kind if outgoing else OTHER[kind]]
+        delay = relation["delay"]
+        if delay:
+            label += f" ({delay} {'day' if abs(delay) == 1 else 'days'})"
+        number = f'<a href="/issues/{peer}">#{peer}</a>' if links else f"#{peer}"
+        parts.append(f"{label} {number}")
+    return ", ".join(parts)
+
+
 def value_for(name, row, settings, people, extra):
     """Resolve one authorized plain value before HTML or export formatting."""
+    if name == "relations":
+        return _relations(row["id"], extra[name], links=False)
     if name == "subject":
         return _text(row["subject"], required=True)
     if name in ("assigned_to", "author"):
@@ -207,6 +228,9 @@ def value_for(name, row, settings, people, extra):
 
 
 def _cell(name, row, settings, people, extra, thumbnails, *, links=True):
+    if name == "relations":
+        relations = _relations(row["id"], extra[name], links=links)
+        return f"<span>{relations}</span>" if relations else ""
     if isinstance(extra.get(name), list):
         files = "<br>".join(file.html(thumbnails) for file in extra[name])
         return f'<span class="files">{files}</span>'
