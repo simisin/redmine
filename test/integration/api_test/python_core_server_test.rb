@@ -359,7 +359,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert issue.watched_by?(reader)
     assert_equal issue.id, issue.root_id
     assert_equal 1, queued('python_issue_notifications', 'issue_id', issue.id, reader.id)
-    assert_equal [true], native([], @headers, :method => 'CREATION_MAIL')
+    sent, created = native([], @headers, :method => 'CREATION_MAIL')
+    assert sent
+    assert_equal "#{issue.tracker} ##{issue.id}: Server issue", Nokogiri::HTML.fragment(created).at_css('h1 a').text
     limit = IssueBoardLimit.create!(:project => project, :issue_status_id => issue.status_id, :maximum_issues => 1)
     assert_save 422, 'POST', '/issues.json', :issue => attrs
     assert_equal 1, project.issues.count
@@ -379,7 +381,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal [true, 'skipped', 'sent', 1], [sent, first, second, count]
     change = 'Subject changed from Server issue to Edited'
     assert_includes text.lines.map(&:strip), change
-    assert_equal change, Nokogiri::HTML.fragment(html).at_css('ul.journal.details li').text
+    fragment = Nokogiri::HTML.fragment(html)
+    assert_equal change, fragment.at_css('ul.journal.details li').text
+    assert_equal "#{issue.tracker} ##{issue.id}: Edited", fragment.at_css('h1 a').text
+    assert_equal 'open', fragment.at_css('h1 .badge-status-open').text
+    assert_includes fragment.css('ul.details:not(.journal) li').map(&:text), "Status: #{issue.status}"
     assert_equal 0, queued('python_issue_updates', 'issue_id', issue.id, reader.id)
     assert_equal 0, queued('python_webhook_deliveries', 'webhook_id', hook.id, reader.id)
     @headers = {'X-Redmine-API-Key' => Token.create!(:user => reader, :action => 'api').value}
@@ -8247,8 +8253,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       print(json.dumps([str(call.args[0]["To"]) for call in relay.return_value.send_message.call_args_list]))
                       return
                   if method == "CREATION_MAIL":
-                      print(json.dumps([queue.deliver_next(app.database, 1234)]))
+                      sent = queue.deliver_next(app.database, 1234)
                       assert relay.return_value.send_message.call_count == 1
+                      mail = relay.return_value.send_message.call_args.args[0]
+                      print(json.dumps([sent, mail.get_body(("html",)).get_content()]))
                       return
                   sent = updates.deliver_next(app.database, 1234)
                   assert relay.return_value.send_message.call_count == 1

@@ -1416,6 +1416,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           messages = ActionMailer::Base.deliveries.drop(before)
           before += messages.size
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
+          assert_issue_mail_summaries(messages, result)
           assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 201
         end
 
@@ -1431,6 +1432,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             perform_enqueued_jobs(:only => Mailer::DeliveryJob)
             messages = ActionMailer::Base.deliveries.drop(before)
             assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
+            assert_issue_mail_summaries(messages, result)
             assert_equal [reader.mail, reader.mail], messages.flat_map(&:to)
           end
           clear_enqueued_jobs
@@ -1447,6 +1449,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             updates, additions = messages.partition {|mail| !mail.subject.include?('] (New) ')}
             assert_equal 2, additions.size
             assert_equal (updates + additions).map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
+            assert_issue_mail_summaries(updates + additions, result)
           end
         end
       end
@@ -10288,10 +10291,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_issue_mail_summaries(messages, result)
+    summaries = result.fetch('issue_summaries')
+    assert_equal messages.length, summaries.length
+    messages.zip(summaries).each do |message, (text, html, assignee)|
+      assert_equal message['X-Redmine-Issue-Assignee'].to_s, assignee.to_s
+      expected, actual = [message.text_part.decoded, text].map do |body|
+        lines = body.lines.map(&:strip).reject(&:empty?)
+        lines = lines.drop_while {|line| line != '-' * 40} unless message.subject.include?('] (New) ')
+        lines.take_while {|line| line != '--'}
+      end
+      assert_not_empty expected
+      assert_equal expected, actual
+      expected, actual = [message.html_part.decoded, html].map do |body|
+        fragment = Nokogiri::HTML.fragment(body)
+        link = fragment.at_css('h1 a')
+        badge = fragment.at_css('h1 .badge')
+        details = fragment.at_css('ul.details:not(.journal)')
+        files = fragment.at_css('fieldset.attachments')
+        [link.text, link['href'], badge['class'], badge.text,
+         details.css('li').map {|item| [item.at_css('strong').text, item.text]},
+         files&.text&.squish, files&.css('a')&.map {|node| [node.text, node['href']]}]
+      end
+      assert_equal expected, actual
+    end
+  end
+
   def assert_issue_mail_changes(messages, result)
-    changes = result.fetch('issue_changes')
-    assert_equal messages.length, changes.length
-    messages.zip(changes).each do |message, (text, html)|
+    assert_issue_mail_summaries(messages, result)
+    messages.zip(result.fetch('issue_summaries')).each do |message, (text, html)|
       expected, actual = [message.text_part.decoded, text].map do |body|
         body.split('-' * 40, 2).first.lines.map(&:strip).reject(&:empty?)
       end
@@ -11258,17 +11286,18 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["wiki_notices"] = db.execute("SELECT COUNT(*) FROM python_wiki_notifications").fetchone()[0]
               elif creation or updating or wiki:
                   result["notification_mail"] = []
-                  result["issue_changes"] = []
+                  result["issue_summaries"] = []
                   queues = (python_core_wiki_mail.queue,) if wiki else (python_core_issue_mail.updates, python_core_issue_mail.queue)
                   for queue in queues:
                       while claim := queue.claim(database):
                           _, email = claim
                           assert email is not None
                           result["notification_mail"].append([str(email["To"]), str(email["Subject"])])
-                          if queue is python_core_issue_mail.updates:
+                          if not wiki:
                               html_part = email.get_body(("html",))
-                              result["issue_changes"].append([email.get_body(("plain",)).get_content(),
-                                                              html_part.get_content() if html_part else None])
+                              result["issue_summaries"].append([email.get_body(("plain",)).get_content(),
+                                                                html_part.get_content() if html_part else None,
+                                                                email.get("X-Redmine-Issue-Assignee")])
               if notices:
                   result["notices"] = []
                   while claim := python_core_content_mail.queue.claim(database):

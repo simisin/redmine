@@ -39,6 +39,26 @@ def label(locale: str, key: str, *, indent: int = 2, form: str | None = None) ->
     return _text(value, required=True)
 
 
+@lru_cache(maxsize=64)
+def storage_units(locale):
+    """Read the bundled number separator and storage units without loading arbitrary YAML."""
+    source = LOCALES[locale].read_text(encoding="utf-8")
+    separator = re.search(r"""^      separator: +['"]([.,٫])['"]""", source, re.M)
+    human = re.search(r"^    human:\n((?:      .*\n)+)", source, re.M)
+    delimiter = human and re.search(r"""^        delimiter: +['"]([., ]?)['"]""", human[1], re.M)
+    # Missing human.format inherits the English format as a whole.
+    if not delimiter and human and "\n      format:" in human[0]:
+        delimiter = re.search(r"""^      delimiter: +['"]([., ]?)['"]""", source, re.M)
+    block = re.search(r"^      storage_units:\n((?:        .*\n)+)", source, re.M)
+    if not block:
+        raise ValueError("Missing storage units")
+    units = {key: value.strip().strip("'\"") for key, value in re.findall(
+        r"^ +([a-z]+): +(.+)$", block[1], re.M)}
+    if units.get("format") != "%n %u" or not all(units.get(k) for k in ("one", "other", "kb", "mb", "gb", "tb")):
+        raise ValueError("Unsupported storage units")
+    return separator[1] if separator else ".", delimiter[1] if delimiter else "", units
+
+
 def format_date(db: sqlite3.Connection, locale: str, value: str) -> str:
     """Render validation dates with the site's format and the caller's bundled locale."""
     day = date.fromisoformat(value)

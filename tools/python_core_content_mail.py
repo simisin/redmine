@@ -16,6 +16,7 @@ from pathlib import Path
 
 from python_catalog import MAX_ROWS, ApiDisabled, WriteOperation
 from python_core_attachments import encoded_filename
+from python_core_locale import storage_units
 from python_core_notifications import (
     NotificationQueue, attachment_notice, attachment_snapshot, eligible_project, recipients, render, translator,
 )
@@ -79,17 +80,21 @@ def enqueue(db, project, author, kind, rid, uploads=None):
     """, rows)
 
 
-def _size(size):
+def _size(size, locale="en"):
     if type(size) is not int or size < 0:
         raise ValueError("Invalid notification attachment size")
+    separator, delimiter, units = storage_units(locale)
     if size < 1024:
-        return f"{size} Byte" if size == 1 else f"{size} Bytes"
+        return f"{size} {units['one' if size == 1 else 'other']}"
     amount = Decimal(size)
     for unit in ("KB", "MB", "GB", "TB", "PB", "EB"):
         amount /= 1024
         if amount < 1024:
             rounded = amount.quantize(Decimal(1).scaleb(amount.adjusted() - 2), rounding=ROUND_HALF_UP)
-            return f"{rounded.normalize():f} {unit}"
+            number = f"{rounded.normalize():f}".replace(".", separator)
+            if rounded >= 1000:
+                number = number[0] + delimiter + number[1:]
+            return f"{number} {units.get(unit.lower(), unit)}"
     raise ValueError("Unsupported notification attachment size")
 
 
@@ -102,21 +107,29 @@ def _news_body(db, record, url, origin, translate):
 
 
 def with_files(db, model, rid, text, html, origin, translate):
+    return append_files(notification_files(db, model, rid), text, html, origin, translate)
+
+
+def notification_files(db, model, rid):
     files = db.execute("""
         SELECT id,filename,filesize FROM attachments WHERE container_type=? AND container_id=?
         ORDER BY created_on,id LIMIT ?
     """, (model, rid, MAX_ROWS + 1)).fetchall()
     if len(files) > MAX_ROWS:
         raise ValueError("Too many notification attachments")
+    return files
+
+
+def append_files(files, text, html, origin, translate, *, locale="en"):
     if files:
         title = translate("label_attachment_plural")
         text += "\n\n---" + title.ljust(37, "-")
-        html += f'<fieldset class="attachments"><legend>{escape(title)}</legend>'
+        html += f'<fieldset class="attachments"><legend>{escape(title)}</legend>\n'
         for aid, name, size in files:
             link = f"{origin}/attachments/download/{aid}/{encoded_filename(name)}"
-            display = _size(size)
+            display = _size(size, locale)
             text += f"\n{name} ({display})"
-            html += f'<a href="{escape(link)}">{escape(name)}</a> ({display})<br/>'
+            html += f'<a href="{escape(link)}">{escape(name)}</a> ({escape(display)})<br/>\n'
         html += "</fieldset>"
     return text, html
 
