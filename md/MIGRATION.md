@@ -1171,6 +1171,35 @@ account flow on each isolated database. To disable these pages, set both
 switches to `off` and restart the Python service. Drain pending user mail.
 Disabling the routes does not revoke existing session rows.
 
+## Issue reminders
+
+Run the Python equivalent of `redmine:send_reminders` as a local scheduled
+command on a plugin-free database. Configure the same absolute
+`REDMINE_PYTHON_CORE_SQLITE_DB` or socket-based PostgreSQL or MySQL reader
+as the standalone core. No writer, web login or REST switch is needed.
+
+```sh
+python3 tools/python_core_reminders.py --dry-run --days 7 --users "2, 3"
+python3 tools/python_core_reminders.py --smtp-port 2525 --days 7 --project ecookbook
+```
+
+Choose one mode. The dry run builds messages and prints only their count.
+Delivery uses a trusted SMTP relay on IPv4 loopback. The command sends one
+message per active user to their default and notification addresses. The
+`--users` filter selects user or group IDs before expanding group members.
+Optional filters include `--project` (ID or identifier), `--tracker` (ID)
+and `--version` (case-insensitive name). Open issues on active projects
+qualify through the end of the UTC cutoff date, including overdue issues.
+The default horizon is seven days. Each message uses current visibility,
+the user's local date for relative labels and an independent count of all
+visible open assignments. Filters do not restrict that count.
+
+Runs stop on invalid filters or when a bounded result exceeds 256 rows
+(including recipients or issues per message). Use narrower filters for large
+sites. Delivery is synchronous and has no retry queue or deduplication
+across runs. Avoid overlapping schedules, including the Rails task. Check
+the relay for partial delivery before rerunning a failed job.
+
 ## Private incoming mail
 
 The optional `python_core_incoming:create_app` ASGI factory serves

@@ -12,6 +12,18 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 
+ISSUE_LINKS = f"""
+        SELECT i.id, i.subject, p.name AS project, t.name AS tracker, i.tracker_id, i.status_id,
+               pr.id AS priority_id, pr.position_name, i.parent_id, i.lft, i.rgt, i.is_private,
+               i.author_id, i.assigned_to_id, i.start_date, i.due_date, s.is_closed, s.name AS status,
+               s.default_done_ratio, i.done_ratio,
+               EXISTS(SELECT 1 FROM groups_users WHERE group_id=i.assigned_to_id AND user_id=?) AS assigned_group
+        {BASE}
+        JOIN trackers t ON t.id=i.tracker_id
+        LEFT JOIN enumerations pr ON pr.id=i.priority_id AND pr.type='IssuePriority'
+"""
+
+
 def _classes(row, uid, today, settings):
     ratio = done_ratio(row, settings)
     if type(ratio) is not int or not 0 <= ratio <= 100:
@@ -99,15 +111,7 @@ def resolve_issues(db, caller, texts, language, formatting):
         raise ValueError("Ambiguous issue settings")
     settings = dict(policy)
     marks = ",".join("?" for _ in ids)
-    rows = db.execute(f"""
-        SELECT i.id, i.subject, p.name AS project, t.name AS tracker, i.tracker_id, i.status_id,
-               pr.id AS priority_id, pr.position_name, i.parent_id, i.lft, i.rgt, i.is_private,
-               i.author_id, i.assigned_to_id, i.start_date, i.due_date, s.is_closed, s.name AS status,
-               s.default_done_ratio, i.done_ratio,
-               EXISTS(SELECT 1 FROM groups_users WHERE group_id=i.assigned_to_id AND user_id=?) AS assigned_group
-        {BASE}
-        JOIN trackers t ON t.id=i.tracker_id
-        LEFT JOIN enumerations pr ON pr.id=i.priority_id AND pr.type='IssuePriority'
+    rows = db.execute(f"""{ISSUE_LINKS}
         WHERE i.id IN ({marks}) AND {visible}
     """, (uid, *ids, *args))
     return {_id(row["id"]): dict(subject=_text(row["subject"], required=True),

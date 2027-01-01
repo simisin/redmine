@@ -33,6 +33,7 @@ import python_core_content_mail as content_mail
 import python_core_forum_mail as forum_mail
 import python_core_file_mail as file_mail
 import python_core_incoming as incoming
+import python_core_reminders as reminder_mail
 import python_core_issue_mail as issue_mail
 import python_core_user_mail as user_mail
 import python_core_project_jobs as project_jobs
@@ -4514,6 +4515,99 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Old text", text + html)
         self.assertNotIn("New text", text + html)
         self.assertIn("/journals/5/diff?detail_id=", html)
+
+    def _reminders(self):
+        self._update_credentials()
+        self.db.executescript("""
+            ALTER TABLE enumerations ADD COLUMN position_name TEXT DEFAULT 'default';
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE users SET mail_notification='none';
+            UPDATE issues SET assigned_to_id=23,due_date='2026-01-08',subject='Review <draft>' WHERE id=1;
+            UPDATE issues SET assigned_to_id=22,due_date='2025-12-31',subject='Group & me' WHERE id=2;
+            UPDATE issues SET assigned_to_id=23,due_date='2026-01-01',subject='Hidden project' WHERE id=3;
+            UPDATE issues SET assigned_to_id=23,due_date='2026-01-01',subject='Closed issue' WHERE id=5;
+            INSERT INTO email_addresses VALUES(23,0,'also@example.test',11,1),(23,0,'omit@example.test',12,0);
+        """)
+        return datetime(2026, 1, 1, 18, tzinfo=UTC)
+
+    def test_reminders_apply_filters_before_group_expansion_and_escape_links(self):
+        now = self._reminders()
+        options = dict(now=now, project="cookbook", tracker=1, version=" nEXT ")
+        message, = reminder_mail.reminders(self.path, **options)
+        self.assertEqual("reader@example.test, also@example.test", str(message["To"]))
+        self.assertNotIn("X-Redmine-Project", message)
+        self.assertEqual("2 issue(s) due in the next 7 days", str(message["Subject"]))
+        text = message.get_body(("plain",)).get_content()
+        self.assertLess(text.index("#2: Group & me (1 day late)"), text.index("#1: Review <draft> (Due in 7 days)"))
+        self.assertIn("View all issues (2 open)", text)
+        body = message.get_body(("html",)).get_content()
+        self.assertIn("Review &lt;draft&gt;", body)
+        self.assertIn('href="https://redmine.example/issues/2"', body)
+        self.assertIn("op%5Bdue_date%5D=%3Ct%2B&amp;", body)
+        for ids, target in (([22], 2), ([23], 1)):
+            mail, = reminder_mail.reminders(self.path, users=ids, **options)
+            content = mail.get_body(("plain",)).get_content()
+            self.assertIn(f"#{target}:", content)
+            self.assertNotIn(f"#{3 - target}:", content)
+            self.assertIn("View all issues (2 open)", content)
+        self.assertFalse(list(reminder_mail.reminders(self.path, now=now, days=6, users=[23])))
+        self.assertFalse(list(reminder_mail.reminders(self.path, now=now, project="2")))
+        self.assertFalse(list(reminder_mail.reminders(self.path, now=now, tracker=2)))
+        for filters in (dict(project="unknown"), dict(version="unknown"), dict(tracker=567), dict(users=[])):
+            with self.assertRaises(ValueError):
+                list(reminder_mail.reminders(self.path, now=now, **filters))
+
+    def test_reminders_language_timezone_and_visibility_changes(self):
+        now = self._reminders()
+        self.db.executescript("""
+            UPDATE users SET language='ja' WHERE id=23;
+            INSERT INTO settings VALUES('plain_text_mail','1');
+            INSERT INTO user_preferences(user_id,time_zone) VALUES(23,'Tokyo');
+            UPDATE issues SET due_date='2026-01-01' WHERE id=1;
+            UPDATE issues SET due_date='2026-01-01' WHERE id=2;
+        """)
+        message, = reminder_mail.reminders(self.path, now=now, days=0)
+        self.assertFalse(message.is_multipart())
+        self.assertIn("2件", message["Subject"])
+        self.assertIn("1日 遅れ", message.get_content())
+        self.assertLess(message.get_content().index("#1:"), message.get_content().index("#2:"))
+        for sql in ("UPDATE users SET status=3 WHERE id=23",
+                    "UPDATE users SET status=1 WHERE id=23; UPDATE projects SET status=5 WHERE id=1",
+                    "UPDATE projects SET status=1 WHERE id=1; DELETE FROM enabled_modules WHERE name='issue_tracking'"):
+            self.db.executescript(sql)
+            self.assertFalse(list(reminder_mail.reminders(self.path, now=now)))
+
+    def test_reminder_command_rechecks_membership_and_stops_on_partial_delivery(self):
+        self._reminders()
+        self.db.executescript("""
+            UPDATE issues SET due_date='2000-01-01' WHERE id IN (1,2);
+            UPDATE issues SET assigned_to_id=21 WHERE id=1;
+        """)
+        with patch.object(reminder_mail, "configured_database", return_value=self.path), \
+                patch("smtplib.SMTP") as smtp, patch("sys.stdout", new_callable=io.StringIO) as output:
+            reminder_mail.main(["--dry-run", "--users", "21, 22"])
+            self.assertEqual("Eligible reminders: 2\n", output.getvalue())
+            with self.assertRaises(SystemExit):
+                reminder_mail.main(["--smtp-port", "2525", "--users", "21,"])
+            smtp.assert_not_called()
+
+            def revoke(message):
+                self.assertEqual("Test@example.test", str(message["To"]))
+                self.db.executescript("DELETE FROM groups_users WHERE user_id=23;")
+                return {}
+
+            relay = smtp.return_value
+            relay.send_message.side_effect = revoke
+            reminder_mail.main(["--smtp-port", "2525"])
+            smtp.assert_called_once_with("127.0.0.1", 2525, local_hostname="localhost", timeout=10)
+            relay.close.assert_called_once()
+            self.db.executescript("INSERT INTO groups_users VALUES(22,23);")
+            relay.send_message.side_effect = None
+            relay.send_message.return_value = {"also@example.test": (550, b"rejected")}
+            with self.assertRaisesRegex(SystemExit, "partial delivery"):
+                reminder_mail.main(["--smtp-port", "2525", "--users", "22"])
+            self.assertEqual(2, relay.send_message.call_count)
+            self.assertEqual(2, relay.close.call_count)
 
     async def test_issue_mail_threads_keep_the_original_domain_and_recipient_on_retry(self):
         oauth, _, _ = self._update_credentials()
