@@ -4,7 +4,6 @@
 import argparse
 from contextlib import closing
 from contextvars import ContextVar
-from email.utils import make_msgid
 from pathlib import Path
 import re
 import sqlite3
@@ -19,7 +18,7 @@ from python_core_issue_mail_summary import issue_body
 from python_core_locale import anonymous_locale, caller_language, language_settings
 from python_core_issues import _marks, issue_item, project_access
 from python_core_notifications import NotificationQueue, _suppress_self, render, translator
-from python_core_project_mail import mail_settings
+from python_core_project_mail import mail_settings, sender_domain, thread_id
 from python_core_users import principal_visible
 from python_core_watchers import watcher_visible
 from python_core_queue_schema import create_issue_mail
@@ -140,11 +139,15 @@ def _recipients(db, issue, actor, recipient=None, *, event=None):
 
 def enqueue(db, iid, caller):
     issue = db.execute("SELECT * FROM issues WHERE id=?", (iid,)).fetchone()
+    recipients = list(_recipients(db, issue, caller))
+    if not recipients:
+        return
+    domain = sender_domain(mail_settings(db)[0])
     db.executemany("""
         INSERT INTO python_issue_notifications(issue_id,issue_stamp,author_id,user_id,address_id,address,message_id)
         VALUES(?,?,?,?,?,?,?)
     """, [(iid, issue["updated_on"], issue["author_id"], user["id"], user["address_id"], user["address"],
-           make_msgid(domain="redmine.local")) for user in _recipients(db, issue, caller)])
+           thread_id("issue", iid, issue["created_on"], user["id"], domain)) for user in recipients])
 
 
 def _event(db, issue, actor, jid):
@@ -177,7 +180,7 @@ def _event(db, issue, actor, jid):
         old, new = changes["description"]
         mentions.update(_mentions(db, new, actor, previous=old))
     previous = changes.get("assigned_to_id", (None, None))[0]
-    return dict(id=jid, previous=int(previous) if previous else None, mentioned=mentions,
+    return dict(id=jid, created=journal["created_on"], previous=int(previous) if previous else None, mentioned=mentions,
                 private=journal["private_notes"], stamp=journal["updated_on"] or journal["created_on"], status="status_id" in changes)
 
 
@@ -193,12 +196,15 @@ def enqueue_update(db, iid, actor, jid):
     if not event:
         return
     notifications = []
+    domain = None
     for user in _recipients(db, issue, actor, event=event):
         access = project_access(db, project_id=issue["project_id"], caller=Caller(user, None))
         if visible_journal(db, access, issue, jid, mail=True):
+            if domain is None:
+                domain = sender_domain(mail_settings(db)[0])
             notifications.append((iid, issue["updated_on"], issue["author_id"], jid, event["stamp"],
                                   actor.user["id"], user["id"], user["address_id"], user["address"],
-                                  make_msgid(domain="redmine.local")))
+                                  thread_id("journal", jid, event["created"], user["id"], domain)))
     db.executemany("""
         INSERT INTO python_issue_updates(issue_id,issue_stamp,author_id,journal_id,journal_stamp,actor_id,
                                          user_id,address_id,address,message_id)
@@ -235,6 +241,18 @@ def _message(db, row):
     entry = visible_journal(db, access, issue, event["id"], mail=True) if event else None
     if event and not entry:
         return None
+    # Retain opaque IDs of notifications queued before recipient-specific threading.
+    reference = None
+    queued = row["message_id"]
+    if not re.fullmatch(r"<[0-9.]+@redmine\.local>", queued):
+        match = re.fullmatch(r"<redmine\.[^@<>]+@([A-Za-z0-9.-]+)>", queued)
+        if not match:
+            return None
+        domain = match[1]
+        reference = thread_id("issue", issue["id"], issue["created_on"], user["id"], domain)
+        expected = thread_id("journal", event["id"], event["created"], user["id"], domain) if event else reference
+        if queued != expected:
+            return None
     item = issue_item(db, issue["id"], access)
     locale = anonymous_locale(caller_language(db, user["id"], language_settings(db)), b"")
     translate = translator(db, user["id"], locale=locale)
@@ -250,7 +268,10 @@ def _message(db, row):
         url += "#change-" + str(entry["id"])
     text, html, assignee = issue_body(db, access, item, entry, event and event["private"], locale, translate,
                                       origin, url, plain_only=settings.get("plain_text_mail") == "1")
-    message = render(row, settings, project, actor["login"], url, subject, text, html)
+    sender_name = entry["user"]["name"] if entry else item["author"]["name"]
+    message = render(row, settings, project, actor["login"], url, subject, text, html, author=sender_name)
+    if reference:
+        message["References"] = reference
     message["X-Redmine-Issue-Id"] = str(issue["id"])
     message["X-Redmine-Issue-Tracker"] = item["tracker"]["name"]
     message["X-Redmine-Issue-Author"] = author["login"]

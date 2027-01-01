@@ -1401,7 +1401,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     hook.projects << project
     Rails.logger.silence do
       with_settings(:notified_events => %w[issue_added], :webhooks_enabled => '1', :plain_text_mail => '0',
-                    :protocol => 'https', :host_name => 'redmine.example') do
+                    :protocol => 'https', :host_name => 'redmine.example', :mail_from => 'Team <tracker@notify.example>') do
         clear_enqueued_jobs
         attrs = {:project_id => project.id, :subject => 'Release & review', :description => 'New issue',
                  :watcher_user_ids => [reader.id], :done_ratio => 40}
@@ -10291,7 +10291,16 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_notification_headers(messages, result)
+    expected = messages.map do |mail|
+      fields = %w[List-Id X-Mailer X-Redmine-Host X-Redmine-Site X-Auto-Response-Suppress Auto-Submitted]
+      [mail.to.first, mail.message_id, mail.references, mail[:from].display_names.first, *fields.map {|key| mail[key].to_s}]
+    end
+    assert_equal expected.sort, result.fetch('notification_headers').sort
+  end
+
   def assert_issue_mail_summaries(messages, result)
+    assert_notification_headers(messages, result)
     summaries = result.fetch('issue_summaries')
     assert_equal messages.length, summaries.length
     messages.zip(summaries).each do |message, (text, html, assignee)|
@@ -10733,6 +10742,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       before += messages.size
       expected = messages.map {|mail| [mail.to.first, mail.subject]}
       assert_equal expected.sort, result.fetch('notification_mail').sort, path
+      assert_notification_headers(messages, result) if key == :wiki_page
     end
   end
 
@@ -11287,12 +11297,19 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               elif creation or updating or wiki:
                   result["notification_mail"] = []
                   result["issue_summaries"] = []
+                  result["notification_headers"] = []
                   queues = (python_core_wiki_mail.queue,) if wiki else (python_core_issue_mail.updates, python_core_issue_mail.queue)
                   for queue in queues:
                       while claim := queue.claim(database):
                           _, email = claim
                           assert email is not None
                           result["notification_mail"].append([str(email["To"]), str(email["Subject"])])
+                          fields = ("List-Id", "X-Mailer", "X-Redmine-Host", "X-Redmine-Site",
+                                    "X-Auto-Response-Suppress", "Auto-Submitted")
+                          result["notification_headers"].append([
+                              str(email["To"]), str(email["Message-ID"]).strip("<>"),
+                              str(email["References"]).strip("<>") if email["References"] else None,
+                              email["From"].addresses[0].display_name, *(str(email[key]) for key in fields)])
                           if not wiki:
                               html_part = email.get_body(("html",))
                               result["issue_summaries"].append([email.get_body(("plain",)).get_content(),

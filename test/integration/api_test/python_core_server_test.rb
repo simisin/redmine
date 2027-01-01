@@ -359,8 +359,10 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert issue.watched_by?(reader)
     assert_equal issue.id, issue.root_id
     assert_equal 1, queued('python_issue_notifications', 'issue_id', issue.id, reader.id)
-    sent, created = native([], @headers, :method => 'CREATION_MAIL')
+    sent, created, mid, reference = native([], @headers, :method => 'CREATION_MAIL')
     assert sent
+    root = "<#{Mailer.message_id_for(issue, reader)}>"
+    assert_equal [root, root], [mid, reference]
     assert_equal "#{issue.tracker} ##{issue.id}: Server issue", Nokogiri::HTML.fragment(created).at_css('h1 a').text
     limit = IssueBoardLimit.create!(:project => project, :issue_status_id => issue.status_id, :maximum_issues => 1)
     assert_save 422, 'POST', '/issues.json', :issue => attrs
@@ -377,7 +379,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal 'Edited', issue.reload.subject
     assert_equal 1, issue.journals.count
     compare_reads([path + '?include=journals,watchers'], @headers)
-    sent, first, second, count, text, html = native([], @headers, :method => 'WORKERS')
+    sent, first, second, count, text, html, mid, reference = native([], @headers, :method => 'WORKERS')
+    assert_equal ["<#{Mailer.message_id_for(issue.journals.sole, reader)}>", root], [mid, reference]
     assert_equal [true, 'skipped', 'sent', 1], [sent, first, second, count]
     change = 'Subject changed from Server issue to Edited'
     assert_includes text.lines.map(&:strip), change
@@ -8256,14 +8259,15 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                       sent = queue.deliver_next(app.database, 1234)
                       assert relay.return_value.send_message.call_count == 1
                       mail = relay.return_value.send_message.call_args.args[0]
-                      print(json.dumps([sent, mail.get_body(("html",)).get_content()]))
+                      print(json.dumps([sent, mail.get_body(("html",)).get_content(),
+                                        mail["Message-ID"], mail["References"]]))
                       return
                   sent = updates.deliver_next(app.database, 1234)
                   assert relay.return_value.send_message.call_count == 1
                   outcomes = [deliver_next(app.database, None) for _ in range(2)]
                   mail = relay.return_value.send_message.call_args.args[0]
                   print(json.dumps([sent, *outcomes, post.call_count, mail.get_body(("plain",)).get_content(),
-                                    mail.get_body(("html",)).get_content()]))
+                                    mail.get_body(("html",)).get_content(), mail["Message-ID"], mail["References"]]))
                   return
           if method == "BROWSER":
               async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),

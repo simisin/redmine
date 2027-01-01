@@ -14,7 +14,7 @@ from python_core_attachments import author_resolver
 from python_core_auth import Caller
 from python_core_issue_mail import _mentions
 from python_core_notifications import NotificationQueue, eligible_project, recipients, render, translator
-from python_core_project_mail import mail_settings
+from python_core_project_mail import mail_settings, sender_domain, thread_id
 from python_core_wiki import SEGMENT_SAFE
 from python_core_queue_schema import create_wiki_mail
 from python_project_route import _sqlite_file
@@ -45,7 +45,7 @@ def enqueue(db, project, caller, wiki_id, page, event, previous):
 
 def _message(db, row):
     content = db.execute("""
-        SELECT c.text,c.comments,u.id,u.admin FROM wiki_contents c JOIN wiki_pages p ON p.id=c.page_id
+        SELECT c.id AS content_id,c.text,c.comments,u.id,u.admin FROM wiki_contents c JOIN wiki_pages p ON p.id=c.page_id
         JOIN wikis w ON w.id=p.wiki_id JOIN users u ON u.id=c.author_id
         WHERE w.project_id=:project_id AND w.id=:wiki_id AND p.id=:page_id AND p.title=:title
           AND c.author_id=:author_id AND c.version=:version AND c.updated_on=:stamp
@@ -76,7 +76,10 @@ def _message(db, row):
         html += f'<br/><a href="{escape(diff)}">{escape(label)}</a>'
     else:
         text += url
-    message = render(row, settings, project, login, url, f"[{project['name']}] {subject}", text, html)
+    # Multiple revisions in a second can share a Rails wire ID. Keep the unique queue key separate.
+    delivery = dict(row)
+    delivery["message_id"] = thread_id("wiki_content", content["content_id"], row["stamp"], uid, sender_domain(settings))
+    message = render(delivery, settings, project, login, url, f"[{project['name']}] {subject}", text, html, author=author)
     message["X-Redmine-Wiki-Page-Id"] = str(row["page_id"])
     return message
 

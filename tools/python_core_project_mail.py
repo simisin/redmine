@@ -51,6 +51,21 @@ def set_sender(message, settings):
     return message["From"].addresses[0]
 
 
+def sender_domain(settings):
+    domain = set_sender(EmailMessage(), settings).domain
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", domain):
+        raise ValueError("Invalid mail domain")
+    return domain
+
+
+def thread_id(model, rid, stamp, uid, domain):
+    """Use the persisted record time and recipient as in Mailer.token_for."""
+    created = datetime.fromisoformat(stamp)
+    if created.tzinfo is not None:
+        created = created.astimezone(UTC)
+    return f"<redmine.{model}-{rid}.{created:%Y%m%d%H%M%S}.{uid}@{domain}>"
+
+
 def envelope(settings, row, url, stamp, subject, login):
     message = EmailMessage()
     set_sender(message, settings)
