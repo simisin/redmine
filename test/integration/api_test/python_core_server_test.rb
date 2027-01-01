@@ -804,6 +804,57 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct issue record columns and query order match Rails' do
+    with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      other = User.find(2)
+      [user, other].each do |reviewer|
+        Member.create!(:project => project, :principal => reviewer, :roles => [Role.find(1)])
+      end
+      first = Version.create!(:project => project, :name => 'Zulu', :effective_date => Date.current)
+      last = Version.create!(:project => project, :name => 'Alpha', :effective_date => Date.current + 3)
+      fields = %w[user version enumeration progressbar].map do |kind|
+        IssueCustomField.generate!(:field_format => kind, :tracker_ids => [1], :is_filter => false)
+      end
+      phase = fields[2]
+      start = phase.enumerations.create!(:name => 'Waiting')
+      finish = phase.enumerations.create!(:name => 'Complete')
+      rows = [[user, last, finish, '100'], [other, first, start, '20'], [user, first, finish, '0']]
+      rows.each do |reviewer, version, state, progress|
+        issue = Issue.generate!(:project => project, :tracker_id => 1, :author => user)
+        values = [reviewer.id.to_s, version.id.to_s, state.id.to_s, progress]
+        issue.custom_field_values = fields.map {|f| f.id.to_s}.zip(values).to_h
+        issue.save!
+      end
+      keys = fields.map {|f| "cf_#{f.id}"}
+      path = "/projects/#{project.id}/queries"
+      form = browser_fields("#{path}/new?sort=#{keys[0]}&group_by=#{keys[2]}", path)
+      data = {'query[name]' => 'Delivery details', 'status_id' => '*', 'c[]' => keys,
+              'group_by' => keys[2], 'sort' => "#{keys[0]},#{keys[1]}:desc,#{keys[3]}"}
+      browse(path, form.merge(data), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'Delivery details')
+      assert_equal keys[2], saved.group_by
+      page = browse("#{base}?query_id=#{saved.id}")
+      assert_equal saved.issues.map {|item| "issue-#{item.id}"}, page.css('tr.ticket').pluck('id')
+      assert_equal 2, page.css('tr.issue-group').size
+      assert_includes page.css("td[data-column='#{keys[0]}']").text, other.name
+      assert_includes page.css("td[data-column='#{keys[1]}']").text, first.name
+      assert_includes page.css("td[data-column='#{keys[2]}']").text, start.name
+      assert_equal %w[0 100 20], page.css("td[data-column='#{keys[3]}'] progress").pluck('value').sort
+      keys.each do |key|
+        saved.group_by = key
+        saved.sort_criteria = [[key, 'desc'], ['id', 'asc']]
+        page = browse("#{base}?group_by=#{key}&sort=#{key}:desc,id")
+        assert_equal saved.issues.map {|item| "issue-#{item.id}"}, page.css('tr.ticket').pluck('id'), key
+        assert_equal key == keys.last ? 3 : 2, page.css('tr.issue-group').size
+      end
+    ensure
+      User.current = nil
+      saved&.destroy!
+      fields&.each(&:destroy!)
+    end
+  end
+
   test 'direct custom issue order and groups match Rails' do
     with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
       User.current = user

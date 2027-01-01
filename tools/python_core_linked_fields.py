@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""One-hop Redmine record filters for issues and spent time."""
+"""Shared Redmine record visibility for filters, columns and ordering."""
 
 import re
 
@@ -91,7 +91,8 @@ def expression(field, raw):
     return custom_expression("list" if kind in (*RECORDS, "status") else kind, raw)
 
 
-def _join(db, access, kind, project, args):
+def record_join(db, access, kind, project, args):
+    """Resolve a custom_values link against its permitted record in the owning project."""
     # Convert trusted IDs to strings. Legacy values need not be numeric.
     cast = "CHAR" if getattr(db, "engine", None) == "mysql" else "TEXT"
     if kind == "user":
@@ -107,8 +108,10 @@ def _join(db, access, kind, project, args):
                     CROSS JOIN projects target""",
                 f"target.id={project} AND owner.status IN (1,5) AND (owner.id=target.id OR {visible}) " + VERSION_SHARING,
                 "Version", "v.id")
+    if kind != "enumeration":
+        raise ValueError("Unsupported record format")
     return (f"""JOIN custom_field_enumerations e ON link.value=CAST(e.id AS {cast})
-                AND e.custom_field_id=link.custom_field_id""", "TRUE", None, None)
+                AND e.custom_field_id=link.custom_field_id""", "TRUE", None, "e.id")
 
 
 def predicate(db, access, field, value, model, owner, project, args, today):
@@ -117,7 +120,7 @@ def predicate(db, access, field, value, model, owner, project, args, today):
     if not 1 <= len(values) <= 100:
         raise ValueError("Invalid record filter")
     args.append(field["id"])
-    joins, scope, target, identifier = _join(db, access, kind, project, args)
+    joins, scope, target, identifier = record_join(db, access, kind, project, args)
     prefix = "NOT " if op == "!" else ""
     attribute = field.get("attribute")
     if attribute == "due_date":

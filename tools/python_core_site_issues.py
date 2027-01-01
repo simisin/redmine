@@ -7,7 +7,7 @@ from html import escape
 from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
 from python_core_issue_columns import (
-    BLOCK_COLUMNS, DEFAULT, LABELS, PRIVATE_COLUMN, RELATED_DEFAULT, TIME_COLUMNS, _preferences,
+    BLOCK_COLUMNS, CUSTOM_COLUMN_SQL, DEFAULT, LABELS, PRIVATE_COLUMN, RELATED_DEFAULT, TIME_COLUMNS, _preferences,
 )
 from python_core_issue_list import _select
 from python_core_membership_writes import bounded_rows
@@ -70,10 +70,9 @@ def choices(db, current):
         queries[str(_id(qid))] = _text(name, required=True)
     columns = LABELS | TIME_COLUMNS | PRIVATE_COLUMN
     totals = {k: columns[k] for k in ("estimated_hours", "estimated_remaining_hours", "spent_hours")}
-    for fid, name, fmt in bounded_rows(db, """
+    for fid, name, fmt in bounded_rows(db, f"""
         SELECT id,name,field_format FROM custom_fields WHERE type='IssueCustomField' AND visible=TRUE
-        AND is_for_all=TRUE AND (field_format IN ('string','list','int','float','date','bool')
-            OR (field_format='attachment' AND multiple=FALSE)) ORDER BY position,id""", (), MAX_ROWS - len(columns)):
+        AND is_for_all=TRUE AND {CUSTOM_COLUMN_SQL} ORDER BY position,id""", (), MAX_ROWS - len(columns)):
         key = f"cf_{_id(fid)}"
         columns[key] = _text(name, required=True)
         if fmt in ("int", "float"):

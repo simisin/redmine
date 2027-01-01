@@ -3,6 +3,7 @@
 
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from html import escape
 
 from python_catalog import MAX_VALUES, _boolean, custom_field
@@ -15,6 +16,7 @@ from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import (
     BASE, LINKS, LIST_COLUMNS, _hours, _issue_settings, _marks, descendant_estimates, done_ratio, spent_by_issue,
 )
+from python_core_linked_fields import RECORDS, record_join
 from python_core_projects import InvalidProjectQuery, timestamp
 from python_core_ranges import QueryDates
 from python_core_text import journal_scope
@@ -108,12 +110,15 @@ def _assignments(db, sql, ids):
     return result
 
 
+CUSTOM_COLUMN_SQL = """(field_format IN ('string','list','int','float','date','bool','user','version','enumeration')
+    OR (field_format IN ('attachment','progressbar') AND multiple=FALSE))"""
+
+
 def _custom_columns(db, access, pairs):
     # Read each association once. Joining all three multiplies the result by every role and project.
-    fields = _rows(db, """
+    fields = _rows(db, f"""
         SELECT id,name,visible,is_for_all,multiple,field_format FROM custom_fields
-        WHERE type='IssueCustomField' AND (field_format IN ('string','list','int','float','date','bool')
-          OR (field_format='attachment' AND multiple=FALSE))
+        WHERE type='IssueCustomField' AND {CUSTOM_COLUMN_SQL}
         ORDER BY position,id
     """, ())
     if not fields or not pairs:
@@ -211,6 +216,37 @@ def _parents(db, access, rows, extras):
             extra["parent.subject"] = _text(subject, required=True)
 
 
+@dataclass(frozen=True)
+class RecordLabels:
+    ids: tuple[int, ...]
+    text: str
+
+
+@dataclass(frozen=True)
+class Progress:
+    percent: int
+
+
+def _record_labels(db, access, links, resolve, extras):
+    """Read only the permitted links from the current page, in stored value order."""
+    for kind, requested in links.items():
+        args = list(requested)
+        joins, scope, _, identifier = record_join(db, access, kind, "i.project_id", args)
+        label = {"user": "NULL", "version": "v.name", "enumeration": "e.name"}[kind]
+        rows = _rows(db, f"""
+            SELECT link.id,{identifier},{label} FROM custom_values link
+            JOIN issues i ON i.id=link.customized_id {joins}
+            WHERE link.id IN ({_marks(requested)}) AND ({scope}) ORDER BY link.id
+        """, tuple(args), MAX_VALUES)
+        users = resolve({_id(row[1]) for row in rows}) if kind == "user" else {}
+        values = defaultdict(list)
+        for vid, key, title in rows:
+            text = users[key]["name"] if kind == "user" else _text(title, required=True)
+            values[requested[vid]].append((_id(key), text))
+        for (iid, name), records in values.items():
+            extras[iid][name] = RecordLabels(tuple(key for key, _ in records), ", ".join(text for _, text in records))
+
+
 def _extras(db, access, rows, selected, resolve, custom):
     users = {_id(r[key + "_id"]) for r in rows for key in ("assigned_to", "author")
              if key in selected and r[key + "_id"]}
@@ -246,22 +282,32 @@ def _extras(db, access, rows, selected, resolve, custom):
     if ids:
         pairs = {r["id"]: (r["project_id"], r["tracker_id"]) for r in rows}
         values = defaultdict(list)
-        for iid, fid, value in _rows(db, f"""
-            SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Issue'
+        links = defaultdict(dict)
+        for vid, iid, fid, value in _rows(db, f"""
+            SELECT id,customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Issue'
             AND customized_id IN ({_marks(extras)}) AND custom_field_id IN ({_marks(ids)}) ORDER BY id
         """, (*extras, *ids), MAX_VALUES):
             name = ids[fid]
             if pairs[iid] in custom[name][1]:
                 values[iid, name].append(_text(value))
+                kind = custom[name][0]["field_format"]
+                if kind in RECORDS and value:
+                    links[kind][_id(vid)] = (iid, name)
         requested = {}
         for (iid, name), entries in values.items():
             field = custom[name][0]
             value = custom_field(field, entries)["value"]
-            if field["field_format"] == "attachment":
+            kind = field["field_format"]
+            if kind in RECORDS:
+                continue
+            if kind == "progressbar" and value:
+                extras[iid][name] = Progress(max(0, min(100, int(value))))
+            elif kind == "attachment":
                 if value:
                     requested[iid, field["id"]] = value
             else:
                 extras[iid][name] = ", ".join(value) if isinstance(value, list) else value
+        _record_labels(db, access, links, resolve, extras)
         for (iid, fid), file in file_values(db, requested).items():
             extras[iid][ids[fid]] = [file]
     return people, extras
@@ -317,6 +363,10 @@ def value_for(name, row, settings, people, extra):
         return str(ratio)
     if name.startswith("cf_") or name == "attachments":
         value = extra.get(name)
+        if isinstance(value, RecordLabels):
+            return value.text
+        if isinstance(value, Progress):
+            return str(value.percent)
         return "\n".join(file.name for file in value) if isinstance(value, list) else value
     return _text(row[name + "_name"], required=name == "status")
 
@@ -352,7 +402,7 @@ def _cell(name, row, settings, people, extra, thumbnails, *, links=True, time_li
         return "Unassigned"
     if name in ("created_on", "updated_on", "closed_on") and value:
         return f'<time datetime="{value}">{value[:10]}</time>'
-    if name == "done_ratio":
+    if name == "done_ratio" or isinstance(extra.get(name), Progress):
         return f'<span><progress aria-label="Progress" value="{value}" max="100"></progress> {value}%</span>'
     return text
 
@@ -412,6 +462,10 @@ def _group_value(group, row, settings, people, extra, access, dates, custom):
         if not label or not label.strip():
             return None, None
         kind = custom[group][0]["field_format"]
+        if kind in RECORDS:
+            return extra[group].ids, label
+        if kind == "progressbar":
+            return label, f"{label}%"
         if kind == "int":
             label = str(int(label))
         elif kind == "bool":

@@ -23394,6 +23394,111 @@ Last & final' WHERE id=1;
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
 
+    def _record_column_fields(self):
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(1,2);
+            UPDATE issues SET status_id=2 WHERE id=5;
+            INSERT INTO custom_fields(id,type,position,name,visible,is_for_all,multiple,field_format) VALUES
+                (171,'IssueCustomField',1,'Reviewer',0,1,0,'user'),
+                (172,'IssueCustomField',2,'Delivery',1,1,0,'version'),
+                (173,'IssueCustomField',3,'Phase & step',1,1,0,'enumeration'),
+                (174,'IssueCustomField',4,'Completion',1,1,0,'progressbar'),
+                (175,'IssueCustomField',5,'Panel',1,1,1,'user');
+            INSERT INTO custom_fields_roles VALUES(171,9);
+            INSERT INTO custom_fields_trackers VALUES
+                (171,1),(171,2),(172,1),(172,2),(173,1),(173,2),(174,1),(174,2),(175,1),(175,2);
+            INSERT INTO custom_field_enumerations VALUES
+                (91,173,2,0,'Archived'),(92,173,1,1,'Zulu <A>'),(93,999,1,1,'Other field');
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'21'),('Issue',5,171,'23'),('Issue',1,172,'9'),('Issue',5,172,'15'),
+                ('Issue',1,173,'91'),('Issue',5,173,'92'),('Issue',1,174,'100'),('Issue',5,174,'20'),
+                ('Issue',1,175,'23'),('Issue',1,175,'21');
+            UPDATE versions SET name='Later',effective_date='2025-01-01' WHERE id=9;
+            UPDATE versions SET name='Soon',effective_date='2024-01-01' WHERE id=15;
+        """)
+
+    async def test_issue_record_columns_order_groups_exports_and_navigation(self):
+        password, _ = self._browser_query_login()
+        self._record_column_fields()
+        self.db.executescript("INSERT INTO settings VALUES('feeds_limit','1');")
+        base = "/projects/1/issues"
+        columns = "?status_id=*&c[]=cf_171&c[]=cf_172&c[]=cf_173&c[]=cf_174&c[]=cf_175"
+        async with self._browser_queries(browser_dashboard_mode="edit") as client:
+            await self._sign_in(client, password)
+            for key, label in (("cf_171", "Reviewer · Other User"), ("cf_172", "Delivery · Soon"),
+                               ("cf_173", "Phase &amp; step · Zulu &lt;A&gt;"), ("cf_174", "Completion · 20%")):
+                result = await client.get(base + columns + "&sort=" + key + "&group_by=" + key)
+                self.assertEqual(200, result.status_code, key)
+                self.assertLess(result.text.index('id="issue-5"'), result.text.index('id="issue-1"'))
+                self.assertIn(label, result.text)
+                self.assertIn("Other User, Test User", result.text)
+                self.assertIn('value="100" max="100"></progress> 100%', result.text)
+                self.assertIn("Archived", result.text)
+                self.assertNotIn('value="cf_175:desc"', result.text)
+            mixed = "&sort=cf_171,cf_173,cf_174&group_by=cf_172"
+            page = await client.get(base + columns + mixed + "&limit=1")
+            self.assertIn('id="issue-5"', page.text)
+            self.assertNotIn('id="issue-1"', page.text)
+            self.assertIn('rel="next" title="#1"', (await client.get("/issues/5")).text)
+            second = await client.get(base + columns + mixed + "&limit=1&page=2")
+            self.assertIn("Delivery · Later", second.text)
+            csv = await client.get(base + ".csv" + columns + mixed)
+            self.assertIn('5,Other User,Soon,Zulu <A>,20,', csv.text)
+            self.assertIn('1,Test User,Later,Archived,100,"Other User, Test User"', csv.text)
+            self.assertIn("Visible child", (await client.get(base + ".atom?sort=cf_173")).text)
+            gantt = await client.get(base + "/gantt" + columns + "&draw_selected_columns=1")
+            self.assertIn('data-column="cf_173">Archived', gantt.text)
+            self.assertIn('data-column="cf_171">Test User', gantt.text)
+            for invalid in ("sort=cf_175", "group_by=cf_175"):
+                self.assertEqual(400, (await client.get(base + "?" + invalid)).status_code)
+            self.db.executescript("UPDATE users SET firstname='Test' WHERE id=23;")
+            equal = await client.get(base + "?group_by=cf_171&c[]=subject")
+            self.assertEqual(2, equal.text.count("Reviewer · Test User"))
+            self.assertNotIn('data-column="cf_171"', equal.text)
+
+    async def test_issue_record_columns_target_visibility_and_revocation(self):
+        oauth, key = self._my_page_credentials()
+        self._record_column_fields()
+        self.db.executescript("""
+            INSERT INTO users(id,type,status,admin,firstname,lastname,login) VALUES
+                (81,'User',1,0,'Secret','Reviewer','r81');
+            UPDATE roles SET users_visibility='members_of_visible_projects';
+            UPDATE oauth_access_tokens SET scopes='view_issues';
+            UPDATE custom_values SET value='81' WHERE custom_field_id IN (171,175) AND value='23';
+            UPDATE custom_values SET value='93' WHERE custom_field_id=173 AND customized_id=5;
+            UPDATE custom_values SET value='10' WHERE custom_field_id=172 AND customized_id=5;
+            UPDATE versions SET name='External release' WHERE id=10;
+        """)
+        base = "/projects/1/issues"
+        query = "?status_id=*&c[]=cf_171&c[]=cf_172&c[]=cf_173&c[]=cf_175&sort=cf_171,cf_172,cf_173"
+        async with self._my_page_client() as client:
+            page = await client.get(base + query, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            csv = await client.get(base + ".csv" + query, headers=oauth)
+            self.assertEqual(200, csv.status_code)
+            for name in ("Secret Reviewer", "Other field", "External release"):
+                self.assertNotIn(name, page.text)
+                self.assertNotIn(name, csv.text)
+            self.assertIn("External release", (await client.get(base + query, headers=key)).text)
+            self.assertIn('data-column="cf_175" data-label="Panel">Test User</td>', page.text)
+            api = await client.get(base + ".json?status_id=*&sort=cf_171,id", headers=oauth)
+            self.assertEqual([5, 1], [issue["id"] for issue in api.json()["issues"]])
+            self.db.executescript("""
+                UPDATE users SET firstname='ZZZ' WHERE id=81;
+                UPDATE versions SET sharing='none' WHERE id=10;
+                UPDATE custom_values SET value='92invalid' WHERE custom_field_id=173 AND customized_id=5;
+            """)
+            masked = await client.get(base + query, headers=key)
+            self.assertLess(masked.text.index('id="issue-5"'), masked.text.index('id="issue-1"'))
+            for name in ("ZZZ Reviewer", "External release", "Zulu &lt;A&gt;", "92invalid"):
+                self.assertNotIn(name, masked.text)
+            self.db.executescript("INSERT INTO members VALUES(81,81,1);")
+            self.assertIn("ZZZ Reviewer", (await client.get(base + query, headers=key)).text)
+            self.db.executescript("UPDATE users SET status=3 WHERE id=81;")
+            self.assertNotIn("ZZZ Reviewer", (await client.get(base + query, headers=key)).text)
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=171;")
+            self.assertEqual(400, (await client.get(base + query, headers=key)).status_code)
+
     async def test_issue_custom_order_groups_navigation_exports_and_dashboard(self):
         password, _ = self._browser_query_login()
         self.db.executescript("""
