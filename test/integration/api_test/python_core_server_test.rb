@@ -804,6 +804,37 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser history columns agree with Rails issue queries' do
+    with_issue_browser('QUERY_MODE' => 'edit') do |user, project, base|
+      User.current = user
+      issue = Issue.generate!(:project => project, :tracker_id => 1, :description => 'History overview')
+      issue.add_watcher(user)
+      Journal.create!(:journalized => issue, :user => User.find(2), :notes => 'Internal note', :private_notes => true)
+      change = Journal.new(:journalized => issue, :user => user, :notes => '')
+      change.details.build(:property => 'attr', :prop_key => 'subject', :old_value => 'Old', :value => issue.subject)
+      change.save!
+      path = "/projects/#{project.id}/queries"
+      fields = browser_fields("#{path}/new?f[]=", path)
+      columns = %w[watcher_users description last_updated_by last_notes]
+      browse(path, fields.merge('query[name]' => 'Issue history', 'c[]' => columns), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'Issue history')
+      assert_equal columns.map(&:to_sym), saved.column_names
+      assert_equal [:description, :last_notes], saved.block_columns.map(&:name)
+      current = saved.issues.detect {|row| row.id == issue.id}
+      assert_equal 'Internal note', current.last_notes
+      assert_equal user, current.last_updated_by
+      page = browse("#{base}?query_id=#{saved.id}")
+      row = page.at_css("#issue-#{issue.id}")
+      assert_equal current.watcher_users.map(&:name), row.css("td[data-column='watcher_users'] li").map(&:text)
+      assert_equal current.last_updated_by.name, row.at_css("td[data-column='last_updated_by']").text
+      assert_equal current.description, page.at_css("#issue-#{issue.id}-description .wiki").text.strip
+      assert_equal current.last_notes, page.at_css("#issue-#{issue.id}-last_notes .wiki").text.strip
+    ensure
+      User.current = nil
+      saved&.destroy!
+    end
+  end
+
   test 'direct browser issue relations and totals round trip through Rails' do
     with_issue_browser('QUERY_MODE' => 'edit', 'RELATION_MODE' => 'read') do |user, project, base|
       User.current = user
