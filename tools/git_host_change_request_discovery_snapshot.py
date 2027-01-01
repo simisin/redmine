@@ -154,7 +154,7 @@ def _checked_receipt(
 
 def _bounded_discover(
     binding: readback.Binding, state: str, pages: list[dict[str, object]], remaining: Callable[[], float],
-    *, page_count: int = 1, token_capture: list[str] | None = None,
+    *, confirm_binding: Callable[[], None], page_count: int = 1, token_capture: list[str] | None = None,
 ) -> dict[str, object]:
     def bridge_binding(connection_id: int) -> dict[str, object]:
         return discover._bridge("binding", str(connection_id), timeout=min(60, remaining()))
@@ -164,9 +164,11 @@ def _bounded_discover(
         return discover._bridge("observed", str(connection_id), encoded, timeout=min(60, remaining()))
 
     def fetch_list(host: str, path: str, headers: dict[str, str]) -> object:
+        confirm_binding()
         return readback.fetch_json_value(host, path, headers, timeout=min(20, remaining()))
 
     def fetch_detail(host: str, path: str, headers: dict[str, str]) -> dict[str, object]:
+        confirm_binding()
         return readback.fetch_json(host, path, headers, timeout=min(20, remaining()))
 
     audit_options: dict[str, object] = {}
@@ -222,7 +224,8 @@ def _discovery_snapshot_two(
 
         captured: list[dict[str, object]] = []
         tokens: list[str] = []
-        result = _bounded_discover(binding, "open", captured, remaining, page_count=2, token_capture=tokens)
+        result = _bounded_discover(binding, "open", captured, remaining, confirm_binding=confirm_binding,
+                                   page_count=2, token_capture=tokens)
         remaining()
         if len(captured) != 2 or len(tokens) != 1 or not isinstance(result, dict):
             raise readback.ReadbackError("discovery_failed")
@@ -276,6 +279,7 @@ def _discovery_snapshot_two(
             raise readback.ReadbackError("discovery_failed")
         snapshot._require_time(result.get("checked_at"))
 
+        confirm_binding()
         rechecked = readback.fetch_json_value(first_host, first_path, first_headers,
                                               timeout=min(20, remaining()))
         if discover._list_numbers(binding.provider, rechecked) != listed_pages[0]:
@@ -363,7 +367,8 @@ def discovery_snapshot(
     pages: list[dict[str, object]] = []
     try:
         result = (
-            _bounded_discover(binding, state, pages, remaining) if discover_page is None
+            _bounded_discover(binding, state, pages, remaining, confirm_binding=confirm_binding)
+            if discover_page is None
             else discover_page(binding, pages=1, state=state, capture_pages=pages)
         )
     except (readback.ReadbackError, TimeoutError) as exc:

@@ -6030,6 +6030,55 @@ atomicity on all three databases, duplicate/replay refusal, and the 23-GET
 ceiling. Never present these rows as a complete provider inventory or a signed
 event replacement.
 
+### Schedule PR and MR discovery and state comparison
+
+Use the existing [change request broker](#standalone-change-request-workers)
+and read-only fetch account to check GitHub, GitLab, Bitbucket Cloud or Azure
+DevOps for missed events and changed states. Each pass saves a discovery
+run and compares every selected request with the signed journal, including
+requests with no recorded event. The command runs once and exits.
+
+```sh
+run_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+printf '%s\n' "$run_id"
+python3 -I -S -B tools/git_host_change_request_discovery_sync.py \
+  --config /private/redmine-git-readback/binding.json --connection-id 41 \
+  --state open --run-id "$run_id" --fetch --persist
+```
+
+This operator command is separate from the [policy-controlled coordinator](GIT_HOST_CHANGE_REQUEST_RECONCILE_ONCE_PLAN.md).
+Its requests fall outside that coordinator's rolling 24-hour budget. Keep the
+coordinator in place where its policy is required. Before enabling a local
+timer for this command, allocate a separate provider quota and enforce the
+interval in the scheduler. Use a single application root and fetch account.
+The command shares the connection lock with manual snapshots. Keep the run ID
+and JSON output in a private job log. Use a new ID for each scheduled pass.
+Stagger connections and the separate `open`, `merged` and `closed` checks.
+Monitor the existing 100,000-row limits on runs, items and observations.
+
+The default checks the first provider page and makes at most 21 GETs.
+GitHub shares a list for both terminal filters, so check `listed` and `count`
+separately. The optional `--pages 2` mode requires an open list with a valid
+second page. It makes at most 43 GETs including the first-page recheck.
+Each selected request gets a fresh detail read when its observation is saved.
+Its state may have changed since discovery. The overall time budget is 540
+seconds, with existing discovery and individual observation limits still in
+effect. A failed request stops the pass without automatic retries.
+
+A successful result includes per-request states and comparison counts.
+Investigate `different`, `indeterminate` and `missing_from_journal` using the
+saved run IDs. The results are historical. They cannot establish complete
+coverage, replace signed events, change issue status or write to a host.
+
+On exit code 2, earlier writes may already have committed. Repeat the same
+command with the original ID, binding, state and page count. Each observation
+has a stable ID derived from its binding, discovery ID and request number.
+Committed observations replay without a token or provider request. A new
+observation requires a discovery no more than ten minutes old. If the run
+has expired, start a fresh pass and retain any partial evidence. Stop the
+timer to disable synchronization. Existing discovery and observation records
+remain readable through the individual commands.
+
 ### Provider state for one discovered request
 
 The local operator can select one number from a persisted discovery run no
