@@ -90,11 +90,11 @@ def _number(value):
     return number
 
 
-def _rounded(value):
+def _rounded(value, delimiter=""):
     # Rails rounds aggregate hours and floating custom fields to two places.
     with localcontext() as context:
         context.rounding = ROUND_HALF_UP
-        return format(_number(value), ".2f")
+        return format(_number(value), delimiter + ".2f")
 
 
 def _custom(db, selected, custom, where, args):
@@ -113,8 +113,15 @@ def _custom(db, selected, custom, where, args):
         key = ids[fid]
         if (pid, tracker) in custom[key][1]:
             sums[key] += _number(total)
-    return {k: str(int(sums[k])) if custom[k][0]["field_format"] == "int" else _rounded(sums[k]).rstrip("0").rstrip(".")
-            for k in ids.values()}
+    totals = {}
+    for key in ids.values():
+        field, _ = custom[key]
+        delimiter = "," if (field["options"] or {}).get("thousands_delimiter") == "1" else ""
+        if field["field_format"] == "int":
+            totals[key] = format(int(sums[key]), delimiter)
+        else:
+            totals[key] = _rounded(sums[key], delimiter)
+    return totals
 
 
 def summary(db, access, selected, custom, where, args):
