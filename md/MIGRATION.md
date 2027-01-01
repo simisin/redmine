@@ -1241,7 +1241,8 @@ To/Cc watchers, standard defaults, selected keyword overrides, local
 version names, simple custom field values and notification suppression.
 It rejects automatic mail, ambiguous senders and unsupported Redmine
 reply targets. Preserve native issue notification rows for reply routing.
-Unmatched native references are rejected. Mail without reply headers can
+References absent from both the queues and the optional archive are rejected.
+Mail without reply headers can
 use subject-based routing, which cannot restore journal privacy. Ensure
 the relay preserves reply headers and rejects stripped private replies.
 MIME parsing and configured expressions run in a bounded
@@ -1251,6 +1252,33 @@ Keep Rails for plugin behavior, direct mailbox polling, anonymous senders,
 account creation, permission bypass, shared version lookup, complex custom
 fields and nested messages. Check language, markup and expression behavior
 against representative messages before switching a relay.
+
+### Replies to archived Rails issue mail
+
+To accept replies to pre-migration Rails issue notifications, set
+`REDMINE_PYTHON_INCOMING_RAILS_ARCHIVE` to an absolute path to a dedicated,
+private directory of original outgoing `.eml` files. Use only trusted copies
+of Redmine 7.0.4 issue creation and journal messages from the sending system.
+Keep this directory separate from incoming mail, uploads and web content.
+An administrator must verify the source of these files. A Message-ID alone
+does not prove delivery. Keep sender verification at the relay enabled.
+
+Use a service-owned directory (0700) and regular files (0600), without
+links. At startup the service reads headers only and keeps the index in
+memory. Supply at most 100,000 files, 64 KiB per header block and 64 MiB of
+headers overall. An empty archive, invalid header or conflicting copies of
+one message prevent startup. Restart after replacing or removing the archive.
+Unset the variable and restart to return to queue-only matching for native IDs.
+
+The service checks the original recipient ID and address membership, sender,
+site, project, issue, UTC creation times and thread references in the current
+database. An alias of the same active user can reply. Current permissions
+still apply. Private journal replies must remain private. Public journals
+with evidence of editing are rejected because their original visibility is
+uncertain. Missing targets and conflicting parents cannot redirect replies
+through the subject. Use the Rails handler for unsupported history, including
+renamed sites, changed sender addresses and missing original mail. Verify
+public and private examples against a disposable database before switching.
 
 ## Direct browser projects
 
@@ -3581,7 +3609,7 @@ An ordinary issue edit records uploads in request order and removals by creation
 
 Check the delivered `Message-ID` and `References` headers against Rails. New creation notices use the issue ID, creation time in UTC, recipient user ID and sender domain. Updates use the journal ID and its creation time, and reference the issue. The queued domain stays fixed on retry even if the configured From address changes. Different notification addresses of one user share a thread ID. Existing opaque IDs remain deliverable without adding a new reference.
 
-Keep both issue queues for [incoming replies](#private-incoming-mail). The worker requires a matching recipient and one unambiguous target for the 14-digit timestamp and numeric recipient format. This includes replies to Rails messages in that format. Keep the Rails handler for historical mail without matching queue records. Check private journal replies with the original headers intact before switching relays.
+Keep both issue queues for [incoming replies](#private-incoming-mail). The worker requires a matching recipient and one unambiguous target for the 14-digit timestamp and numeric recipient format. This includes replies to Rails messages in that format. For earlier Rails deliveries without queue records, configure the [trusted mail archive](#replies-to-archived-rails-issue-mail) or retain the Rails handler. Check private journal replies with the original headers intact before switching relays.
 
 The worker formats the visible journal for each recipient when claiming the notification. Check the localized changes in both the plain text and HTML parts. Compare status names, dates, grouped list additions and removals, private notes and file changes with Rails. In HTML, an added file links to its attachment page only while it belongs to this issue. Removed files keep their historical names without links. Description and long text field changes use a summary and a link to the authorized journal diff. File fields use only a change summary in the journal. The issue summary below the journal can still show current visible values.
 
