@@ -5724,8 +5724,12 @@ On a server database, the browser reader also needs SELECT on
 and `git_host_change_request_discovered_state_observations`.
 
 The list shows 20 runs per page for the current repository binding, ordered by
-descending database ID. Select a run
-to review its provider filter, bounded page count and requests in provider order.
+descending database ID. Choose **Open**, **Closed** or **Merged** under
+**Requested state** to see runs that used that provider filter, including runs
+with no results. The filter describes the original discovery query. A request
+may have changed state since then. **Older runs** keeps the filter and **All**
+clears it. Select a run to review its provider filter, bounded page count and
+requests in provider order.
 The display number identifies a local run. The page shows whether an event
 existed at discovery and separately compares states saved by the
 [discovery sync command](#schedule-pr-and-mr-discovery-and-state-comparison).

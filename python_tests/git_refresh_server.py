@@ -16,6 +16,7 @@ from tools import git_host_change_request_discovery_snapshot as discovery
 from tools import git_host_change_request_readback as readback
 from tools import git_host_change_request_snapshot as pages
 from tools import git_host_rails_broker as broker
+from tools.git_host_discovery_keys import observation_key
 
 
 def exercise(cid, project, provider, instance, external, retry):
@@ -75,12 +76,13 @@ def exercise(cid, project, provider, instance, external, retry):
             result["complete"] = [call("refresh", "complete", cid, rid, run)["status"] for _ in range(2)]
             result["next"] = call("refresh", "next", cid)
 
-            source, observation = str(uuid.uuid4()), str(uuid.uuid4())
+            source = str(uuid.uuid4())
             meta, binding = discovery._metadata_args(b), discovery.binding_sha256(b)
             digest = discovery.result_sha256(b, source, "open", 2, checked, [(0, 7, True), (1, 8, False)])
             result["discovery"] = call("discovery_snapshot", "persist", cid, source, *meta, "open", 2,
                                        checked, binding, "0:7:1,1:8:0", digest)["receipt"]
             result["saved"] = call("discovery_snapshot", "lookup", cid, source, *meta, "open", binding)["receipt"]
+            observation = observation_key(binding, source, 8)
             digest = states.provider_input_sha256(b, source, observation, 8, "open", checked)
             keys = (cid, source, observation, 8, *meta, binding)
             result["state"] = call("discovered_state", "persist", *keys, "open", checked, digest)["receipt"]

@@ -3560,6 +3560,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
         assert_equal connection.change_request_events.sole.event_at, page.snapshots.sole.journal_event_at
         state = GitHostChangeRequestDiscoveredStateObservation.find_by!(:git_host_connection_id => connection.id)
         assert_equal result.dig('state', 'result_sha256'), state.result_sha256
+        assert_discovery_history(state.discovery_run_id)
         assert_equal 204, gateway(['DELETE', @git_target]).sole.first
         assert_not GitHostChangeRequestProviderSnapshotRun.exists?(page.id)
         assert_not GitHostChangeRequestDiscoveredStateObservation.exists?(state.id)
@@ -7752,6 +7753,26 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     )
   end
 
+  def assert_discovery_history(run_id)
+    path = "#{@git_target}/change_requests/discovery_runs"
+    @browser_modes = {'PROJECT_MODE' => 'read', 'GIT_HOST_MODE' => 'read'}
+    with_settings(:rest_api_enabled => '0') do
+      with_browser_user do |user, password|
+        user.update_column(:admin, true)
+        browser_login(user, password)
+        browse("#{path}/open", :status => 404)
+        @git_evidence = true
+        assert browse("#{path}/open").at_css("a[href='#{path}/#{run_id}']")
+        assert_includes browse("#{path}/merged").text, 'No discovery runs match this filter'
+        items = browse("#{path}/#{run_id}").css('ol.history li')
+        assert_equal ['Request #7', 'Request #8'], items.css('h2').map(&:text)
+        assert_equal ['Not compared', 'No event'], items.css('.outcome').map(&:text)
+      end
+    end
+  ensure
+    @browser_modes = @git_evidence = nil
+  end
+
   def with_git_gateway(provider)
     skip 'Requires a dedicated writer' unless ENV['REDMINE_SERVER_TEST_WRITER']
 
@@ -8024,8 +8045,8 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
       if @git_browser
         settings['REDMINE_GIT_HOST_SECRET_KEY_FILE'] = File.join(@git_browser, 'key')
         settings['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] = File.join(@git_browser, 'locks')
-        settings['REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE'] = '1'
       end
+      settings['REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE'] = '1' if @git_browser || @git_evidence
       @browser_modes&.each {|key, value| settings["REDMINE_PYTHON_CORE_BROWSER_#{key}"] = value}
     end
     writing = !@issue_forms && !@selection_modes && !%w[GET HEAD BROWSER].include?(method) &&

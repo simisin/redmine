@@ -22,7 +22,9 @@ HISTORY_STYLE = STYLE + """
 .outcome{display:inline-block;background:#eef2f6;color:#3c5164;padding:.15rem .65rem;border-radius:1rem;
 font-weight:600;font-size:.9rem}.same{background:#e0f4ed;color:#10543e}
 .different,.missing_from_journal{background:#fff0d8;color:#803808}
-.history a:focus-visible{outline:3px solid #155e9c;outline-offset:3px}
+.filters{align-items:center;gap:.35rem .65rem}.filters a{padding:.35rem .6rem;border-radius:.4rem}
+.filters a[aria-current]{background:#164977;color:#fff;text-decoration:none;font-weight:600}
+.filters a:focus-visible,.history a:focus-visible{outline:3px solid #155e9c;outline-offset:3px}
 """
 
 
@@ -36,9 +38,20 @@ def _scope(run):
             f'{run["count"]} selected')
 
 
+def _filtered(base, state):
+    return f"{base}/{state}" if state else base
+
+
 def _list(parts, base, data):
+    parts.append('<nav class="filters" aria-label="Discovery filter"><strong>Requested state</strong>')
+    for state in (None, "open", "closed", "merged"):
+        current = ' aria-current="page"' if state == data["state"] else ""
+        label = state.capitalize() if state else "All"
+        parts.append(f'<a href="{_filtered(base, state)}"{current}>{label}</a>')
+    parts.append("</nav>")
     if not data["runs"]:
-        parts.append("<p>No discovery runs recorded.</p>")
+        parts.append("<p>No discovery runs match this filter.</p>" if data["state"] else
+                     "<p>No discovery runs recorded.</p>")
         return
     parts.append('<ol class="history">')
     for run in data["runs"]:
@@ -46,7 +59,8 @@ def _list(parts, base, data):
                      f'{_time(run["checked"])}</div><p>{_scope(run)}</p></li>')
     parts.append("</ol>")
     if data["older"]:
-        parts.append(f'<a href="{base}/before/{data["older"]}">Older runs</a>')
+        path = _filtered(base, data["state"])
+        parts.append(f'<a href="{path}/before/{data["older"]}">Older runs</a>')
 
 
 def _detail(parts, data):
@@ -86,7 +100,7 @@ def render(project, cid, data, *, older=False):
              f'<nav aria-label="Project navigation"><a href="/projects/{project}">{escape(project)}</a>'
              f'<a href="{events}">Change requests</a>']
     if "run" in data or older:
-        parts.append(f'<a href="{base}">Latest runs</a>')
+        parts.append(f'<a href="{_filtered(base, data.get("state"))}">Latest runs</a>')
     parts.append(f'</nav><h1>{title}</h1><strong>{PROVIDERS[data["provider"]]} · Connection #{cid}</strong>'
                  '<p>Historical results cover only the pages checked. Provider and journal states may have changed.</p>')
     if "run" in data:

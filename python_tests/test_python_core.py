@@ -7825,7 +7825,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.git_history = self.git_events + "/discovery_runs"
         return password
 
-    def _git_discover(self, provider="github", *, empty=False, changed=False):
+    def _git_discover(self, provider="github", *, empty=False, changed=False, state="open"):
         from dataclasses import replace
         from uuid import uuid4
         from python_core_git_worker import dispatch
@@ -7850,7 +7850,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         with (patch.object(readback.broker, "call", side_effect=call),
               patch.object(readback, "_safe_owned_file", return_value=b"offline-value"),
               patch.object(readback, "fetch_json_value", side_effect=[listing, payload, latest])):
-            return sync.reconcile(b, "open", str(uuid4()), binding_recheck=lambda: b)
+            return sync.reconcile(b, state, str(uuid4()), binding_recheck=lambda: b)
 
     async def test_browser_git_host_discovery_from_worker_without_webhooks(self):
         password = self._git_discovery_login()
@@ -7887,6 +7887,42 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE roles SET permissions='---\n- :view_changesets\n' WHERE id=9;")
             self.assertEqual(403, (await client.get(url)).status_code)
 
+    async def test_browser_git_host_discovery_filters_before_pagination(self):
+        password = self._git_discovery_login()
+        self._git_discover(changed=True)
+        for _ in range(20):
+            self._git_discover(empty=True)
+            self._git_discover(empty=True, state="closed")
+        base = self.git_history
+        with patch.dict(os.environ, REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="1"):
+            client = self._browser(browser_project_mode="read", browser_git_host_mode="read")
+        async with client:
+            await self._sign_in(client, password)
+            opened = await client.get(base + "/open")
+            self.assertIn(f'href="{base}/open" aria-current="page"', opened.text)
+            self.assertEqual(20, opened.text.count("Open filter"))
+            self.assertNotIn("Closed filter", opened.text)
+            self.assertIn(f'href="{base}/open/before/2"', opened.text)
+            older = await client.get(base + "/open/before/2")
+            self.assertIn(f'href="{base}/open">Latest runs', older.text)
+            self.assertIn(f'href="{base}/1">Run #1', older.text)
+            self.assertNotIn("Older runs", older.text)
+            self.assertIn("Provider <strong>merged", (await client.get(base + "/1")).text)
+            closed = await client.get(base + "/closed")
+            self.assertEqual(20, closed.text.count("Closed filter"))
+            self.assertNotIn("Open filter", closed.text)
+            self.assertNotIn("Older runs", closed.text)
+            empty = await client.get(base + "/merged")
+            self.assertIn("No discovery runs match this filter", empty.text)
+            self.assertIn(f'href="{base}">All', empty.text)
+            self._git_discover(empty=True, state="merged")
+            self.assertIn("Merged filter", (await client.get(base + "/merged")).text)
+            self.assertEqual(b"", (await client.head(base + "/merged")).content)
+            for path in ("/pending", "/merged/1", "/open/before/0", "/open/closed"):
+                self.assertEqual(404, (await client.get(base + path)).status_code, path)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_changesets\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get(base + "/closed")).status_code)
+
     async def test_browser_git_host_discovery_pagination_and_partial_results(self):
         password = self._git_discovery_login()
         with patch.dict(os.environ, REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE="0"):
@@ -7922,6 +7958,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, rebound.status_code)
             self.assertIn("Run #22</a>", rebound.text)
             self.assertNotIn("Run #21</a>", rebound.text)
+            self.assertNotIn("Run #21</a>", (await client.get(self.git_history + "/open")).text)
             self.assertEqual(409, (await client.get(url)).status_code)
             self.db.executescript("UPDATE git_host_connections SET active=0 WHERE id=1;")
             self.assertEqual(404, (await client.get(url)).status_code)
