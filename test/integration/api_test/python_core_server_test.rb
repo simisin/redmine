@@ -347,6 +347,7 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
     Setting.notified_events = %w[issue_added issue_updated]
     Setting.webhooks_enabled = '1'
+    Setting.plain_text_mail = '0'
     attrs = {:project_id => project.id, :subject => 'Server issue', :tracker_id => 1, :watcher_user_ids => [reader.id]}
     denied = native(['/issues.json'], @headers, :method => 'POST', :payload => {:issue => attrs}, :fail_render => true)
     assert_equal 503, denied.first['status']
@@ -374,7 +375,11 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     assert_equal 'Edited', issue.reload.subject
     assert_equal 1, issue.journals.count
     compare_reads([path + '?include=journals,watchers'], @headers)
-    assert_equal [true, 'skipped', 'sent', 1], native([], @headers, :method => 'WORKERS')
+    sent, first, second, count, text, html = native([], @headers, :method => 'WORKERS')
+    assert_equal [true, 'skipped', 'sent', 1], [sent, first, second, count]
+    change = 'Subject changed from Server issue to Edited'
+    assert_includes text.lines.map(&:strip), change
+    assert_equal change, Nokogiri::HTML.fragment(html).at_css('ul.journal.details li').text
     assert_equal 0, queued('python_issue_updates', 'issue_id', issue.id, reader.id)
     assert_equal 0, queued('python_webhook_deliveries', 'webhook_id', hook.id, reader.id)
     @headers = {'X-Redmine-API-Key' => Token.create!(:user => reader, :action => 'api').value}
@@ -8248,7 +8253,9 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
                   sent = updates.deliver_next(app.database, 1234)
                   assert relay.return_value.send_message.call_count == 1
                   outcomes = [deliver_next(app.database, None) for _ in range(2)]
-                  print(json.dumps([sent, *outcomes, post.call_count]))
+                  mail = relay.return_value.send_message.call_args.args[0]
+                  print(json.dumps([sent, *outcomes, post.call_count, mail.get_body(("plain",)).get_content(),
+                                    mail.get_body(("html",)).get_content()]))
                   return
           if method == "BROWSER":
               async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),

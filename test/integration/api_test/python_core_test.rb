@@ -1093,6 +1093,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           messages = ActionMailer::Base.deliveries.drop(before)
           before += messages.size
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
+          assert_issue_mail_changes(messages, result)
           if response.status == 204
             expected = target == path ? 1 : 2
             expected = 3 if predecessor.reload.closed?
@@ -1775,9 +1776,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     hook.save!(:validate => false)
     hook.projects << project
     Rails.logger.silence do
-      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1') do
+      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1', :plain_text_mail => '0',
+                    :protocol => 'https', :host_name => 'redmine.example') do
         headers = {'X-Redmine-API-Key' => token.value}
         %w[remove single notes private mixed mixed_private add].each do |mode|
+          reader.update_column(:language, mode.start_with?('mixed') ? 'ja' : 'en')
           issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :subject => 'Initial')
           seed = []
           files = Array.new(5) do |index|
@@ -1797,7 +1800,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           end
           attrs[:notes] = 'Note' if mode == 'notes' || mode.end_with?('private')
           attrs[:private_notes] = true if mode.end_with?('private')
-          attrs[:subject] = 'Changed' if mode.start_with?('mixed')
+          if mode.start_with?('mixed')
+            attrs.merge!(:subject => 'Changed & <review>', :description => 'New description', :estimated_hours => 1.5)
+          end
           clear_enqueued_jobs
           before = ActionMailer::Base.deliveries.size
           steps = [[:patch, "/issues/#{issue.id}.json", attrs, 204]]
@@ -1812,6 +1817,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             perform_enqueued_jobs(:only => Mailer::DeliveryJob)
             messages = ActionMailer::Base.deliveries.drop(before)
             assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail'), mode
+            assert_issue_mail_changes(messages, result)
           end
           Attachment.where(:id => files.map(&:id), :container_id => nil).destroy_all
         end
@@ -10282,6 +10288,25 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_issue_mail_changes(messages, result)
+    changes = result.fetch('issue_changes')
+    assert_equal messages.length, changes.length
+    messages.zip(changes).each do |message, (text, html)|
+      expected, actual = [message.text_part.decoded, text].map do |body|
+        body.split('-' * 40, 2).first.lines.map(&:strip).reject(&:empty?)
+      end
+      assert_equal expected, actual
+      expected, actual = [message.html_part.decoded, html].map do |body|
+        journal = Nokogiri::HTML.fragment(body).at_css('ul.journal.details')
+        assert_not_nil journal
+        journal.css('li').map do |item|
+          [item.text, item.css('strong, i, del, a').map {|node| [node.name, node.text, node['href']]}]
+        end
+      end
+      assert_equal expected, actual
+    end
+  end
+
   def assert_notice_messages(before, result, count, target, threaded)
     deliveries = ActionMailer::Base.deliveries.drop(before).sort_by {|message| message.to.first}
     assert_equal count, deliveries.size, target
@@ -11233,12 +11258,17 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["wiki_notices"] = db.execute("SELECT COUNT(*) FROM python_wiki_notifications").fetchone()[0]
               elif creation or updating or wiki:
                   result["notification_mail"] = []
+                  result["issue_changes"] = []
                   queues = (python_core_wiki_mail.queue,) if wiki else (python_core_issue_mail.updates, python_core_issue_mail.queue)
                   for queue in queues:
                       while claim := queue.claim(database):
                           _, email = claim
                           assert email is not None
                           result["notification_mail"].append([str(email["To"]), str(email["Subject"])])
+                          if queue is python_core_issue_mail.updates:
+                              html_part = email.get_body(("html",))
+                              result["issue_changes"].append([email.get_body(("plain",)).get_content(),
+                                                              html_part.get_content() if html_part else None])
               if notices:
                   result["notices"] = []
                   while claim := python_core_content_mail.queue.claim(database):

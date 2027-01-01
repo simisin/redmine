@@ -269,14 +269,15 @@ def visible_journal(db, access, issue, jid, *, mail=False):
     if row["private_notes"] and not access.permits(pid, "view_private_notes") and (mail or access.uid != row["user_id"]):
         return None
     details = _journal_details(db, access.journal_access(db, pid, jid), access.roles[pid], [row],
-                               extended_prose=True)[jid]
+                               extended_prose=True, links=mail)[jid]
     if mail and not details and not (row["notes"] or "").strip():
         return None
     user = access.resolve_names(db, {}, b"")({row["user_id"]})[row["user_id"]]
     return {
         "id": jid, "created_on": timestamp(row["created_on"]), "notes": row["notes"], "user": user,
         "details": [{"property": d["property"], "prop_key": d["name"],
-                     "old_value": d["old_value"], "value": d["new_value"]} for d in details],
+                     "old_value": d["old_value"], "value": d["new_value"],
+                     **({"detail_id": d["detail_id"]} if "detail_id" in d else {})} for d in details],
     }
 
 
