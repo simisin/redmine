@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Authenticated global and project issue lists for the standalone core."""
 
+import json
 import re
 import secrets
 from functools import partial
@@ -25,7 +26,7 @@ from python_core_queries import ISSUE_DATES, ISSUE_FILTER, issue_numbers, query_
 import python_core_time_filters as record_filters
 from python_core_query_writes import rights
 from python_core_wiki_editor import FORM_POLICY
-from python_core_wiki_export import WikiDocument
+from python_core_wiki_export import WikiDocument, _render as render_fragments
 from python_core_wiki_render import MAX_OUTPUT, _start
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -56,6 +57,8 @@ input,select,button,header>a{font:inherit;box-sizing:border-box;border-radius:.4
 input,select{background:white;color:inherit;border:1px solid #8299ae;min-width:0;max-width:100%}
 button,header>a{font-weight:650}button:hover,header>a:hover{background:#104946}
 :focus-visible{outline:3px solid #216ba6;outline-offset:3px}
+.watchers{margin:0;padding-left:1.1rem}.issue-block>td{background:#f7fbfe;overflow-wrap:anywhere}
+.issue-block .wiki{max-width:65rem;overflow:auto}.issue-block .wiki>:last-child{margin-bottom:0}
 .files{overflow-wrap:anywhere}.results{overflow:auto}table{width:100%;font-size:.9rem}
 td,th{text-align:left;border:0;padding:.85rem .75rem;border-bottom:1px solid #dde6ee;min-width:5rem}
 thead{background:#e8f0f7;color:#365066}tbody tr:hover{background:#f7fbfe}
@@ -83,7 +86,9 @@ width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 tbody tr{background:white;border:1px solid #d6e0ea;border-radius:.75rem;margin-bottom:.75rem;padding:.75rem}
 tbody th{padding:.25rem 0;display:flex;gap:.5rem}td,td[data-column]{border:0;padding:.25rem 0;
 min-width:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:.5rem}
-td::before{content:attr(data-label);color:#435c72}td:empty{display:none}td .state{justify-self:start}}
+td::before{content:attr(data-label);color:#435c72}td:empty{display:none}td .state{justify-self:start}
+.issue-block>td{display:block;background:none}.issue-block>td::before{display:none}
+.issue-block{margin-top:-.75rem;border-top:0;border-radius:0 0 .75rem .75rem}}
 """
 
 
@@ -252,7 +257,7 @@ def saved_links(db, access, pid, target, *, suffix="", css=""):
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
             selection, params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled,
-            thumbnails, actions_enabled, session):
+            thumbnails, actions_enabled, session, language):
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Issues"
     if pid:
@@ -316,10 +321,11 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                            selected, save_action, metadata["total_count"], total_picker))
     parts.append(totals.summary(db, access, total_fields, custom, *selection))
     parts.append(_navigation(base, params, **metadata))
+    blocks = {}
     if rows:
-        parts.append(table(db, access, rows, settings, resolve, selected, custom, base=base, bulk_enabled=bulk_enabled,
-                           copy_enabled=bool(projects), delete_enabled=delete_enabled, thumbnails=thumbnails,
-                           menus=menus))
+        parts.extend(table(db, access, rows, settings, resolve, selected, custom, base=base, blocks=blocks,
+                           bulk_enabled=bulk_enabled, copy_enabled=bool(projects), delete_enabled=delete_enabled,
+                           thumbnails=thumbnails, menus=menus))
     else:
         parts.append("<p>No issues on this page.</p>")
     nonce = secrets.token_urlsafe(24)
@@ -327,11 +333,15 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if menus:
         parts.append(f'<script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>')
     parts.append("</main></body></html>")
-    content = "".join(parts).encode()
-    if len(content) > MAX_OUTPUT:
-        raise ValueError("Excessive issue list output")
+    payload = None
+    if blocks:
+        # Detail forms also import the list controls during startup.
+        from python_core_issue_view import issue_markup
+        # Do not share project Wiki pages or attachment names between issues.
+        payload = issue_markup(db, access.caller, pid, blocks, [], language, wiki_enabled=False,
+                               wiki_downloads=False, thumbnails=None)
     policy = FORM_POLICY + f"; connect-src 'self'; script-src 'nonce-{nonce}'".encode()
-    return WikiDocument(content, "html", None, policy), access.uid, pid, metadata["limit"]
+    return parts, payload, policy, access.uid, pid, metadata["limit"]
 
 
 def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=None, array_options=None, issue_totals=False):
@@ -430,12 +440,19 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
                      query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled,
-                     thumbnails=thumbnails if downloads else None, actions_enabled=actions_enabled, session=session)
-    document, uid, pid, limit = read_issues(
+                     thumbnails=thumbnails if downloads else None, actions_enabled=actions_enabled,
+                     session=session, language=language)
+    parts, payload, policy, uid, pid, limit = read_issues(
         path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails, language,
         credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults,
         session=session, search=search_filters.filters(params), explicit=arrays.conditions(params),
     )
+    # Run the isolated markup renderer after closing the snapshot. Only tuple slots accept markup.
+    fragments = json.loads(render_fragments(payload)) if payload else {}
+    content = "".join(fragments[part[0]] if isinstance(part, tuple) else part for part in parts).encode()
+    if len(content) > MAX_OUTPUT:
+        raise ValueError("Excessive issue list output")
+    document = WikiDocument(content, "html", None, policy)
     if navigation:
         navigation.remember(session, uid, pid, params, limit)
     return document

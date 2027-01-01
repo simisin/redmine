@@ -7,19 +7,22 @@ from html import escape
 
 from python_catalog import MAX_VALUES, custom_field
 from python_core_issue_file_display import IssueFile, file_values
-from python_core_issue_includes import _rows, relations_for
+from python_core_issue_includes import MAX_ISSUE_PROSE, _rows, issue_prose, relations_for
 from python_core_issue_links import OTHER, RELATION_LABELS
 from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import BASE, LINKS, LIST_COLUMNS, _hours, _issue_settings, _marks, done_ratio
 from python_core_projects import InvalidProjectQuery, timestamp
+from python_core_text import journal_scope
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 from python_versions_route import _date
 
 DEFAULT = ("tracker", "status", "priority", "subject", "assigned_to", "updated_on")
 RELATED_DEFAULT = ("status", "assigned_to", "start_date", "due_date", "done_ratio")
+BLOCK_COLUMNS = {"description": "Description", "last_notes": "Last notes"}
 LABELS = {
+    "last_updated_by": "Last updated by", "watcher_users": "Watchers",
     "project": "Project", "tracker": "Tracker", "status": "Status", "priority": "Priority",
     "subject": "Subject", "author": "Author", "assigned_to": "Assignee", "updated_on": "Updated",
     "category": "Category", "fixed_version": "Target version", "start_date": "Start date",
@@ -61,7 +64,7 @@ def _selection(db, pid, params, available):
     elif any(name not in available and name not in ("id", "all_inline") for name in fields):
         raise InvalidProjectQuery
     if "all_inline" in fields:
-        fields = available
+        fields = [name for name in available if name not in BLOCK_COLUMNS] + list(fields)
     return {name: available[name] for name in fields if name in available}
 
 
@@ -132,14 +135,61 @@ def choices(db, access, pid, params):
         available["spent_hours"] = "Spent hours"
     custom = _custom_columns(db, access, pairs)
     available.update({name: _text(field["name"], required=True) for name, (field, _) in custom.items()})
+    available.update({key: label for key, label in BLOCK_COLUMNS.items() if key not in hidden})
     selected = _selection(db, pid, params, available)
     return trackers, available, selected, custom
 
 
+def _history(db, access, selected, extras, users):
+    # Rails picks the greatest visible journal ID separately for each field.
+    args = []
+    fields = []
+    if "last_updated_by" in selected:
+        scope = journal_scope(access.roles, args, access.caller)
+        fields.append(f"(SELECT j.user_id {scope} ORDER BY j.id DESC LIMIT 1) AS last_updated_by")
+    if "last_notes" in selected:
+        scope = journal_scope(access.roles, args, access.caller)
+        fields.append(f"(SELECT substr(j.notes,1,{MAX_ISSUE_PROSE + 1}) {scope} "
+                      "AND j.notes<>'' ORDER BY j.id DESC LIMIT 1) AS last_notes")
+    if "description" in selected:
+        fields.append(f"substr(i.description,1,{MAX_ISSUE_PROSE + 1}) AS description")
+    if not fields or not extras:
+        return
+    sql = f"SELECT i.id,{','.join(fields)} FROM issues i WHERE i.id IN ({_marks(extras)})"
+    prose = BLOCK_COLUMNS.keys() & selected
+    for row in _rows(db, sql, (*args, *extras), MAX_VALUES):
+        extra = extras[row["id"]]
+        if "last_updated_by" in selected and row["last_updated_by"] is not None:
+            extra["last_updated_by"] = uid = _id(row["last_updated_by"])
+            users.add(uid)
+        for key in prose:
+            extra[key] = issue_prose(row[key], True)
+
+
+def _watcher_ids(db, access, rows):
+    visible = [row["id"] for row in rows if access.permits(row["project_id"], "view_issue_watchers")]
+    if not visible:
+        return {}
+    watchers = defaultdict(list)
+    for iid, uid in _rows(db, f"""
+        SELECT w.watchable_id,u.id FROM users u JOIN watchers w ON w.user_id=u.id
+        WHERE w.watchable_type='Issue' AND w.watchable_id IN ({_marks(visible)})
+        ORDER BY w.watchable_id,w.id
+    """, tuple(visible), MAX_VALUES):
+        watchers[iid].append(_id(uid))
+    return watchers
+
+
 def _extras(db, access, rows, selected, resolve, custom):
-    people = resolve({_id(r[key + "_id"]) for r in rows for key in ("assigned_to", "author")
-                      if key in selected and r[key + "_id"]})
+    users = {_id(r[key + "_id"]) for r in rows for key in ("assigned_to", "author")
+             if key in selected and r[key + "_id"]}
     extras = {r["id"]: {} for r in rows}
+    _history(db, access, selected, extras, users)
+    watchers = _watcher_ids(db, access, rows) if "watcher_users" in selected else {}
+    users.update(uid for ids in watchers.values() for uid in ids)
+    people = resolve(users)
+    for iid, ids in watchers.items():
+        extras[iid]["watcher_users"] = tuple(people[uid]["name"] for uid in ids)
     if "relations" in selected and extras:
         for iid, entries in relations_for(db, access, list(extras)).items():
             extras[iid]["relations"] = entries
@@ -202,6 +252,12 @@ def value_for(name, row, settings, people, extra):
     """Resolve one authorized plain value before HTML or export formatting."""
     if name == "relations":
         return _relations(row["id"], extra[name], links=False)
+    if name in BLOCK_COLUMNS:
+        return extra.get(name)
+    if name == "last_updated_by":
+        return people.get(extra.get(name), {}).get("name")
+    if name == "watcher_users":
+        return "\n".join(extra.get(name, ()))
     if name == "subject":
         return _text(row["subject"], required=True)
     if name in ("assigned_to", "author"):
@@ -231,6 +287,9 @@ def _cell(name, row, settings, people, extra, thumbnails, *, links=True):
     if name == "relations":
         relations = _relations(row["id"], extra[name], links=links)
         return f"<span>{relations}</span>" if relations else ""
+    if name == "watcher_users" and name in extra:
+        names = "".join(f"<li>{escape(user)}</li>" for user in extra[name])
+        return f'<ul class="watchers">{names}</ul>'
     if isinstance(extra.get(name), list):
         files = "<br>".join(file.html(thumbnails) for file in extra[name])
         return f'<span class="files">{files}</span>'
@@ -294,12 +353,14 @@ def related_table(db, access, links, language, thumbnails):
     return "".join(parts + ['</tbody></table></div>'])
 
 
-def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_enabled=False, copy_enabled=False,
+def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks, bulk_enabled=False, copy_enabled=False,
           delete_enabled=False, thumbnails=None, menus=True):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
+    inline = {key: label for key, label in selected.items() if key not in BLOCK_COLUMNS}
+    prose = [key for key in selected if key in BLOCK_COLUMNS]
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
              '<table><thead><tr><th scope="col" data-column="id">#</th>']
-    for name, label in selected.items():
+    for name, label in inline.items():
         parts.append(f'<th scope="col" data-column="{name}">{escape(label)}</th>')
     parts.append("</tr></thead><tbody>")
     actions = set()
@@ -325,10 +386,22 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_e
             parts.append(f' <a class="open-menu" aria-label="Actions for issue #{iid}" '
                          f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}">⋯</a>')
         parts.append("</th>")
-        for name, label in selected.items():
+        for name, label in inline.items():
             content = _cell(name, row, settings, people, extras[iid], thumbnails)
             parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
         parts.append("</tr>")
+        for key in prose:
+            text = extras[iid][key]
+            if not text or not text.strip():
+                continue
+            anchor = f"issue-{iid}-{key}"
+            blocks[anchor] = text
+            label = BLOCK_COLUMNS[key]
+            parts.append(f'<tr class="issue-block" id="{anchor}"><td colspan="{len(inline) + 1}" '
+                         f'aria-label="{label} for issue #{iid}">')
+            if len(prose) > 1:
+                parts.append(f'<strong>{label}</strong>')
+            parts.extend(['<div class="wiki">', (anchor,), '</div></td></tr>'])
     parts.append("</tbody></table></div>")
     if actions:
         parts.insert(0, '<form class="batch" method="get" action="/issues/context_menu">')
@@ -342,4 +415,4 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_e
             parts.append('<button type="submit" data-action="delete" formaction="/issues/bulk_delete">'
                          'Delete selected issues</button>')
         parts.append('<output aria-live="polite"></output></footer></form>')
-    return "".join(parts)
+    return parts

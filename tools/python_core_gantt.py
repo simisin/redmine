@@ -22,7 +22,7 @@ from python_core_gantt_query import (DISPLAY, OPTIONS, RANGE_INPUTS, display_inp
                                      schedule_controls, with_ranges)
 from python_core_gantt_schedule import project_dates, project_tree, version_schedules
 from python_core_issue_bulk_form import page
-from python_core_issue_columns import _cell, _extras, choices
+from python_core_issue_columns import BLOCK_COLUMNS, _cell, _extras, choices
 from python_core_issue_includes import _rows
 from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, bulk_selection, filter_controls, list_query, record_controls, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
@@ -483,7 +483,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
                           start=window["date_from"], end=window["date_to"], today=today.isoformat(),
                           months=values["months"], scale=scale)
     trackers, available, selected, custom = choices(db, access, pid, chart.params)
-    for name in ("subject", "tracker"):
+    for name in ("subject", "tracker", *BLOCK_COLUMNS):
         available.pop(name, None)
         selected.pop(name, None)
     query = None

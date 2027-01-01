@@ -6,7 +6,7 @@ from html import escape
 
 from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
-from python_core_issue_columns import DEFAULT, LABELS, RELATED_DEFAULT, _preferences
+from python_core_issue_columns import BLOCK_COLUMNS, DEFAULT, LABELS, RELATED_DEFAULT, _preferences
 from python_core_issue_list import _select
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery
@@ -77,6 +77,7 @@ def choices(db, current):
         if fmt in ("int", "float"):
             totals[key] = columns[key]
     related = {k: v for k, v in columns.items() if k not in ("tracker", "subject")}
+    columns.update(BLOCK_COLUMNS)
     return {COLUMNS: columns, RELATED: related, TOTALS: totals, DAYS: WEEK, QUERY: queries}
 
 

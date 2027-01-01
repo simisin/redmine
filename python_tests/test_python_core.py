@@ -23393,6 +23393,116 @@ Last & final' WHERE id=1;
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
 
+    async def test_issue_list_history_columns_use_independent_visible_journals(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE issues SET description='=Read #5 or #2 <script>bad()</script>' WHERE id=1;
+            UPDATE issues SET description='Hidden body' WHERE id=2;
+            UPDATE journals SET user_id=23,updated_by_id=21 WHERE id=4;
+            UPDATE journals SET user_id=21,notes='My private note' WHERE id=2;
+            INSERT INTO journals VALUES(9,'Project',1,21,'Wrong object','2025-01-09','2025-01-09',NULL,0);
+            UPDATE queries SET column_names='---\n- :last_updated_by\n- :watcher_users\n- :description\n- :last_notes\n'
+                WHERE id=1;
+        """)
+        base = "/projects/1/issues"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            page = await client.get(base + "?query_id=1")
+            self.assertEqual(200, page.status_code)
+            self.assertIn('data-label="Last updated by">Other User</td>', page.text)
+            self.assertIn('<li>QA &amp; Ops</li><li>Test User</li>', page.text)
+            self.assertIn('id="issue-1-description"><td colspan="3"', page.text)
+            self.assertIn('<strong>Last notes</strong>', page.text)
+            self.assertIn('href="/issues/5"', page.text)
+            self.assertIn('My private note', page.text)
+            for hidden in ('href="/issues/2"', "Hidden body", "Restricted note", "Wrong object", "<script>bad()"):
+                self.assertNotIn(hidden, page.text)
+            csv = await client.get(base + ".csv?query_id=1")
+            self.assertEqual(200, csv.status_code)
+            self.assertIn('1,Other User,"QA & Ops\nTest User","\t=Read #5 or #2 <script>bad()</script>",My private note',
+                          csv.text)
+            self.assertNotIn("Restricted note", csv.text)
+            pdf = await client.get(base + ".pdf?query_id=1")
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            chart = await client.get(base + "/gantt?query_id=1&draw_selected_columns=1")
+            self.assertEqual(200, chart.status_code)
+            self.assertIn('data-column="watcher_users"', chart.text)
+            self.assertIn("Other User", chart.text)
+            self.assertNotIn("My private note", chart.text)
+            self.assertNotIn('data-column="description"', chart.text)
+            self.db.executescript("""
+                UPDATE roles SET permissions=replace(permissions,'view_issue_watchers','view_private_notes') WHERE id=9;
+                UPDATE journals SET user_id=21 WHERE id=4;
+            """)
+            changed = await client.get(base + "?query_id=1")
+            self.assertIn("Restricted note", changed.text)
+            self.assertIn('data-label="Last updated by">Other User</td>', changed.text)
+            self.assertNotIn('<li>QA &amp; Ops</li>', changed.text)
+            self.assertNotIn('QA & Ops', (await client.get(base + ".csv?query_id=1")).text)
+
+    async def test_issue_list_history_columns_separate_project_permissions_and_tracker_settings(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :view_private_notes\n' WHERE id=9;
+            UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=8;
+            UPDATE member_roles SET role_id=8 WHERE member_id=5;
+            UPDATE issues SET is_private=0 WHERE id=3;
+            INSERT INTO watchers VALUES(4,'Issue',3,23);
+            INSERT INTO journals VALUES(6,'Issue',3,23,'Other private note','2025-01-06','2025-01-06',NULL,1);
+            UPDATE trackers SET fields_bits=256;
+        """)
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            params = "?status_id=*&c[]=watcher_users&c[]=last_notes&c[]=last_updated_by"
+            listing = await client.get("/issues" + params)
+            self.assertEqual(200, listing.status_code)
+            self.assertIn('id="issue-3"', listing.text)
+            self.assertIn('Restricted note', listing.text)
+            self.assertIn('<li>QA &amp; Ops</li>', listing.text)
+            self.assertNotIn('<li>Other User</li>', listing.text)
+            self.assertNotIn('Other private note', listing.text)
+            row = listing.text.split('id="issue-3"')[1].split('</tr>')[0]
+            self.assertNotIn('Other User', row)
+            self.assertNotIn('id="issue-3-last_notes"', listing.text)
+            csv = await client.get("/issues.csv" + params)
+            self.assertIn('\n3,"","",""\n', csv.text)
+            self.assertEqual(400, (await client.get("/projects/1/issues?c[]=description")).status_code)
+
+    async def test_issue_list_history_columns_check_scopes_and_load_only_selected_text(self):
+        oauth, key = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :view_private_notes\n' WHERE id=9;
+            UPDATE settings SET value='none' WHERE name='text_formatting';
+            UPDATE issues SET description='List body' WHERE id=1;
+            INSERT INTO journals VALUES(8,'Issue',1,23,'Hidden note','2024-01-01','2024-01-01',NULL,1);
+            INSERT INTO settings VALUES('issue_list_default_columns','---\n- last_notes\n- watcher_users\n');
+        """)
+        base = "/projects/1/issues"
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            defaults = await client.get(base, headers=key)
+            self.assertIn('Hidden note', defaults.text)
+            self.assertIn('<li>QA &amp; Ops</li>', defaults.text)
+            self.assertNotIn('List body', defaults.text)
+            restricted = await client.get(base + "?c[]=all_inline&c[]=last_notes", headers=oauth)
+            self.assertEqual(200, restricted.status_code)
+            self.assertIn('data-label="Last updated by">Test User</td>', restricted.text)
+            self.assertIn('Private note', restricted.text)
+            for hidden in ('Hidden note', '<li>QA &amp; Ops</li>', 'List body', '<strong>Last notes</strong>'):
+                self.assertNotIn(hidden, restricted.text)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='view_issues view_private_notes view_issue_watchers';
+                UPDATE issues SET description='bad'||char(1) WHERE id=1;
+            """)
+            granted = await client.get(base, headers=oauth)
+            self.assertIn("Hidden note", granted.text)
+            self.assertIn('<li>QA &amp; Ops</li>', granted.text)
+            self.assertEqual(503, (await client.get(base + "?c[]=description", headers=oauth)).status_code)
+            self.db.execute("UPDATE journals SET notes=? WHERE id=8", ("x" * 49153,))
+            self.db.commit()
+            self.assertEqual(200, (await client.get(base + "?c[]=all_inline", headers=oauth)).status_code)
+            self.assertEqual(503, (await client.get(base + ".csv?c[]=last_notes", headers=oauth)).status_code)
+
     async def test_issue_list_visible_relation_columns_and_exports(self):
         password, _ = self._browser_relation_login()
         self.db.executescript("""
