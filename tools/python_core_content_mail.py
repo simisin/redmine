@@ -4,12 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import re
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
 from decimal import Decimal, ROUND_HALF_UP
-from email.message import EmailMessage
 from email.utils import make_msgid
 from html import escape
 from pathlib import Path
@@ -20,7 +17,7 @@ from python_core_locale import storage_units
 from python_core_notifications import (
     NotificationQueue, attachment_notice, attachment_snapshot, eligible_project, recipients, render, translator,
 )
-from python_core_project_mail import mail_settings, set_sender
+from python_core_project_mail import mail_settings, sender_domain, thread_id
 from python_core_projects import assignees
 from python_core_queue_schema import create_content_mail
 from python_project_route import _sqlite_file
@@ -35,26 +32,11 @@ def initialize(path):
         db.commit()
 
 
-def _news_domain(db):
-    settings, _ = mail_settings(db)
-    domain = set_sender(EmailMessage(), settings).domain
-    if not re.fullmatch(r"[A-Za-z0-9.-]+", domain):
-        raise ValueError("Invalid mail domain")
-    return domain
-
-
-def _thread_id(model, rid, stamp, uid, domain):
-    created = datetime.fromisoformat(stamp)
-    if created.tzinfo is not None:
-        created = created.astimezone(UTC)
-    return f"<redmine.{model}-{rid}.{created:%Y%m%d%H%M%S}.{uid}@{domain}>"
-
-
 def enqueue_comment(db, project, author, rid, news_stamp, cid, comment_stamp):
-    domain = _news_domain(db)
+    domain = sender_domain(mail_settings(db)[0])
     rows = []
     for uid, aid, address in recipients(db, project, author, "news", watched_news=rid):
-        message_id = _thread_id("comment", cid, comment_stamp, uid, domain)
+        message_id = thread_id("comment", cid, comment_stamp, uid, domain)
         rows.append((project["id"], author, rid, news_stamp, uid, aid, address, message_id, cid, comment_stamp))
     db.executemany("""
         INSERT INTO python_content_notifications
@@ -67,10 +49,10 @@ def enqueue(db, project, author, kind, rid, uploads=None):
     module = "news" if kind == "news" else "documents"
     stamp = db.execute(f"SELECT created_on FROM {module} WHERE id=?", (rid,)).fetchone()[0]
     snapshot = attachment_snapshot(db, uploads) if kind == "attachments" else None
-    domain = _news_domain(db) if kind == "news" else None
+    domain = sender_domain(mail_settings(db)[0]) if kind == "news" else None
     rows = []
     for uid, aid, address in recipients(db, project, author, module):
-        message_id = (_thread_id("news", rid, stamp, uid, domain) if kind == "news"
+        message_id = (thread_id("news", rid, stamp, uid, domain) if kind == "news"
                       else make_msgid(domain="redmine.local"))
         rows.append((project["id"], author, kind, rid, stamp, snapshot, uid, aid, address, message_id))
     db.executemany("""
@@ -149,7 +131,7 @@ def _comment_message(db, row, settings, project, login, record, url, translate):
             f'<p>{escape(wrote)}</p><p>{escape(comment["content"])}</p>')
     message = render(row, settings, project, login, url, subject, text, html)
     domain = row["message_id"].rsplit("@", 1)[1].rstrip(">")
-    message["References"] = _thread_id("news", record["id"], record["created_on"], row["user_id"], domain)
+    message["References"] = thread_id("news", record["id"], record["created_on"], row["user_id"], domain)
     return message
 
 

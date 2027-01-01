@@ -44,10 +44,13 @@ def target(message, subject):
                     return "queued", "<" + token.strip("<>") + ">"
                 if re.match(r"<?redmine\.", token, re.I):
                     match = re.fullmatch(r"<?redmine\.(issue|journal|message|news|comment)-([1-9]\d{0,18})"
-                                         r"\.\d+(?:\.[a-f0-9]+)?@[^<>\s]+>?", token, re.ASCII)
+                                         r"\.(\d+)(?:\.([a-f0-9]+))?@[^<>\s]+>?", token, re.ASCII)
                     if not match:
                         raise ValueError
-                    return match.groups()
+                    kind, rid, stamp, recipient = match.groups()
+                    if kind in ("issue", "journal") and len(stamp) == 14 and recipient and recipient.isdecimal():
+                        return "queued", "<" + token.strip("<>") + ">"
+                    return kind, rid
     for kind, pattern in (("issue", r"\[(?:[^\]]*\s+)?#(\d+)\]"), ("message", r"\[[^\]]*msg(\d+)\]")):
         if found := re.search(pattern, subject):
             return kind, found[1]

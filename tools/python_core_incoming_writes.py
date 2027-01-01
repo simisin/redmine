@@ -59,14 +59,18 @@ def user_id(db, address):
 
 
 def queued_target(db, token, uid):
-    # Native issue notifications use opaque IDs. Never fall back to a public
-    # subject match when a private journal notification cannot be resolved.
+    # Different addresses of the same user share the Rails message ID.
+    # Never fall back to the subject for an unresolved private journal.
+    canonical = token.startswith("<redmine.")
+    distinct = "DISTINCT " if canonical else ""
     matches = []
     for kind, table, column in (("journal", "python_issue_updates", "journal_id"),
                                 ("issue", "python_issue_notifications", "issue_id")):
-        for row in db.execute(f"SELECT {column},issue_id,message_id FROM {table} "
+        for row in db.execute(f"SELECT {distinct}{column},issue_id,message_id FROM {table} "
                               "WHERE message_id=? AND user_id=? LIMIT 2", (token, uid)):
             require(row[2] == token)
+            if canonical:
+                require(token.startswith(f"<redmine.{kind}-{row[0]}.") and token.split("@", 1)[0].endswith(f".{uid}"))
             matches.append((kind, row[0], row[1]))
     require(len(matches) == 1)
     return matches[0]

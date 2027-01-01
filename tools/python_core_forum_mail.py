@@ -8,10 +8,10 @@ from pathlib import Path
 import sqlite3
 
 from python_catalog import ApiDisabled, WriteOperation
-from python_core_content_mail import _news_domain, _thread_id, with_files
+from python_core_content_mail import with_files
 from python_core_custom_fields import _list_values
 from python_core_notifications import NotificationQueue, eligible_project, recipients, render, translator
-from python_core_project_mail import mail_settings
+from python_core_project_mail import mail_settings, sender_domain, thread_id
 from python_core_projects import assignees
 from python_core_queue_schema import create_forum_mail
 from python_project_route import _sqlite_file
@@ -30,9 +30,9 @@ def enqueue(db, project, author, board, topic, mid, stamp):
     event = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
     if not event or "message_posted" not in _list_values(event[0]):
         return
-    domain = _news_domain(db)
+    domain = sender_domain(mail_settings(db)[0])
     rows = [(project["id"], author, board, topic, mid, stamp, uid, aid, address,
-             _thread_id("message", mid, stamp, uid, domain))
+             thread_id("message", mid, stamp, uid, domain))
             for uid, aid, address in recipients(db, project, author, "boards", forum=(board, topic))]
     db.executemany("""
         INSERT INTO python_forum_notifications
@@ -68,7 +68,7 @@ def _message(db, row):
     message = render(row, settings, project, login, url, subject, text, html)
     message["X-Redmine-Topic-Id"] = str(topic)
     domain = row["message_id"].rsplit("@", 1)[1].rstrip(">")
-    message["References"] = _thread_id("message", topic, created, row["user_id"], domain)
+    message["References"] = thread_id("message", topic, created, row["user_id"], domain)
     return message
 
 

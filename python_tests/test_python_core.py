@@ -4515,6 +4515,56 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("New text", text + html)
         self.assertIn("/journals/5/diff?detail_id=", html)
 
+    async def test_issue_mail_threads_keep_the_original_domain_and_recipient_on_retry(self):
+        oauth, _, _ = self._update_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('mail_from','Team <notices@sender.example>');
+            INSERT INTO email_addresses VALUES(23,0,'second@example.test',11,1);
+            UPDATE issues SET created_on='2025-04-30 23:45:23.123456' WHERE id=1;
+        """)
+        async with self._account_client(issue_update_mode="oauth") as client:
+            result = await client.patch("/issues/1.json", headers=oauth, json={"issue": {"notes": "Thread"}})
+            self.assertEqual(204, result.status_code)
+        stamp = self.db.execute("SELECT created_on FROM journals WHERE id=5").fetchone()[0]
+        expected = f"<redmine.journal-5.{datetime.fromisoformat(stamp):%Y%m%d%H%M%S}.23@sender.example>"
+        rows = self.db.execute("SELECT message_id FROM python_issue_updates ORDER BY id").fetchall()
+        self.assertEqual([(expected,), (expected,)], rows)
+        self.db.executescript("UPDATE settings SET value='New team <team@new.example>' WHERE name='mail_from';")
+        with patch("smtplib.SMTP", side_effect=OSError):
+            with self.assertRaises(OSError):
+                issue_mail.updates.deliver_next(self.path, 2525)
+        recipients = set()
+        for _ in rows:
+            _, mail = issue_mail.updates.claim(self.path)
+            recipients.add(str(mail["To"]))
+            self.assertEqual("New team <team@new.example>", mail["From"])
+            self.assertEqual("<cookbook.team.new.example>", mail["List-Id"])
+            self.assertEqual(expected, mail["Message-ID"])
+            self.assertEqual("<redmine.issue-1.20250430234523.23@sender.example>", mail["References"])
+        self.assertEqual({"reader@example.test", "second@example.test"}, recipients)
+
+    async def test_issue_mail_legacy_and_mismatched_queue_ids(self):
+        oauth, _, _ = self._update_credentials()
+        self.db.executescript("INSERT INTO email_addresses VALUES(23,0,'secondary@example.test',11,1);")
+        async with self._account_client(issue_update_mode="oauth") as client:
+            result = await client.patch("/issues/1.json", headers=oauth, json={"issue": {"notes": "Delivery"}})
+            self.assertEqual(204, result.status_code)
+        self.db.executescript("""
+            UPDATE python_issue_updates SET message_id='<123.456.789@redmine.local>' WHERE id=1;
+            UPDATE python_issue_updates SET message_id=replace(message_id,'.23@','.21@') WHERE id=2;
+        """)
+        _, mail = issue_mail.updates.claim(self.path)
+        self.assertEqual("<123.456.789@redmine.local>", mail["Message-ID"])
+        self.assertIsNone(mail["References"])
+        self.assertEqual((2, None), issue_mail.updates.claim(self.path))
+
+    def test_issue_mail_utc_thread_id_and_sender_checks(self):
+        self.assertEqual("<redmine.issue-55.20270101180001.7@sender.example>",
+                         project_mail.thread_id("issue", 55, "2027-01-02T03:00:01.456+09:00", 7, "sender.example"))
+        for value in ("a@example.test,b@example.test", "test@example.test\nCc: other@example.test"):
+            with self.assertRaises(ValueError):
+                project_mail.sender_domain({"mail_from": value})
+
     async def test_issue_update_private_split_and_delivery_revocation(self):
         oauth, _, _ = self._update_credentials()
         self.db.executescript("""
@@ -10028,10 +10078,23 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.db.execute("UPDATE users SET admin=1 WHERE id=23")
                 self.db.execute("UPDATE journals SET private_notes=1 WHERE id=?", (jid,))
             reply = self._email("[#1]", "Confidential\n> Reply\n> above\nQuoted", sender="reader@example.test")
+            self.assertRegex(mid, rf"^<redmine\.journal-{jid}\.\d{{14}}\.23@example\.net>$")
+            wrong_user = self._email("[#1]", "Wrong recipient")
+            wrong_user["In-Reply-To"] = mid
+            self.assertEqual(422, await self._send_mail(client, wrong_user))
+            with self.db:
+                self.db.execute("""
+                    INSERT INTO python_issue_updates(issue_id,issue_stamp,author_id,journal_id,journal_stamp,actor_id,
+                                                     user_id,address_id,address,message_id)
+                    SELECT issue_id,issue_stamp,author_id,journal_id,journal_stamp,actor_id,
+                           user_id,99,'alias@example.test',message_id FROM python_issue_updates WHERE message_id=?
+                """, (mid,))
             reply["In-Reply-To"] = mid
             self.assertEqual(201, await self._send_mail(client, reply))
             self.assertEqual((2, 1, "Confidential"), self.db.execute(
                 "SELECT journalized_id,private_notes,notes FROM journals WHERE user_id=23 ORDER BY id DESC").fetchone())
+            self.db.executescript("UPDATE python_issue_updates SET issue_id=1 WHERE address_id=99;")
+            self.assertEqual(422, await self._send_mail(client, reply))
             self.db.executescript("DELETE FROM python_issue_updates;")
             self.assertEqual(422, await self._send_mail(client, reply))
 
@@ -10132,6 +10195,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             _, message = issue_mail.queue.claim(self.path)
             self.assertEqual("reader@example.test", str(message["To"]))
             self.assertIn("Release & review", str(message["Subject"]))
+            self.assertEqual(message["Message-ID"], message["References"])
+            self.assertIn("<redmine.issue-6.", message["Message-ID"])
+            self.assertEqual("Test User <redmine@example.net>", message["From"])
             text = message.get_body(("plain",)).get_content()
             html = message.get_body(("html",)).get_content()
             self.assertIn("https://redmine.example/issues/6", text)
@@ -20459,6 +20525,10 @@ Last & final' WHERE id=1;
             _, message = wiki_mail.queue.claim(self.path)
             self.assertEqual("reader@example.test", message["To"])
             self.assertIn("/wiki/Delivery", message.get_body(("plain",)).get_content())
+            cid, stamp = self.db.execute("SELECT id,updated_on FROM wiki_contents WHERE page_id=4").fetchone()
+            self.assertEqual(f"<redmine.wiki_content-{cid}.{datetime.fromisoformat(stamp):%Y%m%d%H%M%S}.23@example.net>",
+                             message["Message-ID"])
+            self.assertIsNone(message["References"])
             self.db.executescript("UPDATE watchers SET watchable_type='WikiPage',watchable_id=4 WHERE watchable_type='Wiki';")
             self.assertEqual(204, (await client.patch(path, headers=key, json={"wiki_page": {"text": "Two"}})).status_code)
             with patch("python_core_webhook_http.post", return_value="sent") as send:
