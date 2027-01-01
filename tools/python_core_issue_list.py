@@ -14,13 +14,14 @@ import python_core_issue_atom as atom
 import python_core_issue_export as export
 import python_core_issue_totals as totals
 import python_core_search_filters as search_filters
-from python_core_issue_columns import choices, table
+from python_core_issue_columns import LABELS, PRIVATE_COLUMN, TIME_COLUMNS, choices, table
 from python_core_issue_deletion import selected_ids
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
 from python_core_issue_links import HISTORY, history_expression
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
-from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed, valid_issue_order
+from python_core_issue_order import GROUPS, SORTS, valid_issue_order
+from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import ISSUE_DATES, ISSUE_FILTER, issue_numbers, query_page
 import python_core_time_filters as record_filters
@@ -38,12 +39,24 @@ ISSUE_LIST_PATH = re.compile(
 SCRIPT = Path(__file__).with_suffix(".js")
 FILTERS = {*ISSUE_DATES, "q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
 REPORT_FILTERS = {"subproject_id": "Subprojects"}
-LIST_OPTIONS = {"page", "limit", "per_page", "sort", "without_default"}
-LIST_EXTRA = ("without_default", "author_id", *REPORT_FILTERS)
+LIST_OPTIONS = {"page", "limit", "per_page", "sort", "group_by", "without_default"}
+LIST_EXTRA = ("without_default", "author_id", "group_by", *REPORT_FILTERS)
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
         "priority:desc": "Highest priority", "subject": "Subject A–Z", "status": "Status",
         "due_date": "Due date", "done_ratio:desc": "Most complete",
         "parent": "Parent task", "parent:desc": "Parent task · newest first"}
+COLUMN_NAMES = LABELS | PRIVATE_COLUMN | TIME_COLUMNS | {"id": "ID"}
+for key in SORTS:
+    for suffix, caption in (("", "ascending"), (":desc", "descending")):
+        SORT.setdefault(key + suffix, f"{COLUMN_NAMES[key]} · {caption}")
+
+
+def order_options(available):
+    sorts = {key: title for key, title in SORT.items() if key.split(":")[0] in available or key in ("id", "id:desc")}
+    groups = {"": "No grouping", **{key: COLUMN_NAMES[key] for key in sorted(GROUPS) if key in available}}
+    return sorts, groups
+
+
 STYLE = """
 body{max-width:74rem;background:#f5f8fb;margin-block:1.5rem}
 header,nav,form{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem}
@@ -58,6 +71,7 @@ input,select,button,header>a{font:inherit;box-sizing:border-box;border-radius:.4
 input,select{background:white;color:inherit;border:1px solid #8299ae;min-width:0;max-width:100%}
 button,header>a{font-weight:650}button:hover,header>a:hover{background:#104946}
 :focus-visible{outline:3px solid #216ba6;outline-offset:3px}
+.issue-group th{background:#e0f2ef;color:#104946;font-size:1rem;overflow-wrap:anywhere}
 .watchers{margin:0;padding-left:1.1rem}.issue-block>td{background:#f7fbfe;overflow-wrap:anywhere}
 .issue-block .wiki{max-width:65rem;overflow:auto}.issue-block .wiki>:last-child{margin-bottom:0}
 .files{overflow-wrap:anywhere}.results{overflow:auto}table{width:100%;font-size:.9rem}
@@ -200,10 +214,11 @@ def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers,
     if bulk_selection(params):
         parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">'
                      f'<span>Selected issues · <a href="{base}">Show all</a></span>')
+    sorts, groups = order_options(available)
     if "query_id" in params:
         identifier = escape(params["query_id"])
         parts.append(f'<input type="hidden" name="query_id" value="{identifier}"><span>Saved query #{identifier}</span>')
-        sorts = {"": "Saved order", **SORT}
+        sorts = {"": "Saved order", **sorts}
     else:
         parts.append(filter_controls(db, params, trackers))
         parts.append(record_controls(db, access, pid, params))
@@ -211,7 +226,9 @@ def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers,
             if field in params:
                 value = params[field]
                 parts.append(_select(field, label, {"": "Any", "!*": "Excluded"}, value))
-        sorts = SORT
+        if group and group not in groups:
+            raise InvalidProjectQuery
+        parts.append(_select("group_by", "Group by", groups, group))
     sizes = {str(n): str(n) for n in sorted({*page_sizes, limit})}
     sort = params.get("sort", "" if "query_id" in params else "id:desc")
     if sort not in sorts:
@@ -324,7 +341,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     parts.append(_navigation(base, params, **metadata))
     blocks = {}
     if rows:
-        parts.extend(table(db, access, rows, settings, resolve, selected, custom, base=base, blocks=blocks,
+        parts.extend(table(db, access, rows, settings, resolve, selected, custom, base=base, blocks=blocks, group=group,
                            bulk_enabled=bulk_enabled, copy_enabled=bool(projects), delete_enabled=delete_enabled,
                            thumbnails=thumbnails, menus=menus, time_links=bool(session and session.time_mode != "off")))
     else:
@@ -476,7 +493,7 @@ def list_query(route, params, *, dashboard=False, profiles=False):
     if "query_id" in params and params.keys() & (FILTERS | REPORT_FILTERS.keys() | {"issue_id", "author_id"}
                                                | record_filters.names(params, issue=True)):
         raise InvalidProjectQuery
-    for name in (*ISSUE_DATES, "issue_id", "assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
+    for name in (*ISSUE_DATES, "issue_id", "assigned_to_id", "q", "sort", "group_by", "priority_id", "tracker_id"):
         if params.get(name) == "":
             del params[name]
     for name in REPORT_FILTERS.keys() & params.keys():

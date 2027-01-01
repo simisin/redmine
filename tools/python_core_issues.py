@@ -15,6 +15,7 @@ from python_core_auth import Caller, authenticated_snapshot
 from python_core_filter_arrays import api_parameters
 from python_core_issue_includes import add_includes, issue_includes, issue_prose, relation_item, relations_for
 from python_core_issue_links import history, history_expression
+import python_core_issue_order as ordering
 from python_core_locale import anonymous_name, caller_language
 import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
@@ -41,21 +42,15 @@ RELATION_PATH = re.compile(
 )
 FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id",
            "watcher_id", "is_private"}
-PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
-SORTS = {
-    "parent": "i.root_id", "id": "i.id", "subject": "i.subject", "project": "p.name", "tracker": "tr.position",
-    "status": "s.position", "priority": "pr.position", "created_on": "i.created_on",
-    "updated_on": "i.updated_on", "start_date": "i.start_date", "due_date": "i.due_date",
-    "estimated_hours": "i.estimated_hours", "category": "c.name", "done_ratio": "i.done_ratio",
-}
-GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", "due_date", "done_ratio"}
+PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "group_by", "page", "offset", "limit", "nometa", "query_id"}
 BASE = " FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN projects p ON p.id=i.project_id "
 LIST_COLUMNS = """
     SELECT i.id, i.is_private, parent.id AS parent_id, i.lft, i.rgt, p.status AS project_status,
            p.name AS project_name, tr.name AS tracker_name, s.name AS status_name,
            s.is_closed, s.default_done_ratio, pr.name AS priority_name, i.assigned_to_id, i.subject,
            i.done_ratio, i.updated_on, i.author_id, i.project_id, i.tracker_id, i.start_date, i.due_date, i.estimated_hours,
-           i.created_on, i.closed_on, c.name AS category_name, v.name AS fixed_version_name
+           i.created_on, i.closed_on, c.name AS category_name, v.name AS fixed_version_name,
+           i.status_id, i.priority_id, i.category_id, i.fixed_version_id, v.project_id AS version_project
 """
 COLUMNS = """
     SELECT i.id, i.is_private, i.project_id, p.name AS project_name, i.tracker_id, tr.name AS tracker_name,
@@ -143,29 +138,31 @@ class Access:
         projects = [pid, *(_id(row[0]) for row in peers)]
         return access_for_projects(db, projects, self.caller, issue_projects=set(projects), time_projects=set())
 
-    def visible(self) -> tuple[str, list[int]]:
+    def visible(self, alias="i") -> tuple[str, list[int]]:
+        if alias not in ("i", "sub"):
+            raise ValueError("Unknown issue table")
         clauses, args = [], []
         for visibility in ("public", "all", "default", "own"):
             projects = [pid for pid, grants in self.trackers.items() if grants.get(visibility, ()) is None]
             scoped = []
             if projects:
-                scoped.append(f"i.project_id IN ({_marks(projects)})")
+                scoped.append(f"{alias}.project_id IN ({_marks(projects)})")
                 args.extend(projects)
             for pid, grants in self.trackers.items():
                 ids = grants.get(visibility)
                 if ids:
-                    scoped.append(f"(i.project_id=? AND i.tracker_id IN ({_marks(ids)}))")
+                    scoped.append(f"({alias}.project_id=? AND {alias}.tracker_id IN ({_marks(ids)}))")
                     args.extend((pid, *ids))
             if not scoped:
                 continue
             condition = "(" + " OR ".join(scoped) + ")"
             if visibility == "public":
-                condition += " AND i.is_private=FALSE"
+                condition += f" AND {alias}.is_private=FALSE"
             elif visibility in ("own", "default"):
-                own = """i.author_id=? OR i.assigned_to_id=? OR i.assigned_to_id IN (
+                own = f"""{alias}.author_id=? OR {alias}.assigned_to_id=? OR {alias}.assigned_to_id IN (
                     SELECT group_id FROM groups_users WHERE user_id=?)"""
                 args.extend([self.uid] * 3)
-                condition += " AND (" + ("i.is_private=FALSE OR " if visibility == "default" else "") + own + ")"
+                condition += " AND (" + (f"{alias}.is_private=FALSE OR " if visibility == "default" else "") + own + ")"
             clauses.append(condition)
         if len(args) > MAX_VALUES:
             raise ValueError("Too many tracker restrictions")
@@ -243,48 +240,6 @@ def access_for_projects(db: sqlite3.Connection, projects: list[int], caller: Cal
                     raise ValueError("Invalid issue visibility")
                 access.grant_issues(pid, role, issues)
     return access
-
-
-def valid_issue_order(value):
-    terms = value.split(",")
-    return 1 <= len(terms) <= 3 and all(
-        term.split(":")[0] in SORTS and re.fullmatch("[a-z_]+(?::asc|:desc)?", term) for term in terms
-    )
-
-
-def _sort(raw: str, group: str | None, group_field: tuple[str, int] | None) -> tuple[str, list]:
-    terms = raw.split(",")
-    if len(terms) > 3:
-        raise InvalidProjectQuery
-    order, bindings = [], []
-    group_direction = None
-    for term in terms:
-        field, _, direction = term.partition(":")
-        if direction not in ("asc", "desc", ""):
-            raise InvalidProjectQuery
-        suffix = " DESC" if direction == "desc" else " ASC"
-        if field == group:
-            group_direction = group_direction or suffix
-        elif field in SORTS:
-            order.append(SORTS[field] + suffix)
-            if field == "parent":
-                # Rails reverses the root order only. Children always follow their ancestors.
-                order.append("i.lft ASC")
-        else:
-            raise InvalidProjectQuery
-    if group:
-        if group in GROUPS:
-            expression = SORTS[group]
-        elif group_field is not None:
-            expression, field_id = group_field
-            bindings.append(field_id)
-        else:
-            raise ValueError("Unsupported grouping column")
-        default = " DESC" if group == "priority" else " ASC"
-        order.insert(0, expression + (group_direction or default))
-    if not any(term.startswith("i.id ") for term in order):
-        order.append("i.id DESC")
-    return ", ".join(order), bindings
 
 
 def _principal_filter(field: str, value: str, args: list, access: Access) -> str:
@@ -644,8 +599,11 @@ def _collection_scope(db, access, settings, project_id, params, direct, clauses,
     if session and project_id is None and any(params.get(k, "")[:1].isdigit() for k in ("author_id", "assigned_to_id")):
         if not session.user_directory or not access.caller.admin:
             raise ProjectUnavailable
-    group = group_field = None
-    if default_list is not None:
+    group = params.get("group_by") or None
+    if group and (group not in ordering.GROUPS or "query_id" in params or gantt or calendar):
+        raise InvalidProjectQuery
+    group_field = None
+    if default_list is not None and not group:
         selected = default_issue_query(db, access, project_id)
         if selected:
             # Carry the authorized ID to column selection, pagination and exports.
@@ -714,9 +672,10 @@ def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search,
         db, access, _issue_settings(db), project_id, params, _direct_conditions(params, True), clauses, args,
         issue_ids=issue_ids, session=session, search=search, language=language, explicit=explicit,
     )
-    order, order_args = _sort(params.get("sort", "id:desc"), group, field)
-    sql = "SELECT i.id" + BASE + LINKS + " WHERE " + " AND ".join(clauses) + " ORDER BY " + order + " LIMIT 501"
-    return [_id(row[0]) for row in db.execute(sql, (*args, *order_args))]
+    order = ordering.build(db, access, params.get("sort", "id:desc"), group, field)
+    sql = "SELECT i.id" + BASE + LINKS + order.joins + " WHERE " + " AND ".join(clauses)
+    return [_id(row[0]) for row in db.execute(sql + " ORDER BY " + order.sql + " LIMIT 501",
+                                               (*order.join_args, *args, *order.args))]
 
 
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
@@ -791,21 +750,23 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             if limit is None:
                 raise ValueError("Unsupported issue export limit")
         if gantt:
-            order, order_args = "p.lft, i.id", ()
+            order = ordering.Order("p.lft, i.id")
         else:
-            order, order_args = _sort(params.get("sort", "id:desc"), group, group_field)
+            order = ordering.build(db, access, params.get("sort", "id:desc"), group, group_field)
+        source = BASE + LINKS + order.joins
+        bindings = (*order.join_args, *args)
         where = " WHERE " + " AND ".join(clauses)
         if render_feed:
             # Feed limits apply to the entire authorized query, independently of list pagination.
-            return render_feed(db, access, project_id, settings, BASE + LINKS, where, args, order, order_args)
+            return render_feed(db, access, project_id, settings, source, where, bindings, order.sql, order.args)
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}
         columns = LIST_COLUMNS if render_list else COLUMNS
         if gantt:
-            columns += ", i.fixed_version_id, v.project_id AS version_project, v.effective_date, v.status AS version_status"
-        cursor = db.execute(columns + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
-                            (*args, *order_args, limit, offset))
+            columns += ", v.effective_date, v.status AS version_status"
+        cursor = db.execute(columns + source + where + " ORDER BY " + order.sql + " LIMIT ? OFFSET ?",
+                            (*bindings, *order.args, limit, offset))
         rows = cursor if exporting else cursor.fetchall()
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired

@@ -9,7 +9,7 @@ from python_core_activity import scope
 from python_core_auth import authenticated_snapshot
 from python_core_field_forms import StaleField, revision
 from python_core_issue_bulk_form import page
-from python_core_issues import SORTS
+from python_core_issue_order import SORTS
 from python_core_my_blocks import issue_options, query_choices, render_block
 from python_core_my_layout import COLUMNS, DEFAULT_COLUMNS, GROUPS, TITLES, Layout, kind
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
@@ -106,6 +106,7 @@ def _controls(layout, group, index, block, options, start_form, queries, allowed
                          f'{COLUMNS[col]}</label>')
         parts.append("</fieldset><button>Save columns</button></form>")
         choices = [(f"{key}:{direction}", f"{COLUMNS.get(key, 'ID')} · {label}") for key in SORTS
+                   if key == "id" or key in options.get("available", COLUMNS)
                    for direction, label in (("asc", "Ascending"), ("desc", "Descending"))]
         current = options.get("sort")
         if current and current not in dict(choices):

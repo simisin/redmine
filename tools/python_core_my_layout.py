@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from python_core_issue_columns import LABELS, PRIVATE_COLUMN, TIME_COLUMNS
-from python_core_issues import valid_issue_order
+from python_core_issue_order import valid_issue_order
 from python_core_projects import InvalidProjectQuery
 from python_core_user_preferences import _sections, write_sections
 from python_core_user_writes import _preferences

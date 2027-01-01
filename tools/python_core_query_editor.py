@@ -19,9 +19,10 @@ from python_core_issue_columns import _preferences, _selection, choices
 from python_core_issue_includes import _rows
 from python_core_issue_links import HISTORY
 from python_core_ranges import QueryDates
-from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
+from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls, order_options
+from python_core_issue_order import valid_issue_order
 from python_core_issues import (
-    GROUPS, _collection_scope, editor_snapshot, project_access, project_scope, schedule_allowed, valid_issue_order,
+    _collection_scope, editor_snapshot, project_access, project_scope, schedule_allowed,
 )
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
 from python_core_queries import QUERY_FIELD, saved_filters, saved_query, saved_sort
@@ -75,7 +76,6 @@ legend{font-weight:650}fieldset label{display:inline-flex;align-items:center;mar
 .picker{padding:.6rem}form p{margin:0;flex-basis:100%}.danger{color:#932c22}
 .danger button{background:#932c22}.danger form{padding:0;border:0}form:has([role=alert]){border-color:#932c22}
 """
-GROUPS_MENU = {"": "No grouping", **{key: key.replace("_", " ").capitalize() for key in sorted(GROUPS)}}
 ROLE_FIELD = "query[role_ids][]"
 DIRECTORIES = {**project_forms.TARGETS, "UserQuery": ("users", "Users")}
 GANTT_FIELDS = {*chart.RANGE_INPUTS, *chart.DISPLAY}
@@ -93,7 +93,7 @@ def _validate_text(value):
 def _options(db, access, pid, params, *, schedule, browser, projects, explicit=None):
     order = params.get("sort", "id:desc")
     if (order not in SORT and not (browser and valid_issue_order(order))
-            or params.get("author_id", "me") != "me" or params.get("group_by", "") not in GROUPS_MENU
+            or params.get("author_id", "me") != "me"
             or (params.get("assigned_to_id", "") not in ("", "me", "*", "!*")
                 and not params["assigned_to_id"].startswith(tuple(HISTORY)))
             or params.get("watcher_id", "me") != "me" or params.get("default_columns", "1") != "1"):
@@ -104,6 +104,10 @@ def _options(db, access, pid, params, *, schedule, browser, projects, explicit=N
     if len(subject) > (256 if "search_field" in params else 128):
         raise InvalidProjectQuery
     trackers, available, selected, custom = choices(db, access, pid, params)
+    sorts, groups = order_options(available)
+    if params.get("group_by", "") not in groups or any(
+            term.split(":")[0] not in available and term.split(":")[0] != "id" for term in order.split(",")):
+        raise InvalidProjectQuery
     controls = filter_controls(db, params, trackers, editor=True)
     if explicit is None:
         records = time_filters.available(db, access, pid, params, issue=True)
@@ -118,8 +122,8 @@ def _options(db, access, pid, params, *, schedule, browser, projects, explicit=N
         flags = chart.DEFAULTS | chart.display_inputs(params)
         for key, label in chart.DISPLAY.items():
             controls += _select(key, label, {"0": "Hide", "1": "Show"}, flags[key])
-    controls += _select("sort", "Sort by", SORT if order in SORT else {**SORT, order: order}, order)
-    controls += _select("group_by", "Group by", GROUPS_MENU, params.get("group_by", ""))
+    controls += _select("sort", "Sort by", sorts if order in sorts else {**sorts, order: order}, order)
+    controls += _select("group_by", "Group by", groups, params.get("group_by", ""))
     checked = " checked" if "default_columns" in params else ""
     controls += (f'<label class="watch"><input type="checkbox" name="default_columns" value="1"{checked}>'
                  'Reset columns to site defaults on save</label>')
@@ -494,7 +498,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         time = kind == "TimeEntryQuery"
         if "t[]" in params and (time or schedule):
             raise InvalidProjectQuery
-        issue_filters = FILTERS | {"issue_id", "t[]"}
+        issue_filters = FILTERS | {"issue_id", "t[]", "group_by"}
         if browser:
             issue_filters.add("author_id")
         custom = time_filters.names(params, issue=not time)

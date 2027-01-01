@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""IssueQuery ordering shared by the list, feeds, navigation and personal blocks."""
+
+import re
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from python_core_projects import InvalidProjectQuery, global_permission, timestamp, user_order
+from python_core_ranges import QueryDates
+from python_core_text import journal_scope
+
+SIMPLE = {
+    "id": "i.id", "subject": "i.subject", "project": "p.name", "tracker": "tr.position",
+    "status": "s.position", "priority": "pr.position", "created_on": "i.created_on",
+    "updated_on": "i.updated_on", "closed_on": "i.closed_on", "start_date": "i.start_date",
+    "due_date": "i.due_date", "estimated_hours": "i.estimated_hours", "category": "c.name",
+    "done_ratio": "i.done_ratio", "is_private": "i.is_private",
+    "estimated_remaining_hours": "COALESCE(i.estimated_hours,0) * (100 - COALESCE(i.done_ratio,0)) / 100.0",
+}
+PEOPLE = {"author": "issue_author", "assigned_to": "assignee", "last_updated_by": "last_editor"}
+SPENT = ("spent_hours", "total_spent_hours")
+TIMESTAMPS = ("created_on", "updated_on", "closed_on")
+SORTS = (*SIMPLE, *PEOPLE, "parent", "fixed_version", "total_estimated_hours", *SPENT)
+GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", "due_date", "done_ratio",
+          "author", "assigned_to", "fixed_version", "is_private", *TIMESTAMPS}
+
+
+def valid_issue_order(value):
+    terms = value.split(",")
+    return 1 <= len(terms) <= 3 and all(
+        term.split(":")[0] in SORTS and re.fullmatch("[a-z_]+(?::asc|:desc)?", term) for term in terms
+    )
+
+
+def private_allowed(db, access):
+    return any(global_permission(db, access.caller, permission)
+               for permission in ("set_issues_private", "set_own_issues_private"))
+
+
+def day(value, zone):
+    if value is None:
+        return None
+    return datetime.fromisoformat(timestamp(value)).astimezone(zone or UTC).date().isoformat()
+
+
+def _day_sql(db, uid, column, args):
+    zone = QueryDates(db, uid).zone or UTC
+    if zone is UTC:
+        return f"DATE({column})"
+    engine = getattr(db, "engine", None)
+    if engine == "postgresql":
+        args.append(zone.key)
+        return f"CAST(({column} AT TIME ZONE 'UTC') AT TIME ZONE ? AS date)"
+    if engine == "mysql":
+        if not db.execute("SELECT CONVERT_TZ('2001-01-01 00:00:00','+00:00',?)", (zone.key,)).fetchone()[0]:
+            raise ValueError("Missing MySQL time zone tables")
+        args.append(zone.key)
+        return f"DATE(CONVERT_TZ({column},'+00:00',?))"
+    db.create_function("issue_day", 1, lambda stamp: day(stamp, zone), deterministic=True)
+    return f"issue_day({column})"
+
+
+@dataclass
+class Order:
+    sql: str
+    joins: str = ""
+    join_args: list = field(default_factory=list)
+    args: list = field(default_factory=list)
+
+
+def _join_people(db, access, fields, order):
+    people = fields & PEOPLE.keys()
+    if not people:
+        return {}
+    settings = db.execute("SELECT value FROM settings WHERE name='user_format' LIMIT 2").fetchall()
+    if len(settings) > 1:
+        raise ValueError("Ambiguous user format")
+    fmt = settings[0][0] if settings else None
+    result = {}
+    for name, alias in PEOPLE.items():
+        if name not in people:
+            continue
+        if name == "last_updated_by":
+            scope = journal_scope(access.roles, order.join_args, access.caller)
+            key = f"(SELECT j.user_id {scope} ORDER BY j.id DESC LIMIT 1)"
+        else:
+            key = f"i.{name}_id"
+        order.joins += f" LEFT JOIN users {alias} ON {alias}.id={key} "
+        result[name] = user_order(fmt, alias)
+    return result
+
+
+def _hours_sql(access, name, args):
+    subtree = "sub.root_id=i.root_id AND sub.lft>=i.lft AND sub.rgt<=i.rgt"
+    if name == "total_estimated_hours":
+        visible, bindings = access.visible("sub")
+        args.extend(bindings)
+        return ("(SELECT COALESCE(SUM(sub.estimated_hours),0) FROM issues sub "
+                f"WHERE {subtree} AND {visible})")
+    if not access.show_hours:
+        raise InvalidProjectQuery
+    # Never use a subtree sum to order a row whose time column is unavailable.
+    marks = ",".join("?" for _ in access.show_hours)
+    args.extend(access.show_hours)
+    scope, bindings = access.time_scope()
+    args.extend(bindings)
+    source = "time_entries t"
+    match = "t.issue_id=i.id"
+    if name == "total_spent_hours":
+        source += " JOIN issues sub ON sub.id=t.issue_id"
+        match = subtree
+    return (f"CASE WHEN i.project_id IN ({marks}) THEN "
+            f"(SELECT COALESCE(SUM(t.hours),0) FROM {source} WHERE {match} AND {scope}) END")
+
+
+def build(db, access, raw, group, custom):
+    terms = raw.split(",")
+    if not 1 <= len(terms) <= 3:
+        raise InvalidProjectQuery
+    keys = []
+    for term in terms:
+        name, sep, direction = term.partition(":")
+        if (sep and direction not in ("asc", "desc")) or name not in SORTS and name != group:
+            raise InvalidProjectQuery
+        keys.append((name, " DESC" if direction == "desc" else " ASC"))
+    if group:
+        if group not in GROUPS and custom is None:
+            raise ValueError("Unsupported grouping column")
+        default = " DESC" if group in (*TIMESTAMPS, "priority") else " ASC"
+        direction = next((suffix for key, suffix in keys if key == group), default)
+        keys = [(group, direction)] + [(key, suffix) for key, suffix in keys if key != group or key in TIMESTAMPS]
+
+    order = Order("")
+    fields = {key for key, _ in keys}
+    if "is_private" in fields and not private_allowed(db, access):
+        raise InvalidProjectQuery
+    people = _join_people(db, access, fields, order)
+    if "fixed_version" in fields:
+        marks = ",".join("?" for _ in access.trackers) or "NULL"
+        order.joins += f" LEFT JOIN versions target ON target.id=i.fixed_version_id AND target.project_id IN ({marks}) "
+        order.join_args.extend(access.trackers)
+    columns = []
+    for index, (name, suffix) in enumerate(keys):
+        if index == 0 and custom:
+            expression, field_id = custom
+            order.args.append(field_id)
+        elif index == 0 and group in TIMESTAMPS:
+            expression = _day_sql(db, access.uid, SIMPLE[group], order.args)
+        elif name in people:
+            columns.extend(key + suffix for key in people[name])
+            continue
+        elif name == "fixed_version":
+            columns.extend(key + suffix for key in ("CASE WHEN target.effective_date IS NULL THEN 1 ELSE 0 END",
+                                                    "target.effective_date", "target.name", "target.id"))
+            continue
+        elif name == "parent":
+            columns.extend(("i.root_id" + suffix, "i.lft ASC"))
+            continue
+        elif name in SPENT or name == "total_estimated_hours":
+            expression = _hours_sql(access, name, order.args)
+        else:
+            expression = SIMPLE[name]
+        columns.append(expression + suffix)
+    if "id" not in fields:
+        columns.append("i.id DESC")
+    order.sql = ", ".join(columns)
+    return order

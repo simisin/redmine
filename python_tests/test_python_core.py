@@ -23394,6 +23394,126 @@ Last & final' WHERE id=1;
             self.assertEqual(200, saved.status_code)
             self.assertNotIn('class="issue-totals"', saved.text)
 
+    async def test_issue_order_people_saved_groups_navigation_and_exports(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE trackers SET fields_bits=0 WHERE id=1;
+            UPDATE users SET firstname='Zoe & Sam',lastname='Able' WHERE id=21;
+            UPDATE users SET firstname='Ana',lastname='West' WHERE id=23;
+            INSERT INTO settings VALUES('user_format','lastname_firstname'),('feeds_limit','1');
+            UPDATE issues SET assigned_to_id=author_id,status_id=2 WHERE id IN (1,5);
+            INSERT INTO journals VALUES(6,'Issue',5,23,'Another update','2025-01-01','2025-01-01',NULL,0);
+            UPDATE queries SET group_by='author',sort_criteria='---\n- - assigned_to\n  - desc\n' WHERE id=1;
+        """)
+        base = "/projects/1/issues"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            page = await client.get(base + "?query_id=1&limit=1&c[]=subject")
+            self.assertEqual(200, page.status_code)
+            self.assertIn('Author · Able Zoe &amp; Sam', page.text)
+            self.assertIn('id="issue-1"', page.text)
+            self.assertNotIn('id="issue-5"', page.text)
+            self.assertIn('rel="next" title="#5"', (await client.get("/issues/1")).text)
+            second = await client.get(base + "?query_id=1&limit=1&page=2")
+            self.assertIn('Author · West Ana', second.text)
+            order = "?sort=assigned_to:desc&c[]=subject"
+            csv = await client.get(base + ".csv" + order)
+            self.assertEqual("5,Visible child", csv.text.splitlines()[1])
+            atom = await client.get(base + ".atom?sort=assigned_to:desc")
+            self.assertIn("Visible child", atom.text)
+            self.assertNotIn("Paint &amp;", atom.text)
+            self.db.executescript("UPDATE settings SET value='firstname' WHERE name='user_format';")
+            changed = await client.get(base + "?query_id=1&limit=1")
+            self.assertIn('id="issue-5"', changed.text)
+            self.assertNotIn('id="issue-1"', changed.text)
+            grouped = await client.get(base + "?group_by=assigned_to&sort=assigned_to:desc")
+            self.assertEqual(200, grouped.status_code)
+            self.assertIn('Assignee · Zoe &amp; Sam', grouped.text)
+            self.assertLess(grouped.text.index('id="issue-1"'), grouped.text.index('id="issue-5"'))
+
+    async def test_issue_order_scopes_last_editor_time_and_private_flags(self):
+        oauth, key = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :set_issues_private\n- :view_private_notes\n' WHERE id=9;
+            UPDATE users SET firstname='Zoe' WHERE id=21;
+            UPDATE users SET firstname='Ana' WHERE id=23;
+            UPDATE issues SET rgt=6 WHERE id=1;
+            UPDATE issues SET root_id=1,parent_id=1,lft=2,rgt=3,estimated_hours=100 WHERE id=2;
+            UPDATE issues SET root_id=1,parent_id=1,lft=4,rgt=5,done_ratio=95 WHERE id=5;
+            INSERT INTO journals VALUES(5,'Issue',1,23,'Private update','2025-01-02','2025-01-02',NULL,1),
+                (6,'Issue',5,23,'Visible update','2025-01-02','2025-01-02',NULL,0);
+            UPDATE time_entries SET user_id=21 WHERE issue_id=1;
+        """)
+        base = "/projects/1/issues"
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            async def ids(order, auth=key):
+                result = await client.get(base + ".json?status_id=*&sort=" + order, headers=auth)
+                self.assertEqual(200, result.status_code)
+                return [item["id"] for item in result.json()["issues"]]
+
+            self.assertEqual([5, 1], await ids("last_updated_by,id", oauth))
+            self.assertEqual([1, 5], await ids("last_updated_by,id"))
+            self.assertEqual([5, 1], await ids("estimated_remaining_hours"))
+            self.assertEqual([1, 5], await ids("total_estimated_hours:desc"))
+            self.assertEqual([5, 1], await ids("spent_hours:desc"))
+            self.assertEqual([1, 5], await ids("total_spent_hours:desc"))
+            for name in ("spent_hours", "total_spent_hours", "is_private"):
+                denied = await client.get(base + "?sort=" + name, headers=oauth)
+                self.assertEqual(400, denied.status_code)
+            self.assertEqual(400, (await client.get(base + "?group_by=is_private", headers=oauth)).status_code)
+            self.db.executescript("""
+                UPDATE roles SET time_entries_visibility='own' WHERE id=9;
+                UPDATE oauth_access_tokens SET scopes='view_issues view_time_entries view_private_notes set_issues_private';
+                UPDATE issues SET is_private=1,author_id=21 WHERE id=5;
+            """)
+            self.assertEqual([1, 5], await ids("last_updated_by,spent_hours:desc", oauth))
+            self.assertEqual([5, 1], await ids("is_private:desc", oauth))
+            page = await client.get(base + "?status_id=*&group_by=is_private&sort=last_updated_by,total_spent_hours",
+                                    headers=oauth)
+            self.assertIn('Private · Yes', page.text)
+            self.assertLess(page.text.index('Private · No'), page.text.index('Private · Yes'))
+            self.db.executescript("UPDATE issues SET root_id=5,parent_id=NULL,lft=1,rgt=2 WHERE id=5;")
+            self.assertEqual([5, 1], await ids("total_estimated_hours:desc"))
+
+    async def test_issue_order_local_days_versions_and_saved_options(self):
+        password, _ = self._browser_query_login()
+        self.db.executescript("""
+            UPDATE issues SET created_on='2025-03-10 00:30:00',closed_on='2025-03-10 05:00:00' WHERE id=1;
+            UPDATE issues SET created_on='2025-03-09 15:01:00',closed_on='2025-03-10 01:00:00',fixed_version_id=10
+                WHERE id=5;
+            UPDATE versions SET effective_date='2024-01-01',name='Earlier <version>' WHERE id=10;
+        """)
+        base = "/projects/1/issues"
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            selection = "?status_id=*&group_by=created_on&sort=id"
+            page = await client.get(base + selection)
+            self.assertEqual(200, page.status_code)
+            self.assertEqual(1, page.text.count('class="issue-group"'))
+            self.assertIn("Created · 2025-03-10", page.text)
+            self.assertIn("Created · 2025-03-10", (await client.get(base + selection + "&page=2&limit=1")).text)
+            self.db.executescript("UPDATE user_preferences SET time_zone='America/New_York' WHERE user_id=21;")
+            eastern = await client.get(base + "?status_id=*&group_by=closed_on&sort=id")
+            self.assertIn("Closed · 2025-03-10", eastern.text)
+            self.assertIn("Closed · 2025-03-09", eastern.text)
+            self.assertLess(eastern.text.index('id="issue-1"'), eastern.text.index('id="issue-5"'))
+            version = await client.get(base + "?status_id=*&group_by=fixed_version&sort=closed_on")
+            self.assertIn("Target version · Earlier &lt;version&gt;", version.text)
+            self.assertLess(version.text.index('id="issue-5"'), version.text.index('id="issue-1"'))
+            path = "/projects/1/queries"
+            form = await client.get(path + "/new" + selection)
+            self.assertEqual(200, form.status_code)
+            self.assertIn('value="created_on" selected', form.text)
+            data = self._query_form_fields(form) | {"query[name]": "By day", "group_by": "created_on",
+                                                   "sort": "last_updated_by:desc", "status_id": "*"}
+            saved = await client.post(path, data=data, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(302, saved.status_code)
+            self.assertIn("Created · 2025-03-09", (await client.get(saved.headers["location"])).text)
+            for bad in ("sort=author:sideways", "sort=last_updated_by:", "group_by=spent_hours",
+                        "group_by=author&query_id=1", "sort=author,id,status,assigned_to"):
+                self.assertEqual(400, (await client.get(base + "?" + bad)).status_code)
+
     async def test_issue_list_hierarchy_columns_use_separate_time_and_issue_grants(self):
         oauth, key = self._issue_credentials()
         self._field_schema()

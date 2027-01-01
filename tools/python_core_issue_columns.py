@@ -10,11 +10,13 @@ from python_core_issue_file_display import IssueFile, file_values
 from python_core_issue_includes import MAX_ISSUE_PROSE, _rows, issue_prose, relations_for
 from python_core_issue_links import OTHER, RELATION_LABELS
 from python_core_issue_moves import allowed, editable
+from python_core_issue_order import GROUPS, TIMESTAMPS, day, private_allowed
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import (
     BASE, LINKS, LIST_COLUMNS, _hours, _issue_settings, _marks, descendant_estimates, done_ratio, spent_by_issue,
 )
-from python_core_projects import InvalidProjectQuery, global_permission, timestamp
+from python_core_projects import InvalidProjectQuery, timestamp
+from python_core_ranges import QueryDates
 from python_core_text import journal_scope
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -136,8 +138,7 @@ def optional_columns(db, access, projects):
     columns = {}
     if access.show_hours.intersection(projects):
         columns.update(TIME_COLUMNS)
-    if any(global_permission(db, access.caller, permission)
-           for permission in ("set_issues_private", "set_own_issues_private")):
+    if private_allowed(db, access):
         columns.update(PRIVATE_COLUMN)
     return columns
 
@@ -400,9 +401,25 @@ def related_table(db, access, links, language, thumbnails):
     return "".join(parts + ['</tbody></table></div>'])
 
 
-def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks, bulk_enabled=False, copy_enabled=False,
+def _group_value(group, row, settings, people, extra, access, dates):
+    if group in TIMESTAMPS:
+        label = day(row[group], dates.zone)
+        return label, label
+    if group == "fixed_version" and row["version_project"] not in access.trackers:
+        return None, None
+    label = value_for(group, row, settings, people, extra)
+    if group in ("author", "assigned_to", "project", "status", "tracker", "priority", "category", "fixed_version"):
+        return row[group + "_id"], label
+    return label, label
+
+
+def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks, group, bulk_enabled=False, copy_enabled=False,
           delete_enabled=False, thumbnails=None, menus=True, time_links=False):
-    people, extras = _extras(db, access, rows, selected, resolve, custom)
+    grouped = group in GROUPS
+    fields = set(selected) | {group} if grouped else selected
+    people, extras = _extras(db, access, rows, fields, resolve, custom)
+    dates = QueryDates(db, access.uid)
+    previous = object()
     inline = {key: label for key, label in selected.items() if key not in BLOCK_COLUMNS}
     prose = [key for key in selected if key in BLOCK_COLUMNS]
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
@@ -413,6 +430,13 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, blocks
     actions = set()
     for row in rows:
         iid = _id(row["id"])
+        if grouped:
+            key, value = _group_value(group, row, settings, people, extras[iid], access, dates)
+            if previous != key:
+                previous = key
+                label = (LABELS | PRIVATE_COLUMN)[group]
+                parts.append(f'<tr class="issue-group"><th colspan="{len(inline) + 1}">'
+                             f'{label} · {escape(value or "None")}</th></tr>')
         closed = " closed" if row["is_closed"] else ""
         private = '<span class="private">Private</span>' if row["is_private"] else ""
         checkbox = ""
