@@ -65,6 +65,10 @@ color:#135e58;padding:.08rem .6rem}.closed .state{background:#e9edf3;color:#4256
 .private{background:#fff1d9;color:#713b15;font-size:.8rem}
 progress{width:5rem;accent-color:#12675c}nav{font-size:.875rem}nav a{font-weight:650}
 .picker{min-width:0}.picker[open]{flex-basis:100%}.picker summary{font-weight:600;color:#155e9c}
+.total-options{display:flex;flex-wrap:wrap;gap:.5rem 1rem;padding:.6rem 0}
+.total-options label{display:flex;align-items:center;gap:.35rem;overflow-wrap:anywhere}
+.total-options input[type=checkbox]{flex:none;width:1rem;height:1rem}
+.issue-totals{padding:.75rem 1rem;border-left:4px solid #135e58;background:#e8f5f1;overflow-wrap:anywhere}
 #columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr));gap:.4rem 1rem;
 padding:.6rem 0}#columns div,#columns label{display:flex;align-items:center;gap:.35rem}
 #columns label{flex:1;cursor:pointer}#columns button{background:#e8f0f7;color:#224f73;padding:.3rem .7rem}
@@ -185,7 +189,7 @@ def record_controls(db, access, pid, params):
     return record_filters.controls(fields, params)
 
 
-def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total):
+def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total, total_picker):
     parts = [f'<form method="get" action="{base}">']
     if bulk_selection(params):
         parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">'
@@ -209,6 +213,7 @@ def _controls(db, access, pid, base, params, limit, group, page_sizes, trackers,
     parts.append(_select("sort", "Sort within groups" if group else "Sort by", sorts, sort))
     parts.append(_select("per_page", "Per page", sizes, str(limit)))
     parts.append(_column_picker(available, selected))
+    parts.append(total_picker)
     parts.append('<button type="submit">Apply</button>')
     if save_action:
         parts.append(f'<button type="submit" formaction="{save_action}">Save query</button>')
@@ -306,9 +311,10 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if queries_enabled:
         parts.append(saved_links(db, access, pid, base))
     trackers, available, selected, custom = choices(db, access, pid, params)
+    total_picker, total_fields = totals.picker(db, params, available, custom)
     parts.append(_controls(db, access, pid, base, params, metadata["limit"], group, page_sizes, trackers, available,
-                           selected, save_action, metadata["total_count"]))
-    parts.append(totals.summary(db, access, params, available, custom, *selection))
+                           selected, save_action, metadata["total_count"], total_picker))
+    parts.append(totals.summary(db, access, total_fields, custom, *selection))
     parts.append(_navigation(base, params, **metadata))
     if rows:
         parts.append(table(db, access, rows, settings, resolve, selected, custom, base=base, bulk_enabled=bulk_enabled,
@@ -328,7 +334,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     return WikiDocument(content, "html", None, policy), access.uid, pid, metadata["limit"]
 
 
-def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=None, array_options=None):
+def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=None, array_options=None, issue_totals=False):
     if len(query) > (32768 if form else 8192):
         raise InvalidProjectQuery
     try:
@@ -336,6 +342,7 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=
                           max_num_fields=600 if form else 300, errors="strict")
     except ValueError as error:
         raise InvalidProjectQuery from error
+    pairs, requested = totals.parameters(pairs) if issue_totals else (pairs, {})
     if array_options is not None and any(k in ("f[]", "fields[]") for k, _ in pairs):
         options = array_options.copy()
         if fmt in ("csv", "pdf"):
@@ -344,12 +351,12 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=
             options.update(("encoding", "field_separator"))
         selection = arrays.browser_parameters(query, pairs, options, editor=form)
         if not search or ("set_filter", "1") not in pairs:
-            return selection
+            return selection | requested
         try:
             pairs = search_filters.normalize(pairs)
         except InvalidProjectQuery:
             # A validated list need not have the SearchHelper shape.
-            return selection
+            return selection | requested
     allowed = FILTERS | {"sort", "page", "per_page", "limit", "project_id", "query_id", "issue_id", "set_filter"}
     if fmt in ("csv", "pdf"):
         allowed.add("query_name")
@@ -365,7 +372,7 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False, dynamic=
     allowed.update(extra)
     if search:
         allowed.update(search_filters.FIELDS)
-    params = {}
+    params = requested
     for name, value in pairs:
         if name in repeated:
             if name == "project_values[]" and not value:
@@ -386,7 +393,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
                     delete_enabled=False, downloads=False, actions_enabled=True, session=None, navigation=None):
     fmt = route["format"]
-    params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, dynamic=ISSUE_FILTER,
+    params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, dynamic=ISSUE_FILTER, issue_totals=fmt != "atom",
                          search=session and session.search, array_options=LIST_OPTIONS | {"project_id"})
     record_filters.strip_empty(params, issue=True)
     for name in (*REPORT_FILTERS, *ISSUE_DATES, "issue_id", "author_id"):
@@ -474,7 +481,7 @@ def list_query(route, params, *, dashboard=False, profiles=False):
                 and not params.get("assigned_to_id", "").startswith(tuple(HISTORY)) and not principal("assigned_to_id"))
             or len(params.get("q", "")) > (256 if "search_field" in params else 128)):
         raise InvalidProjectQuery
-    omitted = {*arrays.array_keys(params), "c[]"}
+    omitted = {*arrays.array_keys(params), "c[]", "t[]"}
     api = {k: v for k, v in params.items() if k not in omitted}
     # A full selection of 100 IDs can exceed the API query budget even before filtering.
     issue_ids = ()

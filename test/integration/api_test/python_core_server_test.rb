@@ -804,6 +804,41 @@ class Redmine::ApiTest::PythonCoreServerTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'direct browser issue relations and totals round trip through Rails' do
+    with_issue_browser('QUERY_MODE' => 'edit', 'RELATION_MODE' => 'read') do |user, project, base|
+      User.current = user
+      first = Issue.generate!(:project => project, :tracker_id => 1, :estimated_hours => 2)
+      last = Issue.generate!(:project => project, :tracker_id => 1, :estimated_hours => 3.25)
+      relation = IssueRelation.create!(:issue_from => first, :issue_to => last, :relation_type => 'blocks')
+      path = "/projects/#{project.id}/queries"
+      form = browser_fields("#{path}/new?f[]=&t[]=estimated_hours", path)
+      attrs = {'query[name]' => 'Related work', 'sort' => 'id', 'f[]' => ['issue_id'],
+               'op[issue_id]' => '><', 'v[issue_id][]' => [first.id.to_s, last.id.to_s],
+               'c[]' => %w[subject relations], 't[]' => ['', 'estimated_hours']}
+      browse(path, form.merge(attrs), :status => 302)
+      saved = IssueQuery.find_by!(:project => project, :name => 'Related work')
+      assert_equal [:estimated_hours], saved.totalable_names
+      assert_equal [:subject, :relations], saved.column_names
+      assert_equal 5.25, saved.total_for(:estimated_hours)
+      url = "#{base}?query_id=#{saved.id}&limit=1"
+      page = browse(url)
+      assert_includes page.at_css('.issue-totals').text, 'Estimated hours: 5.25'
+      cell = "td[data-column='relations']"
+      assert_equal relation.to_s(first).downcase, page.at_css(cell).text.downcase
+      assert_equal "/issues/#{last.id}", page.at_css("#{cell} a")['href']
+      assert_equal relation.to_s(last).downcase, browse("#{url}&page=2").at_css(cell).text.downcase
+      assert_nil browse("#{url}&t[]=").at_css('.issue-totals')
+      member = "/queries/#{saved.id}"
+      edit = browser_fields("#{member}/edit", member)
+      browse(member, edit.merge(attrs).merge('t[]' => ['']), :status => 302)
+      assert_empty saved.reload.totalable_names
+      assert_nil browse(url).at_css('.issue-totals')
+    ensure
+      User.current = nil
+      saved&.destroy!
+    end
+  end
+
   test 'direct browser saved arrays retain Rails time grouping and hours' do
     with_time_browser do |user, project|
       @browser_queries = true

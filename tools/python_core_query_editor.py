@@ -7,6 +7,7 @@ from html import escape
 
 import python_core_filter_arrays as arrays
 import python_core_gantt_query as chart
+import python_core_issue_totals as totals
 import python_core_project_filters as project_filters
 import python_core_project_query_forms as project_forms
 import python_core_search_filters as search_filters
@@ -102,7 +103,7 @@ def _options(db, access, pid, params, *, schedule, browser, projects, explicit=N
     search_filters.validate(params, pid, editor=True)
     if len(subject) > (256 if "search_field" in params else 128):
         raise InvalidProjectQuery
-    trackers, available, selected, _ = choices(db, access, pid, params)
+    trackers, available, selected, custom = choices(db, access, pid, params)
     controls = filter_controls(db, params, trackers, editor=True)
     if explicit is None:
         records = time_filters.available(db, access, pid, params, issue=True)
@@ -139,7 +140,10 @@ def _options(db, access, pid, params, *, schedule, browser, projects, explicit=N
                           search=None, language=b"", explicit=explicit.copy())
         columns = None if use_defaults or "default_columns" in params else selected or ["id"]
         fields = literal_definition(explicit, order, columns, params.get("group_by"))
-    return controls + _column_picker(available, selected), fields
+    controls += _column_picker(available, selected)
+    if not schedule:
+        controls += totals.picker(db, params, available, custom)[0]
+    return controls, fields
 
 
 def _array_definition(db, access, pid, params, time, schedule, search):
@@ -179,10 +183,15 @@ def _definition(db, access, pid, params, time, schedule, browser, search):
 
 
 def _draft(db, access, pid, row, time, schedule, browser, search):
+    try:
+        requested = {} if time or schedule else totals.editable(row)
+    except (InvalidProjectQuery, ValueError):
+        return None, (None, None)
     params = time_queries.read_definition(db, access, row, browser=browser) if time else read_definition(
         db, access, row, schedule=schedule, browser=browser, search=search
     )
     if params is not None:
+        params.update(requested)
         try:
             controls, fields = _definition(db, access, pid, params, time, schedule, browser, search)
             if not browser or (saved_filters(fields[0], time_entries=time)
@@ -198,7 +207,7 @@ def _draft(db, access, pid, row, time, schedule, browser, search):
             columns = _preferences(row["column_names"])
             if "all_inline" in columns or len(columns) != len(set(columns)):
                 raise InvalidProjectQuery
-            params = arrays.inputs(saved_filters(row["filters"], time_entries=time))
+            params = arrays.inputs(saved_filters(row["filters"], time_entries=time)) | requested
             if columns:
                 params["c[]"] = columns
             params["sort"] = saved_sort(row["sort_criteria"], time_queries.DEFAULT_SORT if time else "id:desc")
@@ -396,9 +405,9 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         else:
             array_options.update({"page", "per_page", "limit", *chart.OPTIONS})
     params = _parameters(body if writing else query, form=writing, extra=extra | directory_fields,
-                         dynamic=QUERY_FIELD, array_options=array_options)
+                         dynamic=QUERY_FIELD, array_options=array_options, issue_totals=True)
     directory_kind = params.get("type") if params.get("type") in DIRECTORIES else None
-    if directory_kind and "f[]" in params:
+    if directory_kind and ("f[]" in params or "t[]" in params):
         raise InvalidProjectQuery
     if not directory_kind and params.keys() & directory_fields:
         raise InvalidProjectQuery
@@ -440,7 +449,8 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             operation = WriteOperation.DELETE_QUERY
         elif directory_kind in project_forms.TARGETS and route["id"]:
             operation = WriteOperation.UPDATE_PROJECT_QUERY
-        elif gantt and route["id"]:
+        elif route["id"] and (gantt or "t[]" in params):
+            # Gantt flags and issue totals share the same Rails query options column.
             operation = WriteOperation.UPDATE_GANTT_QUERY
     with editor_snapshot(path, credential, session, operation) as (db, caller):
         row = stored_query(db, route["id"]) if route["id"] else None
@@ -482,7 +492,9 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             return WriteResponse(409)
         base = f"/projects/{pid}" if pid else ""
         time = kind == "TimeEntryQuery"
-        issue_filters = FILTERS | {"issue_id"}
+        if "t[]" in params and (time or schedule):
+            raise InvalidProjectQuery
+        issue_filters = FILTERS | {"issue_id", "t[]"}
         if browser:
             issue_filters.add("author_id")
         custom = time_filters.names(params, issue=not time)
@@ -572,6 +584,8 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         options = None
         if gantt and fields is not None:
             options = chart.serialize_display(row["options"] if row else None, params)
+        elif fields is not None and "t[]" in params:
+            options = totals.serialize(row["options"] if row else None, params["t[]"])
         qid = save(db, caller, pid, row, name, description, int(visibility), chosen, fields, kind, options=options)
         if fields is None:
             return WriteResponse(302, location=target.encode())

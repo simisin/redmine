@@ -12,7 +12,7 @@ from pathlib import Path
 from python_catalog import WriteOperation, document
 from python_core_auth import authenticated_snapshot
 from python_core_issue_includes import RELATION_TYPES, relation_item
-from python_core_issue_links import REVERSE
+from python_core_issue_links import OTHER, REVERSE
 from python_core_issue_mail import enqueue_update
 from python_core_issues import project_access
 from python_core_journals import IssueJournals
@@ -20,8 +20,6 @@ from python_core_projects import InvalidProjectQuery
 from python_core_schedule import Schedule, circular
 from python_core_webhooks import enqueue_issue
 from python_core_writes import FieldError, WriteResponse, decode_body, unique_fields, validation_errors
-
-OTHER = {**REVERSE, **{v: k for k, v in REVERSE.items()}, "relates": "relates"}
 
 
 def _json(data):

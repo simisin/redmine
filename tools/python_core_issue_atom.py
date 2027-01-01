@@ -17,7 +17,7 @@ from python_trackers_route import _id
 
 def feed_path(key, params, changes):
     # The caller has already validated the project and list parameters.
-    filters = {k: v for k, v in params.items() if k not in ("c[]", "page", "limit")}
+    filters = {k: v for k, v in params.items() if k not in ("c[]", "t[]", "page", "limit")}
     if changes:
         base = "/issues/changes.atom"
         if key:
