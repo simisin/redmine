@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Opt-in issue status delivery for a dedicated, verified Rails deployment."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import secrets
+import stat
+import subprocess
+import time
+from typing import BinaryIO, Iterator
+
+from python_front_controller import PythonFrontController, ProxyLimits, valid_public_host
+from python_project_route import _sqlite_file
+from python_puma_launcher import launch_puma
+from python_puma_release import ReleasePin
+
+
+def _socket_identity(path: Path) -> tuple[int, int]:
+    info = path.lstat()
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600):
+        raise OSError("Unexpected supervised socket")
+    return info.st_dev, info.st_ino
+
+
+class _StatusFront(PythonFrontController):
+    """Keep the shared gate closed, including for adjacent JSON and XML routes."""
+
+    def __init__(self, *, child, ruby, database, socket, host, token, limits):
+        super().__init__(puma_socket=socket, http_puma_child=child, public_host=host,
+                         issue_status_database=database, issue_status_owner_mode=True,
+                         issue_status_owner_token=token, limits=limits)
+        self._ruby = ruby
+        self._socket_id = _socket_identity(socket)
+        self._database_id = _sqlite_file(database)[0]
+
+    def _check_peer(self) -> None:
+        child = self._http_puma_child
+        if (child.poll() is not None
+                or not (Path("/proc") / str(child.pid) / "exe").samefile(self._ruby)
+                or _socket_identity(self.puma_socket) != self._socket_id
+                or _sqlite_file(self.issue_status_database)[0] != self._database_id
+                or child.poll() is not None):
+            raise OSError("Supervised status peer changed")
+
+    def _supervised_status_request(self, headers):
+        values = dict(headers)
+        if (len(headers) != len(values)
+                or values.keys() - {b"host", b"accept", b"accept-encoding", b"user-agent"}
+                or values.get(b"host") != self.public_host
+                or values.get(b"accept-encoding") != b"identity"
+                or values.get(b"accept", b"*/*") not in (b"*/*", b"application/json")):
+            return False
+        self._check_peer()
+        return True
+
+    async def _issue_status_json_reply(self, *args):
+        result = await super()._issue_status_json_reply(*args)
+        if result[3]:
+            self._check_peer()
+        return result
+
+
+@contextmanager
+def supervised_issue_status_front(
+    *, root: Path, ruby: Path, database: Path, socket: Path, public_host: str,
+    release_pin: ReleasePin, gemfile_sha256: str, lock_sha256: str,
+    secret_key_base: str, output: BinaryIO, bundle_path: Path | None = None,
+    gem_paths: tuple[Path, ...] = (), limits: ProxyLimits | None = None,
+) -> Iterator[PythonFrontController]:
+    """Own one production Puma until the caller finishes serving the ASGI front."""
+    if (type(release_pin) is not ReleasePin or not release_pin.protected
+            or not public_host.isascii() or not valid_public_host(public_host)
+            or public_host != public_host.lower() or os.environ.get("TZ") != "UTC"):
+        raise ValueError("Expected a protected release, canonical host and UTC")
+    paths = dict(root=root, ruby=ruby, bundle_path=bundle_path, gem_paths=gem_paths)
+    token = secrets.token_urlsafe(48).encode("ascii")
+    database_id = database.stat()
+    child = launch_puma(
+        **paths, database=database, socket=socket, output=output,
+        gemfile_sha256=gemfile_sha256, lock_sha256=lock_sha256,
+        secret_key_base=secret_key_base, release_pin=release_pin,
+        status_approval=(public_host, token),
+    )
+    identity = None
+    try:
+        deadline = time.monotonic() + 45
+        while not socket.exists():
+            if child.poll() is not None or time.monotonic() >= deadline:
+                raise OSError("Supervised Puma startup failed")
+            time.sleep(0.05)
+        identity = _socket_identity(socket)
+        release_pin.verify_child(child, **paths)
+        front = _StatusFront(child=child, ruby=ruby, database=database, socket=socket,
+                             host=public_host, token=token, limits=limits)
+        if (front._socket_id != identity
+                or front._database_id != (database_id.st_dev, database_id.st_ino)):
+            raise OSError("Supervised resources changed on startup")
+        yield front
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+        if identity is not None and socket.exists() and _socket_identity(socket) == identity:
+            socket.unlink()

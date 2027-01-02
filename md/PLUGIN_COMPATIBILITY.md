@@ -106,6 +106,13 @@ and after socket readiness. It also compares the live child executable with
 the expected Ruby interpreter. Set an explicit absolute `BUNDLE_PATH` or
 `GEM_PATH` for the installed gems. The disposable fixture establishes
 neither release provenance nor deployment readiness.
+A second production-mode boot exercises the route-specific supervisor. The
+test first requires genuine rejection of the writable fixture. It simulates
+administrator ownership only during startup, keeping the file digests,
+live interpreter, socket and actual Rails approvals in place. It checks two
+marked requests, response bytes and headers, then one unmarked Rails request
+each for a cookie, XML and the adjacent tracker route. This fixture does
+not validate the permissions of an installed release.
 A wrong owner token must fail the test-only positive control; CI runs that real
 negative case as a separate check. This probe does not certify production
 Python owner promotion. All owned processes, sockets and databases are

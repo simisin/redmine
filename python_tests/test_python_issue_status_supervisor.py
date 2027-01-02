@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Route-specific checks for the opt-in supervised issue status service."""
+
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+import python_issue_status_supervisor as supervisor  # noqa: E402
+from python_puma_release import ReleasePin  # noqa: E402
+
+
+class SupervisedStatusTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        self.db = root / "db"
+        with sqlite3.connect(self.db) as database:
+            database.execute("CREATE TABLE example (id INTEGER)")
+        database.close()
+        self.path = root / "app.sock"
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(self.listener.close)
+        self.child = mock.Mock(pid=os.getpid())
+        self.child.poll.return_value = None
+        self.options = dict(
+            root=root, ruby=Path(sys.executable).resolve(), database=self.db, socket=self.path,
+            public_host="example.test", release_pin=ReleasePin("0" * 64),
+            gemfile_sha256="1" * 64, lock_sha256="2" * 64, secret_key_base="a" * 128,
+            output=None, gem_paths=(root,),
+        )
+        tz = mock.patch.dict(os.environ, TZ="UTC")
+        tz.start()
+        self.addCleanup(tz.stop)
+        launcher = mock.patch.object(supervisor, "launch_puma", side_effect=self.start)
+        self.launch = launcher.start()
+        self.addCleanup(launcher.stop)
+        verify = mock.patch.object(ReleasePin, "verify_child")
+        self.verify = verify.start()
+        self.addCleanup(verify.stop)
+        self.headers = [(b"host", b"example.test"), (b"accept-encoding", b"identity")]
+
+    def start(self, **_options):
+        self.listener.bind(str(self.path))
+        self.path.chmod(0o600)
+        return self.child
+
+    def test_no_unchecked_release_or_legacy_admission(self):
+        for pin in (None, ReleasePin("0" * 64, protected=False)):
+            with self.assertRaises(ValueError):
+                with supervisor.supervised_issue_status_front(**(self.options | {"release_pin": pin})):
+                    self.fail("unexpected front")
+        self.launch.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process identity")
+    def test_only_canonical_status_requests_can_use_the_private_token(self):
+        with supervisor.supervised_issue_status_front(**self.options) as front:
+            self.verify.assert_called_once()
+            self.assertFalse(front._owner_admitted())
+            host, token = self.launch.call_args.kwargs["status_approval"]
+            self.assertEqual(host, self.options["public_host"])
+            self.assertEqual(token, front.issue_status_owner_token)
+            self.assertEqual(len(token), 64)
+            self.assertTrue(front._supervised_status_request(self.headers))
+            for extra in ((b"accept", b"text/html"), (b"cookie", b"x"),
+                          (b"authorization", b"x"), (b"x-redmine-python-test", b"x"),
+                          (b"x-forwarded-for", b"x"), (b"range", b"bytes=0-9"),
+                          (b"accept-encoding", b"identity"), (b"content-length", b"0")):
+                self.assertFalse(front._supervised_status_request(self.headers + [extra]))
+            self.assertFalse(front._supervised_status_request(self.headers[:1]))
+            self.db.rename(self.db.with_suffix(".old"))
+            self.db.write_bytes(self.db.with_suffix(".old").read_bytes())
+            with self.assertRaises(OSError):
+                front._supervised_status_request(self.headers)
+        self.child.terminate.assert_called_once()
+        self.child.wait.assert_called_once()
+        self.assertFalse(self.path.exists())
+
+    def test_failed_readiness_reaps_child_and_preserves_replacement(self):
+        self.verify.side_effect = ValueError("changed release")
+        with self.assertRaisesRegex(ValueError, "changed release"):
+            with supervisor.supervised_issue_status_front(**self.options):
+                self.fail("unexpected front")
+        self.child.terminate.assert_called_once()
+        self.child.wait.assert_called_once()
+        self.assertFalse(self.path.exists())
+
+    def test_new_socket_at_same_path_is_never_removed(self):
+        with socket.socket(socket.AF_UNIX) as replacement:
+            with supervisor.supervised_issue_status_front(**self.options):
+                self.path.unlink()
+                replacement.bind(str(self.path))
+                self.path.chmod(0o600)
+            self.assertTrue(self.path.is_socket())

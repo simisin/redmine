@@ -288,6 +288,19 @@ class Redmine::ApiTest::PythonIssueStatusRouteTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'unregistered extra hook prevents private status approval' do
+    require_sqlite_candidate
+    with_owner_token do
+      Redmine::Plugin.stubs(:registered_plugins).returns({})
+      Redmine::PluginLoader.stubs(:directories).returns([])
+      Redmine::Hook.stubs(:listeners).returns([Object.new])
+      get '/issue_statuses.json', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+      assert_response :success
+      assert_nil response.headers[OWNER_HEADER]
+      assert_includes response.body, 'issue_statuses'
+    end
+  end
+
   test 'duplicate Rack ETag middleware refuses owner approval' do
     require_sqlite_candidate
     with_owner_token do

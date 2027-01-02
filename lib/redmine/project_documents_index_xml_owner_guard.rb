@@ -28,7 +28,7 @@ module Redmine
       'tools/python_project_route.py' => 'fc8515f9944e54546bd9f802c6150a3042f189b55df591d095f2ad9ce7a4c5c3',
       'app/models/document_category.rb' => '7a1b0bdf011f9b34c0051217356e6e9c83a34c79716312c0ede01bfb558aa778',
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
-      'tools/python_front_controller.py' => 'cdec530e624e9a89b8be04aeae684f51cd9603a5647a7a55a20261a55f153dc8',
+      'tools/python_front_controller.py' => '82b647c87ea717449fed6732acf32c678cd7e28de7d28e1506710157e38bb138',
       'tools/python_puma_transport.py' => 'e3bfd37f7a7ad1b7226836030201ba6c67ec36cee905225af8676386c8d549a4',
       'tools/python_project_documents_index_xml_route.py' => 'ce4d3d4d7af40408fbd1bad3675d40646142ce681e8cd95bb5eeec1b77340ee1',
     }.freeze

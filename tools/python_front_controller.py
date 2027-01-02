@@ -3178,6 +3178,9 @@ class PythonFrontController:
     def _owner_admitted(self) -> bool:
         return False
 
+    def _supervised_status_request(self, headers: list[tuple[bytes, bytes]]) -> bool:
+        return False
+
     @staticmethod
     async def _slot(semaphore: asyncio.Semaphore) -> None:
         try:
@@ -8353,7 +8356,9 @@ class PythonFrontController:
                 method, target, first_chunk, more, headers
             )
             if not self._owner_admitted():
-                json_owner_candidate = tracker_json_candidate = None
+                if not json_owner_candidate or not self._supervised_status_request(headers):
+                    json_owner_candidate = None
+                tracker_json_candidate = None
                 issue_priorities_xml_candidate = enumeration_xml_candidate = None
                 issue_priorities_json_candidate = time_entry_activities_json_candidate = None
                 document_categories_json_candidate = xml_owner_candidate = None

@@ -47,7 +47,8 @@ def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
                 gemfile_sha256: str, lock_sha256: str, secret_key_base: str,
                 output: BinaryIO, bundle_path: Path | None = None,
                 gem_paths: tuple[Path, ...] = (),
-                release_pin: ReleasePin | None = None) -> subprocess.Popen[bytes]:
+                release_pin: ReleasePin | None = None,
+                status_approval: tuple[str, bytes] | None = None) -> subprocess.Popen[bytes]:
     """Return an owned child. The supervisor handles readiness, logs and shutdown."""
     if sys.platform != "linux" or os.geteuid() == 0:
         raise ValueError("An unprivileged Linux supervisor is required")
@@ -84,6 +85,17 @@ def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
             _path(directory, directory=True)
         env["GEM_PATH"] = os.pathsep.join(map(str, gem_paths))
 
+    if status_approval is not None:
+        host, token = status_approval
+        if (type(release_pin) is not ReleasePin or not release_pin.protected
+                or not re.fullmatch(r"[a-z0-9.-]+(?::[0-9]{1,5})?", host)
+                or not re.fullmatch(rb"[a-zA-Z0-9_-]{64}", token)):
+            raise ValueError("A protected release and private status credentials are required")
+        env.update({
+            "REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER": "1",
+            "REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN": token.decode("ascii"),
+            "REDMINE_PYTHON_FRONT_ISSUE_STATUS_PUBLIC_HOST": host,
+        })
     if release_pin is not None:
         release_pin.verify(root=root, ruby=ruby, bundle_path=bundle_path, gem_paths=gem_paths)
 

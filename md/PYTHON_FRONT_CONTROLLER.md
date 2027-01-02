@@ -2,7 +2,7 @@
 
 The Python ASGI front controller forwards existing Redmine HTTP and WebSocket traffic to Rails over a private Unix socket. Authentication, sessions, CSRF, authorization, database writes, and unchanged Ruby plugins still execute in Rails. This is a migration entry point, not a completed Python rewrite.
 
-**Current production state:** Rails serves every public route. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the test-only two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
+**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver one JSON representation. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the test-only two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
 
 ## Supervised HTTP listener check
 
@@ -166,13 +166,47 @@ Only an empty-body `GET /issue_statuses.json` with no query is eligible. Rails h
 
 The real Rails SQLite integration test compares anonymous and API-key success responses, checks that an invalid key follows anonymous access when login is optional, and checks anonymous and invalid-key denial when login is required. The Python process receives only the committed test database path and the successful Rails body. A candidate does not make an independent authorization decision.
 
-### Opt-in Python ownership pilot for issue-status JSON
+### Supervised issue status JSON
 
-Set `REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER=1`, keep `REDMINE_PYTHON_FRONT_ISSUE_STATUS_SQLITE_DB` set to the guarded live SQLite file, and supply the same randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN` to both the Python front controller and the private Rails process. Set Rails `REDMINE_PYTHON_FRONT_ISSUE_STATUS_PUBLIC_HOST` to the exact configured Python public host and `TZ=UTC` in both processes. Store the token only in private process configuration. Owner mode validates the canonical SQLite file and token at startup; later file or data failures fall back per request. For WAL databases, start Rails and establish its connection first so that the guarded `-wal` and `-shm` files exist before Python starts; otherwise owner mode fails closed at startup. Unset owner mode and restart Python to return immediately to the existing Rails-first shadow candidate; unset the SQLite setting as well to use only Rails.
+Only the embedded Linux supervisor can opt into this service. Keep the
+ordinary CLI for plugin installations. Set TZ to UTC before starting Python.
+Use trusted, administrator-protected system Ruby libraries and an approved
+plugin-free deployment as described under [release verification](#verifying-the-installed-release).
+Supply the frozen gem paths, protected release pin, independent Gemfile and
+lock digests, private SQLite database, unused private socket, production
+secret and log stream. The supervisor must own the process for the lifetime
+of the ASGI application. Run this outside the event loop.
 
-Only a canonical, credential-free, empty-body, no-query `GET /issue_statuses.json` without conditional or range headers is eligible. A cookie, API key, Authorization, switch-user, remote-user, or client forwarding header uses ordinary Rails. Python strips all client-supplied private markers and sends its own marker to the owner-only Puma Unix socket. Rails runs its original authentication and authorization callbacks, selects the ordered statuses, and checks the anonymous SQLite/UTC profile, plugin absence, source and callback pins, and SQL-write guard. It returns a bodyless private approval binding the anonymous principal, count, and every rendered status field to a typed SHA-256 digest. Python verifies the same settings, principal, and bounded rows in one query-only SQLite snapshot, builds the exact JSON bytes, and obtains a second identical Rails approval before sending. The response uses the native JSON content type, exact length, `Cache-Control: max-age=0, private, must-revalidate`, a weak body ETag, and stable Rails security headers. Denial, changed data or authentication, installed plugins, unsafe files, stale approval, and unsupported requests use ordinary Rails. While owner mode is enabled, neither the former single-approval status owner nor the Rails-first status shadow candidate can re-promote a fallback. No Python authorization assertion replaces Rails' checks.
+```python
+from python_issue_status_supervisor import supervised_issue_status_front
+from python_puma_release import ReleasePin
 
-Issue-status JSON approval fallback rule: if either marked internal fetch returns 204 without any issue-status private approval header, make one ordinary unmarked Rails request and return its response. Apply this rule even if the marked 204 has unexpected public headers or body bytes. A markerless non-204 response remains single-pass; present but invalid private approval fields use the existing Rails fallback. Test both approval positions and check that the private marker never reaches the external response. Other routes may have different ordinary-204 callback contracts.
+with supervised_issue_status_front(
+    **deployment, public_host=host, release_pin=ReleasePin(approved_digest)
+) as app:
+    serve_asgi_with_direct_tls(app)
+```
+
+The example uses the embedding application's deployment settings and TLS
+server. Each boot generates its own private token. No legacy owner flag
+enables the service. A missing or mutable release pin prevents startup.
+The supervisor checks the live Ruby executable, socket and database identity.
+It stops and reaps its child on exit. Restart the ordinary service to roll back.
+
+Only a bodyless, query-free anonymous GET to `/issue_statuses.json` with the
+exact public Host and `Accept-Encoding: identity` qualifies. A single
+User-Agent and Accept of application/json or */* are optional. Other
+requests, including cookies, API keys, conditional headers, XML and other
+paths, receive ordinary Rails handling. The shared owner gate remains closed.
+
+Rails verifies the anonymous principal, authorization, settings, callbacks,
+middleware, listener profile, plugin absence and absence of writes. Python
+reads the approved rows in a bounded SQLite snapshot, serializes them and
+requires a second matching approval before delivery. A native non-204 reply
+passes through once. An ambiguous private 204, mismatched approvals or a
+failed read results in an empty 502 without replay. The route counter changes
+only on completed Python delivery. System libraries remain an operator trust
+assumption. Do not run untrusted code under the supervisor account.
 
 This pilot owns one JSON response representation while Rails remains an authentication and plugin sidecar. It has no PostgreSQL or MySQL owner mode, no plugin-owned JSON fields, and no ownership of XML, HTML, writes, issue data, or other API routes. The independent serializer is compared with real Rails responses in the SQLite test database; deployment-specific data and plugin behavior still require their own gates before broadening ownership.
 
