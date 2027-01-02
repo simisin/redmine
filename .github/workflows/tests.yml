@@ -84,7 +84,7 @@ jobs:
           # Production Active Storage requires non-writable ancestors.
           bridge_tmp="$(sudo mktemp -d /var/redmine-bridge.XXXXXXXX)"
           sudo chown "$(id -u):$(id -g)" "$bridge_tmp"
-          trap 'rmdir -- "$bridge_tmp"' EXIT
+          trap 'sudo rmdir -- "$bridge_tmp"' EXIT
           export TMPDIR="$bridge_tmp"
           "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" tools/plugin_contract_bridge_probe.py
           set +e
