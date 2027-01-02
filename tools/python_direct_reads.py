@@ -22,7 +22,9 @@ from python_core_issues import (
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, MembershipQuery, membership_document, role_document
 from python_core_projects import PROJECT_PATH, ProjectNotFound, ProjectQuery, ProjectUnavailable, project_document
 from python_core_queries import QUERY_PATH
+from python_core_resources import RESOURCE_PATH, ResourceQuery, resource_document
 from python_core_time_entries import TIME_PATH, TimeEntryQuery, time_entry_document
+from python_core_wiki import WIKI_PATH, WikiQuery, WikiRedirect, encoded_wiki_path, wiki_document
 from python_project_route import _owned_file, _sqlite_file
 
 
@@ -72,14 +74,62 @@ def _canonical_id(value: str) -> bool:
     return not value.startswith("0") and int(value) <= 2**63 - 1
 
 
-Selection = ProjectQuery | MembershipQuery | IssueQuery | TimeEntryQuery | QueryCatalog | None
+Selection = ProjectQuery | MembershipQuery | IssueQuery | TimeEntryQuery | QueryCatalog | ResourceQuery | WikiQuery | None
 
 
-def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, Selection]:
+def _project_key(key: str | None) -> None:
+    if key and (key in ("new", "autocomplete", "bulk_destroy") or key != key.lower()
+                or key.isdigit() and not _canonical_id(key)):
+        raise InvalidProjectQuery
+
+
+def _resource_selection(resource: re.Match[str], query: bytes, nometa: bool) -> tuple[str, ResourceQuery]:
+    _project_key(resource["key"])
+    detail = resource["category"] or resource["version"]
+    if (detail and not _canonical_id(detail)) or (nometa and (detail or resource["index"] == "wiki/index")):
+        raise InvalidProjectQuery
+    xml = resource["format"] == "xml"
+    if resource["index"] == "versions":
+        counter = "project_versions_index_xml" if xml else "versions"
+    elif resource["index"] == "issue_categories":
+        counter = "issue_categories_index_xml" if xml else "issue_categories"
+    elif resource["index"] == "wiki/index":
+        counter = "wiki_index_xml" if xml else "wiki_index"
+    else:
+        counter = "version_detail" if resource["version"] else "issue_category_detail"
+        if xml:
+            counter += "_xml"
+    return counter, ResourceQuery.parse(resource, query, nometa)
+
+
+def _wiki_selection(wiki: re.Match[str], path: bytes, query: bytes, nometa: bool) -> tuple[str, WikiQuery]:
+    _project_key(wiki["key"])
+    # Only the title may require percent encoding. Match the decoded ASGI path
+    # to the canonical bytes before looking up a page or revision.
+    if nometa or re.search(r"[%?#]", wiki["title"] or "") or encoded_wiki_path(wiki) != path:
+        raise InvalidProjectQuery
+    selection = WikiQuery.parse(wiki, query, strict=True)
+    if selection.version:
+        if not _canonical_id(selection.version):
+            raise InvalidProjectQuery
+        counter = "wiki_revision"
+    else:
+        counter = "wiki_detail" if wiki["title"] else "wiki_start"
+    return counter + ("_xml" if wiki["format"] == "xml" else ""), selection
+
+
+def _selection(path: bytes, route: str, query: bytes, nometa: bool) -> tuple[str, Selection]:
     """Keep URL parameters bound to the route and out of the legacy approval protocol."""
-    route = path.decode("ascii")
     if len(query) > 8192 or re.search(rb"%(?![0-9a-fA-F]{2})|%(?:00|0a|0d)", query, re.I):
         raise InvalidProjectQuery
+    wiki = WIKI_PATH.fullmatch(route)
+    if wiki:
+        return _wiki_selection(wiki, path, query, nometa)
+    if route != path.decode("ascii"):
+        raise InvalidProjectQuery
+    resource = RESOURCE_PATH.fullmatch(route)
+    if resource:
+        return _resource_selection(resource, query, nometa)
     catalog = QUERY_PATH.fullmatch(route)
     if catalog:
         counter = "queries_xml" if catalog[1] == "xml" else "queries_index"
@@ -91,9 +141,7 @@ def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, Selection]
     match = project or member or issue or time_entry
     if match:
         key = match["key"]
-        if key and (key in ("new", "autocomplete", "bulk_destroy") or key != key.lower()
-                    or key.isdigit() and not _canonical_id(key)):
-            raise InvalidProjectQuery
+        _project_key(key)
         xml = match["format"] == "xml"
         if project:
             if key and nometa:
@@ -171,6 +219,13 @@ class ReferenceRequest:
 
 
 def _document(db: sqlite3.Connection, request: ReferenceRequest, caller: Caller | None) -> bytes:
+    if isinstance(request.selection, ResourceQuery):
+        return resource_document(db, request.selection, caller, request.language)
+    if isinstance(request.selection, WikiQuery):
+        result = wiki_document(db, request.selection, caller, request.origin, None, request.language)
+        if isinstance(result, WikiRedirect):
+            raise ProjectUnavailable
+        return result
     if isinstance(request.selection, QueryCatalog):
         return query_document(db, request.selection, caller)
     if isinstance(request.selection, TimeEntryQuery):
@@ -234,7 +289,7 @@ class DirectReads:
         """Admit only direct Python reads. Never use this profile for private Rails approvals."""
         raw_path, separator, query = target.partition(b"?")
         if (method not in ("GET", "HEAD") or body or more or not target.isascii()
-                or path != raw_path.decode("ascii") or (separator and not query)):
+                or not isinstance(path, str) or (separator and not query)):
             return None
         values = dict(headers)
         if (len(values) != len(headers) or values.keys() - _REQUEST_HEADERS
@@ -258,8 +313,8 @@ class DirectReads:
         if key is not None and not re.fullmatch(rb"[0-9a-f]{40}", key):
             return None
         try:
-            counter, selection = _selection(raw_path, query, b"x-redmine-nometa" in values)
-        except InvalidProjectQuery:
+            counter, selection = _selection(raw_path, path, query, b"x-redmine-nometa" in values)
+        except (InvalidProjectQuery, UnicodeEncodeError):
             return None
         origin = "https://" + host.decode("ascii").removesuffix(":443")
         return ReferenceRequest(raw_path, counter, selection, origin, values.get(b"accept-language", b""),

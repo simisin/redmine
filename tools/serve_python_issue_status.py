@@ -112,7 +112,11 @@ def main(argv=None) -> None:
                          "issue_relation_detail", "issue_relation_detail_xml",
                          "time_entry_index", "time_entry_index_xml", "project_time_entry_index",
                          "project_time_entry_index_xml", "time_entry_detail", "time_entry_detail_xml",
-                         "queries_index", "queries_xml"):
+                         "queries_index", "queries_xml", "versions", "project_versions_index_xml",
+                         "version_detail", "version_detail_xml", "issue_categories", "issue_categories_index_xml",
+                         "issue_category_detail", "issue_category_detail_xml", "wiki_index", "wiki_index_xml",
+                         "wiki_start", "wiki_start_xml", "wiki_detail", "wiki_detail_xml",
+                         "wiki_revision", "wiki_revision_xml"):
                 count = getattr(app, f"{name}_owned_responses")
                 print(f"Completed Python {name} responses: {count}", file=sys.stderr)
         print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",

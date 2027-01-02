@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, LoginRequired, _identity, document
@@ -168,18 +169,35 @@ def categories(db: sqlite3.Connection, project: dict, category: str | None,
     return items
 
 
+@dataclass(frozen=True)
+class ResourceQuery:
+    route: re.Match[str]
+    show_count: bool
+
+    @classmethod
+    def parse(cls, route: re.Match[str], query: bytes, nometa: bool) -> ResourceQuery:
+        counted = route["index"] in ("issue_categories", "versions")
+        params = query_parameters(query, {"nometa"} if counted else set())
+        return cls(route, counted and not (nometa or params.get("nometa", "").strip()))
+
+
 def read_resource(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                   credential: tuple[bytes, bytes] | None = None, language: bytes = b"") -> bytes:
-    fmt = route["format"]
-    has_count = route["index"] in ("issue_categories", "versions")
-    params = query_parameters(query, {"nometa"} if has_count else set())
-    versions = route["index"] == "versions" or route["version"] is not None
+    selection = ResourceQuery.parse(route, query, nometa)
     with resource_snapshot(path, credential) as (db, caller):
-        if route["index"] == "wiki/index":
-            items = _wiki_pages(db, project_row(db, route["key"], caller), caller)
-            return document("wiki_pages", items, fmt)
-        items = _issue_resource(db, route, caller, versions, language)
-        if not has_count:
-            return document("version" if versions else "issue_category", items[0], fmt)
-        metadata = {} if nometa or params.get("nometa", "").strip() else {"total_count": len(items)}
-        return document(route["index"], items, fmt, **metadata)
+        return resource_document(db, selection, caller, language)
+
+
+def resource_document(db, selection: ResourceQuery, caller: Caller | None, language: bytes) -> bytes:
+    """Authorize the target project and resolve shared resources in the caller's snapshot."""
+    route = selection.route
+    fmt = route["format"]
+    versions = route["index"] == "versions" or route["version"] is not None
+    if route["index"] == "wiki/index":
+        items = _wiki_pages(db, project_row(db, route["key"], caller), caller)
+        return document("wiki_pages", items, fmt)
+    items = _issue_resource(db, route, caller, versions, language)
+    if not route["index"]:
+        return document("version" if versions else "issue_category", items[0], fmt)
+    metadata = {"total_count": len(items)} if selection.show_count else {}
+    return document(route["index"], items, fmt, **metadata)
