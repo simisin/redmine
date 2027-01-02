@@ -33,3 +33,7 @@ Ran the action's script in clean Ubuntu 24.04 containers:
 | Truncated package | Downloads that package again |
 | Package with wrong content | Retries without the cache and installs |
 | Superseded package version | Removed before saving |
+
+## Step 5 — Code review
+
+The first version named an entry only after its package versions. After a retry it could save an incomplete entry; the next run would complete it but could not save it again under the old name, so the incomplete entry stayed the newest. The name now also contains the run.

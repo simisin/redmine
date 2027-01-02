@@ -64,13 +64,15 @@ runs:
         packages="$(cd "$apt_cache/archives" && printf '%s\n' *.deb | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)"
         echo "key=redmine-apt-ubuntu-24.04-$packages" >> "$GITHUB_OUTPUT"
 
-    # Parallel jobs may try to save the same entry; all but one skip it.
+    # Entries cannot be overwritten, so the run makes the name unique: a repaired
+    # cache must become the newest one. Parallel jobs may try to save the same
+    # entry; all but one skip it.
     - name: Save Ubuntu packages
-      if: ${{ steps.apt.outputs.key != steps.apt-cache.outputs.cache-matched-key }}
+      if: ${{ !startsWith(steps.apt-cache.outputs.cache-matched-key, steps.apt.outputs.key) }}
       uses: actions/cache/save@v6
       with:
         path: /tmp/redmine-apt
-        key: ${{ steps.apt.outputs.key }}
+        key: ${{ steps.apt.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     - if: ${{ inputs.db-type == 'sqlite3' }}
       name: Prepare test database for sqlite3
