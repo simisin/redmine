@@ -38,6 +38,10 @@ class ReferenceRequestTests(unittest.TestCase):
             "issues/1": ("issue_detail", "issue_detail_xml"),
             "issues/2/relations": ("issue_relations", "issue_relations_index_xml"),
             "relations/2": ("issue_relation_detail", "issue_relation_detail_xml"),
+            "time_entries": ("time_entry_index", "time_entry_index_xml"),
+            "projects/1/time_entries": ("project_time_entry_index", "project_time_entry_index_xml"),
+            "time_entries/2": ("time_entry_detail", "time_entry_detail_xml"),
+            "queries": ("queries_index", "queries_xml"),
             "projects": ("projects_index", "projects_xml"),
             "projects/1/memberships": ("memberships_index", "memberships_index_xml"),
             "memberships/3": ("membership_detail", "membership_detail_xml"),
@@ -71,6 +75,26 @@ class ReferenceRequestTests(unittest.TestCase):
                     b"UPPER", b"a/b", b"a%20b"):
             self.assertIsNone(self.match(b"/projects/" + key + b".json"))
         self.assertIsNone(self.match(b"/projects.json?key=other", extra=(header,)))
+
+    def test_time_and_saved_query_profiles(self):
+        request = self.match(b"/projects/ecookbook/time_entries.xml?user_id=me&limit=5&page=2")
+        self.assertEqual("ecookbook", request.selection.route["key"])
+        self.assertEqual("me", request.selection.params["user_id"])
+        self.assertEqual((5, 5), (request.selection.limit, request.selection.offset))
+        for sort in (b"", b"+", b"%20"):
+            saved = self.match(b"/time_entries.json?query_id=10&sort=" + sort)
+            self.assertEqual({"query_id": "10"}, saved.selection.params)
+        catalog = self.match(b"/queries.json?type=time_entry_queries&limit=1")
+        self.assertEqual("TimeEntryQuery", catalog.selection.params["type"])
+        for path in (b"/time_entries/1.json?offset=1", b"/time_entries/0.xml", b"/time_entries/01.xml",
+                     b"/time_entries/9223372036854775808.json", b"/time_entries.json?user_id=2&query_id=1",
+                     b"/time_entries.json?user_id=2&user_id=3", b"/projects/1/time_entries.xml?project_id=2",
+                     b"/projects/01/time_entries.xml", b"/time_entries.xml?comments=%0A", b"/queries.xml?type=Query",
+                     b"/queries.xml?type=Project", b"/queries.json?key=value", b"/queries.json?limit=2&limit=1",
+                     b"/queries.json?type=TimeEntryQuery%00", b"/queries.json?limit=bad"):
+            with self.subTest(path=path):
+                self.assertIsNone(self.match(path))
+        self.assertIsNone(self.match(b"/time_entries/1.xml", extra=((b"x-redmine-nometa", b"1"),)))
 
     def test_queries_bind_to_the_path_and_list_options(self):
         request = self.match(b"/projects.json?limit=2&page=3&status=1%7C5&include=enabled_modules,trackers",

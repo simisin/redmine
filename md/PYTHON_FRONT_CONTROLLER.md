@@ -229,11 +229,12 @@ reaping Puma. Restart the ordinary front and Rails together to roll back.
 
 #### Direct reference reads
 
-With no feature flags, the protected HTTPS command enables 32 JSON and XML
+With no feature flags, the protected HTTPS command enables 40 JSON and XML
 representations. These cover the 14 catalog and role representations
 described below, project and membership lists and details, global and
-project issue lists, issue details and issue relation lists and details. For embedded
-use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
+project issue lists, issue details and issue relation lists and details. They also
+cover global and project time entry lists, time entry details and saved
+query lists. For embedded use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
 proxy and the embedding defaults are unchanged.
 
 1. On the approved plugin-free Redmine installation, a canonical
@@ -293,7 +294,21 @@ run again before conditional responses. Attachment includes use the approved
 HTTPS host for download links. When a thumbnail URL depends on the native
 image or PDF tools, the original request goes to Rails.
 
-All 32 representations support a single `X-Redmine-API-Key` header
+Use `/time_entries.json`, `/projects/{id-or-identifier}/time_entries.json`
+and `/time_entries/{id}.json` for time tracking. Each accepts XML as well.
+For example, `/time_entries.xml?user_id=me&sort=hours:desc` orders the
+caller's entries by duration. Time tracking permissions apply independently
+of issue visibility. An own-hours role sees entries for the worker, even
+when another user recorded the time. The same scope applies to row counts.
+
+Use `/queries.json` for saved issue queries or `/queries.xml?type=TimeEntryQuery`
+for time queries. Both endpoints accept either format. Python checks the
+query class, project and sharing rules before pagination. To apply a saved
+time query, pass its `query_id` to a time entry list. A blank `sort` preserves
+the saved order. Access is checked
+again when applying the query or revalidating an ETag.
+
+All 40 representations support a single `X-Redmine-API-Key` header
 with 40 lowercase hexadecimal characters. Python checks the active account
 and key in the same transaction as the data. Only keys with a usage
 timestamp less than 55 seconds old qualify. This leaves a margin before

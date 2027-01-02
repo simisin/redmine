@@ -134,6 +134,11 @@ after withdrawing access with the previously issued ETag. A request for
 attachment metadata that depends on native thumbnail support must reach
 the original Rails peer.
 
+The time tracking probe compares global and project lists, filters, metadata,
+entry details and saved queries. It changes the worker under an own-hours
+role, then transfers a private query to another user. Old ETags must stop
+matching and denied requests must reach the unmarked Rails peer.
+
 A simulated unavailable Python read on the original profile must restore two marked approvals.
 Activities with custom fields, built-in roles and missing records must each
 receive a single native response with no Python counter increment.

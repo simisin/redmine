@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
@@ -259,78 +260,110 @@ def time_items(db, rows, access: Access, settings: dict, language: bytes) -> dic
     return items
 
 
+@dataclass(frozen=True)
+class TimeEntryQuery:
+    route: re.Match[str] | dict
+    params: dict
+    explicit: dict | None
+    offset: int
+    limit: int
+    nometa: bool
+
+    @classmethod
+    def parse(cls, route, query: bytes, nometa: bool, *, listing=False, report=False, browser_arrays=None,
+              authenticated=False) -> TimeEntryQuery:
+        detail = route["id"]
+        allowed = PARAMS | {"group_by"} if listing else PARAMS
+        explicit = None
+        if detail:
+            params = query_parameters(query, set())
+        elif listing or report:
+            explicit = conditions(browser_arrays or {})
+            params = query_parameters(query, allowed, extra=TIME_CUSTOM_FIELD, max_fields=len(allowed) + custom.MAX_FILTERS)
+        else:
+            params, explicit = api_parameters(query, allowed, TIME_CUSTOM_FIELD, len(allowed))
+            # Rails applies only nonblank sort overrides, including for saved queries.
+            if "sort" in params and not params["sort"].strip():
+                del params["sort"]
+        if "group_by" in params and (params["group_by"] not in GROUPS or "query_id" in params):
+            raise InvalidProjectQuery
+        if listing or report:
+            if not authenticated:
+                raise LoginRequired
+            if "nometa" in params:
+                raise InvalidProjectQuery
+            for field in ("issue_id", "from", "to", "spent_on", "project.status", *ISSUE_TIME_FILTERS):
+                if params.get(field) == "":
+                    del params[field]
+            if "spent_on" in params and ("from" in params or "to" in params):
+                raise InvalidProjectQuery
+        if (route["key"] and "project_id" in params) or params.get("project_id") == "":
+            raise InvalidProjectQuery
+        offset, limit = pagination(params)
+        if "query_id" in params and (params.keys() & DIRECT or custom.names(params)):
+            raise InvalidProjectQuery
+        return cls(route, params, explicit, offset, limit, nometa)
+
+
 def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
                       credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None, session=None, browser_arrays=None):
-    detail = route["id"]
-    allowed = PARAMS | {"group_by"} if render_list else PARAMS
-    explicit = None
-    if detail:
-        params = query_parameters(query, set())
-    elif render_list or report:
-        explicit = conditions(browser_arrays or {})
-        params = query_parameters(query, allowed, extra=TIME_CUSTOM_FIELD, max_fields=len(allowed) + custom.MAX_FILTERS)
-    else:
-        params, explicit = api_parameters(query, allowed, TIME_CUSTOM_FIELD, len(allowed))
-    if "group_by" in params and (params["group_by"] not in GROUPS or "query_id" in params):
-        raise InvalidProjectQuery
-    if render_list or report:
-        if not credential and session is None:
-            raise LoginRequired
-        if "nometa" in params:
-            raise InvalidProjectQuery
-        for field in ("issue_id", "from", "to", "spent_on", "project.status", *ISSUE_TIME_FILTERS):
-            if params.get(field) == "":
-                del params[field]
-        if "spent_on" in params and ("from" in params or "to" in params):
-            raise InvalidProjectQuery
-    if (route["key"] and "project_id" in params) or params.get("project_id") == "":
-        raise InvalidProjectQuery
-    offset, limit = pagination(params)
-    if "query_id" in params and (params.keys() & DIRECT or custom.names(params)):
-        raise InvalidProjectQuery
-    metadata = {}
+    selection = TimeEntryQuery.parse(route, query, nometa, listing=render_list, report=report,
+                                     browser_arrays=browser_arrays, authenticated=bool(credential) or session is not None)
     source = session.snapshot(path) if session else resource_snapshot(path, credential)
     with source as (db, caller):
-        policy = db.execute(
-            "SELECT name,value FROM settings WHERE name IN ('default_language','user_format',"
-            "'force_default_language_for_anonymous','display_subprojects_issues') LIMIT 5"
-        ).fetchall()
-        settings = dict(policy)
-        if len(settings) != len(policy):
-            raise ValueError("Ambiguous time entry settings")
-        time_only = not (render_list or report)
-        access = project_access(db, time_only=time_only, caller=caller)
-        scope, args = access.time_scope()
-        clauses = [scope]
-        if detail:
-            if int(detail) > 2**63 - 1 or not db.execute("SELECT 1 FROM time_entries WHERE id=?", (detail,)).fetchone():
-                raise ProjectNotFound
-            clauses.append("t.id=?")
-            args.append(int(detail))
-            order = "t.id"
-        else:
-            key = route["key"] or params.get("project_id")
-            project_id = project_scope(db, key, access, time_entries=True)
-            order = _apply_list_query(db, project_id, params, settings, clauses, args, access, time_only, language,
-                                      explicit=explicit)
-        if browser_arrays:
-            params.update(browser_arrays)
-        predicate = " WHERE " + " AND ".join(clauses)
-        if report:
-            return report(db, access, project_id, params, settings, predicate, args)
-        where = BASE + predicate
-        if not (detail or nometa or params.get("nometa", "").strip()):
-            columns = "count(*), coalesce(sum(t.hours),0.0)" if render_list else "count(*)"
-            totals = db.execute("SELECT " + columns + where, args).fetchone()
-            metadata = {"total_count": totals[0], "offset": offset, "limit": limit}
-            if render_list:
-                return render_list(db, access, project_id, params, settings, predicate, args, order,
-                                   dict(metadata, hours=totals[1]))
-        rows = db.execute(COLUMNS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
-                          (*args, limit, offset)).fetchall()
-        if detail and not rows:
-            raise ProjectUnavailable if caller else LoginRequired
-        items = time_items(db, rows, access, settings, language)
-        if detail:
-            return document("time_entry", items[int(detail)], route["format"])
-        return document("time_entries", list(items.values()), route["format"], **metadata)
+        return time_entry_document(db, selection, caller, language, render_list=render_list,
+                                   report=report, browser_arrays=browser_arrays)
+
+
+def time_entry_document(db, selection: TimeEntryQuery, caller, language: bytes, *,
+                        render_list=None, report=None, browser_arrays=None):
+    """Use the same caller and snapshot for visibility, counts, entries and custom fields."""
+    route = selection.route
+    detail = route["id"]
+    offset, limit, nometa = selection.offset, selection.limit, selection.nometa
+    params = selection.params.copy()
+    explicit = selection.explicit.copy() if selection.explicit is not None else None
+    metadata = {}
+    policy = db.execute(
+        "SELECT name,value FROM settings WHERE name IN ('default_language','user_format',"
+        "'force_default_language_for_anonymous','display_subprojects_issues') LIMIT 5"
+    ).fetchall()
+    settings = dict(policy)
+    if len(settings) != len(policy):
+        raise ValueError("Ambiguous time entry settings")
+    time_only = not (render_list or report)
+    access = project_access(db, time_only=time_only, caller=caller)
+    scope, args = access.time_scope()
+    clauses = [scope]
+    if detail:
+        if int(detail) > 2**63 - 1 or not db.execute("SELECT 1 FROM time_entries WHERE id=?", (detail,)).fetchone():
+            raise ProjectNotFound
+        clauses.append("t.id=?")
+        args.append(int(detail))
+        order = "t.id"
+    else:
+        key = route["key"] or params.get("project_id")
+        project_id = project_scope(db, key, access, time_entries=True)
+        order = _apply_list_query(db, project_id, params, settings, clauses, args, access, time_only, language,
+                                  explicit=explicit)
+    if browser_arrays:
+        params.update(browser_arrays)
+    predicate = " WHERE " + " AND ".join(clauses)
+    if report:
+        return report(db, access, project_id, params, settings, predicate, args)
+    where = BASE + predicate
+    if not (detail or nometa or params.get("nometa", "").strip()):
+        columns = "count(*), coalesce(sum(t.hours),0.0)" if render_list else "count(*)"
+        totals = db.execute("SELECT " + columns + where, args).fetchone()
+        metadata = {"total_count": totals[0], "offset": offset, "limit": limit}
+        if render_list:
+            return render_list(db, access, project_id, params, settings, predicate, args, order,
+                               dict(metadata, hours=totals[1]))
+    rows = db.execute(COLUMNS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+                      (*args, limit, offset)).fetchall()
+    if detail and not rows:
+        raise ProjectUnavailable if caller else LoginRequired
+    items = time_items(db, rows, access, settings, language)
+    if detail:
+        return document("time_entry", items[int(detail)], route["format"])
+    return document("time_entries", list(items.values()), route["format"], **metadata)
