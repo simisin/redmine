@@ -28,6 +28,7 @@ import httpx
 
 from python_issue_status_route import issue_status_json
 from python_puma_launcher import launch_puma
+from python_puma_release import ReleasePin, release_digest
 from python_front_controller import (
     ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER,
     ISSUE_STATUS_JSON_COUNT_HEADER,
@@ -393,6 +394,7 @@ class Probe:
         self.residual_dir = Path("/dev/shm")
         self.residual_manifest: Path | None = None
         self.source_commit = "unverified"
+        self.production_pin: ReleasePin | None = None
         self.cleanup_stage = "not-started"
 
     @property
@@ -502,6 +504,11 @@ class Probe:
             "test:\n  adapter: sqlite3\n  database: " + str(database) + "\n"
         ).encode())
         require(_mode_600(self.tree / "config/database.yml"), "database-config-mode")
+        # Disposable CI trees are mutable. Record a consistency baseline before
+        # any Rails tasks run, never a trusted production release digest.
+        self.production_pin = ReleasePin(
+            release_digest(**self._production_paths(), protected=False), protected=False,
+        )
         env = self._env(database, plugin=True)
         self._run("rails-setup", ["bundle", "exec", "rake", "ci:setup"], env=env)
         self._run("rails-fixtures", ["bundle", "exec", "rake", "db:fixtures:load"], env=env)
@@ -543,24 +550,33 @@ class Probe:
             )
         return self._wait_for_puma(process, socket)
 
-    def start_production(self, database: Path, socket: Path) -> subprocess.Popen[bytes]:
-        _duration(self.run_deadline, 45, "whole-probe-deadline")
+    def _production_paths(self) -> dict:
         ruby = shutil.which("ruby")
         require(ruby is not None, "ruby-unavailable")
         bundle = os.environ.get("BUNDLE_PATH")
         paths = os.environ.get("GEM_PATH", "").split(os.pathsep)
+        return {
+            "root": self.worktree, "ruby": Path(ruby).resolve(strict=True),
+            "bundle_path": Path(bundle).resolve(strict=True) if bundle else None,
+            "gem_paths": tuple(Path(p).resolve() for p in paths if p and Path(p).is_dir()),
+        }
+
+    def start_production(self, database: Path, socket: Path) -> subprocess.Popen[bytes]:
+        _duration(self.run_deadline, 45, "whole-probe-deadline")
+        require(self.production_pin is not None, "missing-release-pin")
+        paths = self._production_paths()
         with self._log("puma-production") as output:
             process = launch_puma(
-                root=self.worktree, ruby=Path(ruby).resolve(), database=database,
+                **paths, release_pin=self.production_pin, database=database,
                 socket=socket, output=output, secret_key_base=secrets.token_hex(64),
                 gemfile_sha256=hashlib.sha256((self.source / "Gemfile").read_bytes()).hexdigest(),
                 lock_sha256=hashlib.sha256(self.lock_file.read_bytes()).hexdigest(),
-                bundle_path=Path(bundle).resolve() if bundle else None,
-                gem_paths=tuple(Path(p).resolve() for p in paths if p and Path(p).is_dir()),
             )
         self.processes.append(process)
         self.active_groups.add(process.pid)
-        return self._wait_for_puma(process, socket, production=True)
+        self._wait_for_puma(process, socket, production=True)
+        self.production_pin.verify_child(process, **paths)
+        return process
 
     def _wait_for_puma(self, process: subprocess.Popen[bytes],
                        socket: Path, *, production: bool = False) -> subprocess.Popen[bytes]:

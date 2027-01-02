@@ -100,8 +100,12 @@ the replacement socket before the new child's plugin fallback is checked.
 The probe also starts a separate production-mode Puma on the disposable
 SQLite database with a fresh secret. It requires identical issue status JSON
 from native Rails, a single unmarked supervised HTTP request and the direct
-Python renderer. The fixture uses local build inputs for consistency checks.
-It establishes neither release provenance nor deployment readiness.
+Python renderer. The fixture records a writable-tree digest before Rails setup and checks
+the same Ruby, application and dependency trees before production launch
+and after socket readiness. It also compares the live child executable with
+the expected Ruby interpreter. Set an explicit absolute `BUNDLE_PATH` or
+`GEM_PATH` for the installed gems. The disposable fixture establishes
+neither release provenance nor deployment readiness.
 A wrong owner token must fail the test-only positive control; CI runs that real
 negative case as a separate check. This probe does not certify production
 Python owner promotion. All owned processes, sockets and databases are
