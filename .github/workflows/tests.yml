@@ -64,6 +64,9 @@ jobs:
           ruby-version: ${{ matrix.ruby.version }}
 
       - name: Run tests
+        env:
+          # One process per runner core. Each worker gets its own database.
+          PARALLEL_WORKERS: 4
         run: |
           bin/rails test
 
