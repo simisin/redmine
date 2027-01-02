@@ -14,6 +14,8 @@ from typing import BinaryIO
 
 from python_puma_release import ReleasePin
 
+REFERENCE_JSON_ROUTES = ("trackers", "issue_priorities", "time_entry_activities", "document_categories")
+
 
 def _path(path: Path, *, directory: bool = False) -> None:
     if (not path.is_absolute() or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+", str(path))
@@ -48,7 +50,8 @@ def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
                 output: BinaryIO, bundle_path: Path | None = None,
                 gem_paths: tuple[Path, ...] = (),
                 release_pin: ReleasePin | None = None,
-                status_approval: tuple[str, bytes] | None = None) -> subprocess.Popen[bytes]:
+                status_approval: tuple[str, bytes] | None = None,
+                reference_tokens: dict[str, bytes] | None = None) -> subprocess.Popen[bytes]:
     """Return an owned child. The supervisor handles readiness, logs and shutdown."""
     if sys.platform != "linux" or os.geteuid() == 0:
         raise ValueError("An unprivileged Linux supervisor is required")
@@ -96,6 +99,18 @@ def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
             "REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN": token.decode("ascii"),
             "REDMINE_PYTHON_FRONT_ISSUE_STATUS_PUBLIC_HOST": host,
         })
+    if reference_tokens is not None:
+        if (status_approval is None or type(reference_tokens) is not dict
+                or set(reference_tokens) != set(REFERENCE_JSON_ROUTES)
+                or not all(type(value) is bytes and re.fullmatch(rb"[a-zA-Z0-9_-]{64}", value)
+                           for value in reference_tokens.values())
+                or len({token, *reference_tokens.values()}) != 1 + len(REFERENCE_JSON_ROUTES)):
+            raise ValueError("Expected distinct private reference credentials")
+        for route in REFERENCE_JSON_ROUTES:
+            prefix = f"REDMINE_PYTHON_FRONT_{route.upper()}"
+            env[f"{prefix}_OWNER"] = "1"
+            env[f"{prefix}_OWNER_TOKEN"] = reference_tokens[route].decode("ascii")
+            env[f"{prefix}_PUBLIC_HOST"] = host
     if release_pin is not None:
         release_pin.verify(root=root, ruby=ruby, bundle_path=bundle_path, gem_paths=gem_paths)
 

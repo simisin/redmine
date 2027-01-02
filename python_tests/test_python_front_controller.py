@@ -3460,6 +3460,26 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_status_owned_responses)
 
+    async def test_issue_status_rejects_mixed_reference_approval_on_either_leg(self):
+        _, _, _, front = self.prepare_issue_status_owner()
+        valid = self.issue_status_approval_headers()
+        mixed = valid + [(TRACKER_JSON_PREFLIGHT_HEADER, b"approved")]
+        for leg in (1, 2):
+            with self.subTest(leg=leg):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [
+                    *([(204, valid, [b""])] if leg == 2 else []),
+                    (204, mixed, [b""]),
+                    (200, [], [b"unexpected replay"]),
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=b"/issue_statuses.json",
+                    query=b"", chunks=[b""],
+                )
+                self.assert_json_fail_closed(output, leg, ISSUE_STATUS_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
+                self.assertEqual(0, front.issue_status_owned_responses)
+
     async def test_issue_status_owner_stripped_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
         native_headers = [

@@ -15,7 +15,7 @@ module Redmine
       'app/views/enumerations/index.api.rsb' => 'd4070c8a3a4ea9702e73a12dc991a4c8a7aac96278b33265134031d1fbdc24ba',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
       'lib/redmine/issue_priorities_xml_owner_guard.rb' => '14f3eea2706575edab6f20f7e5c9344ff905aeabedd87c55b652ede138c11716',
-      'lib/redmine/document_categories_json_owner_guard.rb' => '443f64171fa26930927fdf524ab2cbdc519abba069fded7c075b6eaa194d978c'
+      'lib/redmine/document_categories_json_owner_guard.rb' => '241ec18399603c8e25fd589f482acde369e46d8dc4030f66febc9a05c44e4132'
     }.freeze
 
     def self.current?(controller)

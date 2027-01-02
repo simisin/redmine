@@ -63,6 +63,9 @@ class SupervisedStatusTests(unittest.TestCase):
         with supervisor.supervised_issue_status_front(**self.options) as front:
             self.verify.assert_called_once()
             self.assertFalse(front._owner_admitted())
+            self.assertIsNone(self.launch.call_args.kwargs["reference_tokens"])
+            for name in supervisor.REFERENCE_JSON_ROUTES:
+                self.assertFalse(getattr(front, f"{name}_owner_mode"))
             host, token = self.launch.call_args.kwargs["status_approval"]
             self.assertEqual(host, self.options["public_host"])
             self.assertEqual(token, front.issue_status_owner_token)
@@ -81,6 +84,22 @@ class SupervisedStatusTests(unittest.TestCase):
         self.child.terminate.assert_called_once()
         self.child.wait.assert_called_once()
         self.assertFalse(self.path.exists())
+
+    def test_reference_json_is_a_separate_opt_in(self):
+        with self.assertRaises(ValueError):
+            with supervisor.supervised_issue_status_front(**self.options, reference_json="yes"):
+                self.fail("unexpected front")
+        self.launch.assert_not_called()
+        with supervisor.supervised_issue_status_front(**self.options, reference_json=True) as front:
+            self.assertFalse(front._owner_admitted())
+            tokens = self.launch.call_args.kwargs["reference_tokens"]
+            self.assertEqual(len(set(tokens.values()) | {front.issue_status_owner_token}), 5)
+            for name, token in tokens.items():
+                self.assertEqual(getattr(front, f"{name}_owner_token"), token)
+                self.assertEqual(getattr(front, f"{name}_database"), self.db)
+                self.assertTrue(getattr(front, f"{name}_owner_mode"))
+            self.assertFalse(front.tracker_xml_owner_mode)
+            self.assertFalse(front.projects_index_owner_mode)
 
     def test_failed_readiness_reaps_child_and_preserves_replacement(self):
         self.verify.side_effect = ValueError("changed release")
