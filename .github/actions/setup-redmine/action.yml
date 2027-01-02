@@ -12,25 +12,67 @@ inputs:
 runs:
   using: composite
   steps:
+    # Some runners reach the Ubuntu mirror at about 200 kB/s but GitHub's cache at full speed.
+    - name: Restore Ubuntu packages
+      id: apt-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: /tmp/redmine-apt
+        # Never an exact match: the newest entry is the starting point.
+        key: redmine-apt-ubuntu-24.04-latest
+        restore-keys: redmine-apt-ubuntu-24.04-
+
     - name: Install dependencies and configure environment
+      id: apt
       shell: bash
+      env:
+        RESTORED_KEY: ${{ steps.apt-cache.outputs.cache-matched-key }}
       run: |
-        # Keep update and install on the same Ubuntu source and fresh package lists.
+        # Keep update and install on the same Ubuntu source and up-to-date package lists.
         ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
         if [[ ! -f "$ubuntu_sources" || ! -r "$ubuntu_sources" || -L "$ubuntu_sources" ]]; then
           echo 'Ubuntu APT source is unavailable' >&2
           exit 1
         fi
-        apt_lists="$(sudo mktemp -d /tmp/redmine-ubuntu-apt.XXXXXXXX)"
-        sudo chmod 755 "$apt_lists"
+        apt_cache=/tmp/redmine-apt
         apt_options=(
           -o "Dir::Etc::sourcelist=$ubuntu_sources"
           -o 'Dir::Etc::sourceparts=-'
-          -o "Dir::State::lists=$apt_lists"
+          -o "Dir::State::lists=$apt_cache/lists"
+          -o "Dir::Cache::archives=$apt_cache/archives"
+          -o APT::Keep-Downloaded-Packages=true
+          -o Acquire::Languages=none
         )
-        sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
-        sudo apt-get "${apt_options[@]}" install --yes --quiet ghostscript gsfonts locales subversion bzr cvs mercurial imagemagick pandoc
+        install_packages() {
+          sudo mkdir -p "$apt_cache/lists" "$apt_cache/archives" &&
+            sudo chown -R root:root "$apt_cache" &&
+            sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update &&
+            sudo apt-get "${apt_options[@]}" install --yes --quiet ghostscript gsfonts locales subversion bzr cvs mercurial imagemagick pandoc
+        }
+        if ! install_packages; then
+          [[ -n "$RESTORED_KEY" ]] || exit 1
+          echo '::warning::Retrying without the cached Ubuntu packages'
+          sudo rm -rf "$apt_cache"
+          install_packages
+        fi
         sudo locale-gen en_US # for bazaar non ascii test
+
+        # Drop superseded packages, then name the cache after the remaining versions.
+        sudo apt-get "${apt_options[@]}" autoclean
+        sudo rm -rf "$apt_cache"/{lists,archives}/{partial,lock} "$apt_cache/lists/auxfiles"
+        sudo chown -R "$(id -u):$(id -g)" "$apt_cache"
+        packages="$(cd "$apt_cache/archives" && printf '%s\n' *.deb | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)"
+        echo "key=redmine-apt-ubuntu-24.04-$packages" >> "$GITHUB_OUTPUT"
+
+    # Entries cannot be overwritten, so the run makes the name unique: a repaired
+    # cache must become the newest one. Parallel jobs may try to save the same
+    # entry; all but one skip it.
+    - name: Save Ubuntu packages
+      if: ${{ !startsWith(steps.apt-cache.outputs.cache-matched-key, steps.apt.outputs.key) }}
+      uses: actions/cache/save@v6
+      with:
+        path: /tmp/redmine-apt
+        key: ${{ steps.apt.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     - if: ${{ inputs.db-type == 'sqlite3' }}
       name: Prepare test database for sqlite3
