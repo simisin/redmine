@@ -12,7 +12,7 @@ module Redmine
       'app/controllers/issue_categories_controller.rb' => '89d001fab5ac7d5ca7ebbf303a5f2327eb0c17327b5e4ccc7cfe10197ec08a4c',
       'app/models/issue_category.rb' => '8f2c10d821655c9ec1cf6847ddd84d24db3d281a0d2d7b30e86166db30ecd54e',
       'app/views/issue_categories/show.api.rsb' => 'ae49b1e440e745a09aca51f47d92fff02adf6dadd3df40bef6dd86209a520b8b', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/issue_relation_detail_xml_owner_guard.rb' => '8816a48b2a3557b6e93a848a4e83d51c507817a9f82b49047ba261b942965acb',
+      'lib/redmine/issue_relation_detail_xml_owner_guard.rb' => 'a18883d5c0915c2fe37732cbf1344b45f73aa1ee137b0cdfc23f86bf406d2433',
       'tools/python_issue_category_detail_xml_route.py' => 'aed04105b2e562883c922e728332f43e0e2f37526116c402785bd69d9769d9bc'
     ).freeze
 

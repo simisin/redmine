@@ -51,7 +51,6 @@ MASK_BYTE = b"X"
 PROBE_LIMITS = ProxyLimits(request_bytes=64 * 1024,
                            response_bytes=MAX_RESPONSE_BYTES,
                            request_seconds=20, response_seconds=20)
-REAL_ASYNC_HTTP_TRANSPORT = httpx.AsyncHTTPTransport
 
 
 class ProbeError(RuntimeError):
@@ -830,9 +829,10 @@ async def differential(direct_socket: Path, front_socket: Path,
 
 
 def _owner_app(socket: Path, database: Path, token: bytes,
-               *, test_only: bool = True) -> PythonFrontController:
+               *, child: subprocess.Popen | None = None,
+               test_only: bool = True) -> PythonFrontController:
     front_type = _TestOnlyOwnerFront if test_only else PythonFrontController
-    return front_type(puma_socket=socket, public_host=HOST,
+    return front_type(puma_socket=socket, public_host=HOST, http_puma_child=child,
                       issue_status_database=database,
                       issue_status_owner_mode=True,
                       issue_status_owner_token=token,
@@ -871,14 +871,14 @@ async def _owner_front(app: PythonFrontController,
         else:
             raise ProbeError("owner-asgi-event")
 
-    def recording_transport(*args, **kwargs):
-        return _ObservedUdsTransport(REAL_ASYNC_HTTP_TRANSPORT(*args, **kwargs), observed)
-
     async with asyncio.timeout(_duration(deadline, TIMEOUT, "owner-front-deadline")):
         if observed is None:
             await app(scope, receive, send)
         else:
-            with mock.patch.object(httpx, "AsyncHTTPTransport", new=recording_transport):
+            transport = app._http_transport
+            with mock.patch.object(app, "_http_transport", side_effect=lambda: (
+                _ObservedUdsTransport(transport(), observed)
+            )):
                 await app(scope, receive, send)
     require(request_events == 1, "owner-asgi-request-count")
     require(start is not None, "owner-front-start")
@@ -897,9 +897,10 @@ def _owner_headers(token: bytes | None = None) -> dict[str, str]:
 
 
 async def owner_control(socket: Path, database: Path,
-                        *, deadline: float, inject_wrong_token: bool = False) -> bytes:
+                        *, child: subprocess.Popen, deadline: float,
+                        inject_wrong_token: bool = False) -> bytes:
     """Prove test-only promotion and production default deny on one Puma boot."""
-    app = _owner_app(socket, database, WRONG_TOKEN if inject_wrong_token else TOKEN)
+    app = _owner_app(socket, database, WRONG_TOKEN if inject_wrong_token else TOKEN, child=child)
     async with _direct_client(socket) as direct:
         missing_route = await _request(direct, "PATCH", ROUTE, deadline=deadline,
                                        data={"subject": "No plugin route"})
@@ -918,7 +919,7 @@ async def owner_control(socket: Path, database: Path,
         for item in positive_observed
     ), "test-only-private-send")
 
-    production = _owner_app(socket, database, TOKEN, test_only=False)
+    production = _owner_app(socket, database, TOKEN, child=child, test_only=False)
     production_observed: list[tuple] = []
     ordinary = await _owner_front(production, deadline, production_observed, OWNER_REQUEST)
     require(ordinary.status == native.status_code == 200 and
@@ -939,7 +940,7 @@ async def owner_control(socket: Path, database: Path,
     require(not any(name.lower().startswith(b"x-redmine-python-")
                     for name, _ in ordinary.headers), "production-owner-disabled-no-leak")
 
-    wrong = _owner_app(socket, database, WRONG_TOKEN)
+    wrong = _owner_app(socket, database, WRONG_TOKEN, child=child)
     wrong_front = await _owner_front(wrong, deadline)
     require(wrong_front.status == 200 and wrong_front.body == native.content and
             wrong_front.promotions == 0, "wrong-token-native-fallback")
@@ -953,8 +954,8 @@ async def owner_control(socket: Path, database: Path,
 
 
 async def loaded_control(socket: Path, database: Path, positive_native: bytes,
-                         deadline: float) -> None:
-    app = _owner_app(socket, database, TOKEN)
+                         deadline: float, *, child: subprocess.Popen | None = None) -> None:
+    app = _owner_app(socket, database, TOKEN, child=child)
     async with _direct_client(socket) as direct:
         native = await _request(direct, "GET", OWNER_PATH, deadline=deadline,
                                 headers=_owner_headers())
@@ -1001,12 +1002,18 @@ async def run_probe(probe: Probe) -> None:
     probe.verify_plugin_free_registration(front_db)
     plugin_free = probe.start_puma("puma-plugin-free", front_db, plugin=False,
                                     socket=front_socket)
-    positive_native = await owner_control(front_socket, front_db, deadline=probe.run_deadline,
+    positive_native = await owner_control(front_socket, front_db, child=plugin_free,
+                                          deadline=probe.run_deadline,
                                           inject_wrong_token=probe.inject_wrong_token)
     probe.stop_puma(plugin_free, front_socket)
     plugin_loaded = probe.start_puma("puma-plugin-loaded", front_db, plugin=True,
                                       socket=front_socket)
-    await loaded_control(front_socket, front_db, positive_native, probe.run_deadline)
+    stale = _owner_app(front_socket, front_db, TOKEN, child=plugin_free, test_only=False)
+    refused = await _owner_front(stale, probe.run_deadline)
+    require(refused.status == 502 and not refused.body and refused.promotions == 0,
+            "stale-puma-listener")
+    await loaded_control(front_socket, front_db, positive_native, probe.run_deadline,
+                         child=plugin_loaded)
     probe.stop_puma(plugin_loaded, front_socket)
     probe.stop_puma(direct_puma, direct_socket)
     require(_mode_600(probe.worktree / "log/test.log"), "rails-log-mode")
