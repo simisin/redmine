@@ -205,7 +205,8 @@ def api_conditions(db, caller, query, language):
         group = saved["group_by"] or ""
         if group not in ("", "is_public"):
             raise ValueError("Unsupported saved project group")
-        if sort is None:
+        # QueriesHelper only replaces a saved order when the override is present.
+        if not sort or sort.isspace():
             sort = saved_sort(saved["sort_criteria"], "")
     order = project_order(sort or "", group)
     dynamic = {key for key in filters if PROJECT_FIELD.fullmatch(key)}

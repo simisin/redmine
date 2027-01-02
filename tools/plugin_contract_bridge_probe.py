@@ -95,13 +95,14 @@ class OwnerRequestSpec:
     extra_headers: tuple[tuple[bytes, bytes], ...] = ()
 
     def scope(self) -> dict:
+        path, _, query = self.path.partition("?")
         headers = [(b"host", self.host)]
         if self.accept_encoding is not None:
             headers.append((b"accept-encoding", self.accept_encoding))
         return {
             "type": "http", "scheme": self.scheme, "root_path": "",
-            "method": self.method, "raw_path": self.path.encode(),
-            "path": self.path, "query_string": b"",
+            "method": self.method, "raw_path": path.encode(),
+            "path": path, "query_string": query.encode(),
             "headers": [*headers, *self.extra_headers],
             "client": self.peer,
         }
@@ -1165,6 +1166,8 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
             require(len(observed) == int(not expected_direct) and
                     not any(key.startswith(b"x-redmine-python-") for item in observed for key in item[2]),
                     "http-reference-upstream")
+            if observed:
+                require(observed[0][1] == spec.path.encode(), "fallback-target")
             return actual
 
         async def compare(spec: OwnerRequestSpec, status: int, *, expected_direct: bool) -> httpx.Headers:
@@ -1202,6 +1205,25 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
             await compare(OwnerRequestSpec(path=path), 200, expected_direct=True)
         await compare(OwnerRequestSpec(path="/projects/2.json"), 401, expected_direct=False)
 
+        includes = "trackers,issue_categories,time_entry_activities,enabled_modules,issue_custom_fields"
+        for path in (
+            "/projects.json?limit=2&page=2", "/projects.xml?offset=1&limit=2&sort=name:desc",
+            "/projects.json?status=1%7C5&is_public=1", "/projects.xml?id=!1%7C3&nometa=1",
+            "/projects.json?name=~cook", "/projects.xml?f[]=name&op[name]=~&v[name][]=cook",
+            f"/projects/ecookbook.json?include={includes}", f"/projects.xml?include={includes}",
+            "/projects/ecookbook/memberships.json?limit=1&page=2", "/projects/1/memberships.xml",
+            "/memberships/1.json", "/memberships/1.xml",
+        ):
+            await compare(OwnerRequestSpec(path=path, extra_headers=browser), 200, expected_direct=True)
+        for path in ("/projects.json?limit=1", "/projects/ecookbook/memberships.xml?offset=1"):
+            await compare(OwnerRequestSpec(path=path, extra_headers=((b"x-redmine-nometa", b"1"),)),
+                          200, expected_direct=True)
+        for path in ("/projects.json?limit=1&limit=2", "/projects.xml?include=unknown",
+                     "/projects/1/memberships.xml?sort=name"):
+            await compare(OwnerRequestSpec(path=path), 200, expected_direct=False)
+        await compare(OwnerRequestSpec(path="/memberships/3.json"), 401, expected_direct=False)
+        await compare(OwnerRequestSpec(path="/memberships/999999.xml"), 404, expected_direct=False)
+
         # A cold key needs the native timestamp update. Subsequent requests
         # must authorize in Python, including requests for a private project.
         key = secrets.token_hex(20)
@@ -1209,6 +1231,11 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
         private = "/projects/onlinestore.json"
         with closing(sqlite3.connect(database)) as writer:
             with writer:
+                query_id = writer.execute(
+                    "INSERT INTO queries(type,name,user_id,visibility,filters,sort_criteria) "
+                    "VALUES ('ProjectQuery','Private directory',2,0,?,?)",
+                    ("--- {}\n", "---\n- - name\n  - desc\n"),
+                ).lastrowid
                 writer.execute("INSERT INTO tokens(action,user_id,value,created_on) VALUES ('api',2,?,CURRENT_TIMESTAMP)",
                                (key,))
             try:
@@ -1226,26 +1253,50 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
                 require(guest["etag"] != member["etag"], "project-field-grant")
                 tag = httpx.Headers(cold.headers)["etag"].encode()
                 cached = OwnerRequestSpec(path=private, extra_headers=auth + ((b"if-none-match", tag),))
+                saved = f"/projects.json?query_id={query_id}&limit=2"
+                default_order = await compare(OwnerRequestSpec(path=saved, extra_headers=auth),
+                                              200, expected_direct=True)
+                for suffix in ("&sort=", "&sort=+"):
+                    blank = await compare(OwnerRequestSpec(path=saved + suffix, extra_headers=auth),
+                                          200, expected_direct=True)
+                    require(default_order["etag"] == blank["etag"], "project-saved-order")
+                await compare(OwnerRequestSpec(path=saved + "&sort=name:asc", extra_headers=auth),
+                              200, expected_direct=True)
+                private_member = "/memberships/3.xml"
+                private_list = "/projects/onlinestore/memberships.json?limit=1&page=2"
                 for path in ("/projects.json", "/projects.xml", "/projects/2.xml", private,
-                             "/roles/1.xml", "/issue_statuses.json"):
+                             "/roles/1.xml", "/issue_statuses.json", private_list, private_member,
+                             "/projects/2/memberships.xml?nometa=1", "/memberships/3.json",
+                             f"/projects.json?is_public=0&include={includes}",
+                             f"/projects/2.xml?include={includes}"):
                     reply = await compare(OwnerRequestSpec(path=path, extra_headers=auth), 200, expected_direct=True)
                     conditional = auth + ((b"if-none-match", reply["etag"].encode()),)
                     await compare(OwnerRequestSpec(path=path, method="HEAD", extra_headers=auth),
                                   200, expected_direct=True)
                     await compare(OwnerRequestSpec(path=path, extra_headers=conditional), 304, expected_direct=True)
+                previous = await compare(OwnerRequestSpec(path=private_member, extra_headers=auth),
+                                         200, expected_direct=True)
+                cached_member = OwnerRequestSpec(path=private_member, extra_headers=auth + (
+                    (b"if-none-match", previous["etag"].encode()),
+                ))
                 require(writer.execute("SELECT updated_on FROM tokens WHERE value=?", (key,)).fetchone()[0] == used,
                         "project-key-reuse")
                 # Switch the disposable key to an active nonmember, then revoke it.
                 with writer:
                     writer.execute("UPDATE tokens SET user_id=3 WHERE value=?", (key,))
                 await compare(cached, 403, expected_direct=False)
+                await compare(cached_member, 403, expected_direct=False)
+                await compare(OwnerRequestSpec(path=saved, extra_headers=auth), 403, expected_direct=False)
+                await compare(OwnerRequestSpec(path=private_list, extra_headers=auth), 403, expected_direct=False)
                 await compare(OwnerRequestSpec(path="/projects.json", extra_headers=auth), 200, expected_direct=True)
             finally:
                 with writer:
+                    writer.execute("DELETE FROM queries WHERE id=?", (query_id,))
                     writer.execute("DELETE FROM tokens WHERE value=?", (key,))
                     writer.execute("DELETE FROM custom_fields_roles WHERE custom_field_id=3 AND role_id=1")
                     writer.execute("UPDATE custom_fields SET visible=1 WHERE id=3 AND type='ProjectCustomField'")
             await compare(cached, 401, expected_direct=False)
+            await compare(cached_member, 401, expected_direct=False)
 
 
 async def supervised_status_control(probe: Probe, database: Path, socket: Path) -> None:

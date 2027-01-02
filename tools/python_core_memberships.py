@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 import sqlite3
 from pathlib import Path
@@ -92,32 +93,52 @@ def membership_items(db: sqlite3.Connection, project: dict, identifier: int | No
     return list(items.values())
 
 
+@dataclass(frozen=True)
+class MembershipQuery:
+    key: str | None
+    detail: str | None
+    format_name: str
+    offset: int
+    limit: int
+    nometa: bool
+
+    @classmethod
+    def parse(cls, route: re.Match[str], query: bytes, nometa: bool) -> MembershipQuery:
+        allowed = set() if route["id"] else {"offset", "page", "limit", "nometa"}
+        params = query_parameters(query, allowed)
+        return cls(route["key"], route["id"], route["format"], *pagination(params),
+                   nometa or bool(params.get("nometa", "").strip()))
+
+
+def membership_document(db: sqlite3.Connection, query: MembershipQuery, caller, language: bytes) -> bytes:
+    """Authorize the owning project before counting or rendering any membership."""
+    key = query.key
+    identifier = None
+    if query.detail:
+        identifier = _identifier(query.detail)
+        owner = db.execute("SELECT project_id FROM members WHERE id=?", (identifier,)).fetchone()
+        if owner is None:
+            raise ProjectNotFound
+        key = str(_id(owner["project_id"]))
+    project = visible_project(db, key, caller, "view_members")
+    metadata = {}
+    if not query.detail and not query.nometa:
+        total = db.execute("SELECT count(*) FROM members WHERE project_id=?", (project["id"],)).fetchone()[0]
+        metadata = {"total_count": total, "offset": query.offset, "limit": query.limit}
+    items = membership_items(db, _identity(project), identifier, query.offset, query.limit,
+                             language, caller.uid if caller else None)
+    if query.detail:
+        if len(items) != 1:
+            raise ValueError("Inconsistent membership lookup")
+        return document("membership", items[0], query.format_name)
+    return document("memberships", items, query.format_name, **metadata)
+
+
 def read_memberships(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
                      credential: tuple[bytes, bytes] | None = None) -> bytes:
-    detail = route["id"]
-    params = query_parameters(query, set() if detail else {"offset", "page", "limit", "nometa"})
-    offset, limit = pagination(params)
-    metadata = {}
+    selection = MembershipQuery.parse(route, query, nometa)
     with resource_snapshot(path, credential) as (db, caller):
-        key = route["key"]
-        identifier = None
-        if detail:
-            identifier = _identifier(detail)
-            owner = db.execute("SELECT project_id FROM members WHERE id=?", (identifier,)).fetchone()
-            if owner is None:
-                raise ProjectNotFound
-            key = str(_id(owner["project_id"]))
-        project = visible_project(db, key, caller, "view_members")
-        if not detail and not (nometa or params.get("nometa", "").strip()):
-            total = db.execute("SELECT count(*) FROM members WHERE project_id=?", (project["id"],)).fetchone()[0]
-            metadata = {"total_count": total, "offset": offset, "limit": limit}
-        uid = caller.user["id"] if caller else None
-        items = membership_items(db, _identity(project), identifier, offset, limit, language, uid)
-        if detail:
-            if len(items) != 1:
-                raise ValueError("Inconsistent membership lookup")
-            return document("membership", items[0], route["format"])
-        return document("memberships", items, route["format"], **metadata)
+        return membership_document(db, selection, caller, language)
 
 
 def read_roles(path: Path, route: re.Match[str], query: bytes,

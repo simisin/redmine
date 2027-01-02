@@ -2961,6 +2961,8 @@ class PythonFrontController:
         self.versions_owned_responses = 0
         self.version_detail_owned_responses = 0
         self.time_entry_detail_owned_responses = 0
+        self.membership_detail_xml_owned_responses = 0
+        self.memberships_index_xml_owned_responses = 0
         self.membership_detail_owned_responses = 0
         self.memberships_index_owned_responses = 0
         self.queries_index_owned_responses = 0
@@ -8424,7 +8426,7 @@ class PythonFrontController:
             if profile is not None:
                 async with asyncio.timeout_at(response_deadline):
                     self._verify_supervised_peer()
-                    result = await direct.read(target, SCALAR_READ_SECONDS, api_key=profile.api_key)
+                    result = await direct.read(profile, SCALAR_READ_SECONDS)
                     if result is not None:
                         self._verify_supervised_peer()
                         if len(result[1]) > self.limits.response_bytes:
