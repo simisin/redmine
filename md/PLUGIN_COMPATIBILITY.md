@@ -109,19 +109,17 @@ neither release provenance nor deployment readiness.
 A second production-mode boot exercises the route-specific supervisor. The
 test first requires genuine rejection of the writable fixture. It simulates
 administrator ownership only during startup, keeping the file digests,
-live interpreter, socket and actual Rails approvals in place. It checks two
-marked requests, response bytes and headers, then one unmarked Rails request
-each for a cookie and XML requests with a JSON Accept header. With both
-reference options enabled, the same process checks status, tracker,
-priority and document category parity in JSON and XML. The activity
-fixture with a custom field must produce a single marked native response
-for each format.
-The roles option also compares anonymous role lists and permission details
-with native JSON and XML. Built-in and missing roles must receive a single
-native response with no Python counter increment.
-On the protected default, verified repeats must re-render identical bytes
-with zero upstream sends and fresh request IDs. A separate database commit
-or changed client profile must restore the two approvals. Each cookie
+live interpreter and socket checks in place. The first eligible request
+and each repeat must match native response bytes and stable headers with
+zero upstream sends and distinct request IDs. The probe checks status,
+tracker, priority, document category and ordinary role lists and details
+in both JSON and XML. It also verifies a new client profile, a committed
+status name change and a login policy change without a timestamp update.
+
+A simulated unavailable Python read must restore two marked approvals.
+Activities with custom fields, built-in roles and missing records must each
+receive a single native response with no Python counter increment.
+Each XML request with a JSON Accept header and each cookie
 request must reach Rails without any private marker. This fixture does
 not validate the permissions of an installed release.
 A wrong owner token must fail the test-only positive control; CI runs that real

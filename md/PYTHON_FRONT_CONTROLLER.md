@@ -234,25 +234,26 @@ XML representations described below. This includes status JSON. For embedded
 use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
 proxy and the embedding defaults are unchanged.
 
-1. The first eligible request uses two matching Rails approvals around a
-   Python snapshot. Only a successfully delivered Python response with the
-   expected security, media and cache headers qualifies for direct reads.
-2. On SQLite WAL, the service keeps up to 256 observations for 30 seconds
-   each. An observation binds the exact path, client address and incoming
-   header profile to a database generation and response digest. The service
-   retains neither response bodies nor credentials in this table.
-3. An identical request reads the data again through the standalone core,
-   including its plugin and anonymous access checks. The service verifies
-   the content digest, live peer and SQLite generation before sending new
-   bytes. A direct response makes zero HTTP requests to Puma. The shutdown
-   count `Completed direct Python responses` is a subset of the route totals.
-4. Writes, expiry, incompatible data and changed request profiles require
-   fresh approvals. The same read-only SQLite connection observes
-   `PRAGMA data_version` across requests. Other journal modes use the
-   per-request protocol. For eligible anonymous requests, the default service
-   checks the current login requirement before sending a successful fallback,
-   even if a database edit did not update the Rails settings timestamp.
-   Restart after any deployment or policy change
+1. On the approved plugin-free Redmine installation, a canonical anonymous
+   GET can run entirely in Python from the first request. The service checks
+   the public host, format, headers, empty body and live peer before admission.
+   Cookies, credentials, queries and other unsupported profiles stay on Rails.
+2. Python opens a fresh read-only SQLite WAL snapshot. It verifies that REST
+   is enabled, login is optional, the anonymous principal is unique and
+   unprivileged, and no plugin migrations or settings are present. The same
+   transaction selects and renders the records. Custom enumeration fields,
+   localized built-in roles, unsupported data and responses over 64 KiB
+   remain subject to the existing Rails protocol.
+3. An idle read-only connection checks `PRAGMA data_version` before and
+   after the read. The service verifies the database, WAL, shared memory
+   and peer identities. A concurrent commit discards the direct result.
+   Qualifying responses require no Puma requests. The service retains no
+   request or response cache. The shutdown count `Completed direct Python
+   responses` is a subset of the route totals.
+4. Other journal modes and unsuccessful direct reads use the per-request
+   protocol. The default service rechecks the current login requirement
+   before sending a successful fallback, even after a database edit that
+   left the Rails settings timestamp unchanged. Restart after changes
    outside SQLite. Never install plugins or runtime overrides in this service.
 
 For a rollback to per-request approvals, explicitly select one or more of
@@ -305,7 +306,7 @@ credential and counter. Legacy JSON pilot credentials do not enable these reads.
 The list contains up to 256 ordinary roles in position order. Lists over
 64 KiB after escaping stay on Rails. Detail responses
 include the role name, assignable flag, issue, time entry and user visibility,
-and ordered permission names. Rails must allow anonymous API access and
+and ordered permission names. In per-request mode, Rails must allow anonymous API access and
 confirm the selected rows twice. Each digest binds the format and identity.
 For detail requests it also binds the role ID, raw permissions and rendered
 permission names. Python requires matching values in its SQLite snapshot and

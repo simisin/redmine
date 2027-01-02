@@ -6225,7 +6225,7 @@ Anonymous issue categories index XML owner rule: keep `REDMINE_PYTHON_FRONT_ISSU
 
 # Private owner admission rule
 
-The standard Python front keeps every route on Rails. The [dedicated supervisor](PYTHON_FRONT_CONTROLLER.md#supervised-issue-status-json) supports anonymous status JSON and [JSON](PYTHON_FRONT_CONTROLLER.md#reference-json-lists) and [XML](PYTHON_FRONT_CONTROLLER.md#reference-xml-lists) reference lists and [role APIs](PYTHON_FRONT_CONTROLLER.md#supervised-role-reads) after a protected boot. The [HTTPS default](PYTHON_FRONT_CONTROLLER.md#direct-reference-reads) enables all 14 representations. It requires two initial Rails approvals, then verifies fresh Python snapshots against the observed response digest and SQLite generation. Plugin installations remain on Rails. The default route ledger remains Ruby-authoritative.
+The standard Python front keeps every route on Rails. The [dedicated supervisor](PYTHON_FRONT_CONTROLLER.md#supervised-issue-status-json) supports anonymous status JSON and [JSON](PYTHON_FRONT_CONTROLLER.md#reference-json-lists) and [XML](PYTHON_FRONT_CONTROLLER.md#reference-xml-lists) reference lists and [role APIs](PYTHON_FRONT_CONTROLLER.md#supervised-role-reads) after a protected boot. The [HTTPS default](PYTHON_FRONT_CONTROLLER.md#direct-reference-reads) enables all 14 representations. Python authorizes each eligible request and renders the response in a fresh SQLite WAL snapshot, including the first request. A changed database generation or unsupported record returns control to the per-request Rails protocol. Plugin installations remain on Rails. The default route ledger remains Ruby-authoritative.
 
 ## Repository web services
 

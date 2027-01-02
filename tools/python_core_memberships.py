@@ -7,11 +7,12 @@ import re
 import sqlite3
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, MAX_VALUES, _boolean, _identity, document
+from python_catalog import MAX_ROWS, MAX_VALUES, _boolean, _identity, _ordered, document
 from python_core_locale import anonymous_locale, caller_language, label, language_settings, principal_label
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, display_name, pagination, query_parameters, resource_snapshot, visible_project,
 )
+from python_role_detail_xml_route import VISIBILITIES
 from python_roles_route import MAX_PERMISSION_RAW_BYTES, MAX_PERMISSIONS, PERMISSION_PATTERN
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -125,33 +126,55 @@ def read_roles(path: Path, route: re.Match[str], query: bytes,
         raise InvalidProjectQuery
     # RolesController accepts API reads without a project or administrator grant.
     with resource_snapshot(path, credential) as (db, caller):
-        if not route["id"]:
-            rows = db.execute(
-                "SELECT id, name FROM roles WHERE builtin=0 ORDER BY position, id LIMIT ?", (MAX_ROWS + 1,),
-            ).fetchall()
-            if len(rows) > MAX_ROWS:
-                raise ValueError("Too many roles")
-            return document("roles", [_identity(row) for row in rows], route["format"])
-        row = db.execute("""
-            SELECT id, name, builtin, assignable, issues_visibility, time_entries_visibility, users_visibility, permissions
-            FROM roles WHERE id=?
-        """, (_identifier(route["id"]),)).fetchone()
-        if row is None:
-            raise ProjectNotFound
-        item = _identity(row)
-        if row["builtin"] in (1, 2):
-            uid = caller.user["id"] if caller else None
-            settings = caller_language(db, uid, language_settings(db))
-            key = "label_role_non_member" if row["builtin"] == 1 else "label_role_anonymous"
-            item["name"] = label(anonymous_locale(settings, language), key)
-        item["assignable"] = None if row["assignable"] is None else _boolean(row["assignable"])
-        for name in ("issues_visibility", "time_entries_visibility", "users_visibility"):
-            item[name] = _text(row[name])
-        raw = row["permissions"] if row["permissions"] is not None else ""
-        if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PERMISSION_RAW_BYTES:
-            raise ValueError("Invalid role permissions")
-        permissions = PERMISSION_PATTERN.findall(raw)
-        if len(permissions) > MAX_PERMISSIONS or any(len(p) > 128 for p in permissions):
-            raise ValueError("Too many or oversized permissions")
-        item["permissions"] = permissions
-        return document("role", item, route["format"])
+        return role_document(db, route, caller, language)
+
+
+def _ordinary_name(name: str) -> None:
+    if not name.strip() or any(c in name for c in "\t\n\r"):
+        raise ValueError("Unsupported ordinary role name")
+
+
+def role_document(db: sqlite3.Connection, route: re.Match[str], caller, language: bytes,
+                  *, ordinary_only: bool = False) -> bytes:
+    """Render role data inside the caller's authorized transaction."""
+    if not route["id"]:
+        rows = db.execute(
+            "SELECT id, name, position FROM roles WHERE builtin=0 ORDER BY position, id LIMIT ?", (MAX_ROWS + 1,),
+        ).fetchall()
+        if len(rows) > MAX_ROWS:
+            raise ValueError("Too many roles")
+        items = [_identity(row) for row in (_ordered(rows) if ordinary_only else rows)]
+        if ordinary_only:
+            for item in items:
+                _ordinary_name(item["name"])
+        return document("roles", items, route["format"])
+    row = db.execute("""
+        SELECT id, name, builtin, assignable, issues_visibility, time_entries_visibility, users_visibility, permissions
+        FROM roles WHERE id=?
+    """, (_identifier(route["id"]),)).fetchone()
+    if row is None:
+        raise ProjectNotFound
+    item = _identity(row)
+    if ordinary_only:
+        _ordinary_name(item["name"])
+        if row["builtin"] != 0 or row["assignable"] is None:
+            raise ValueError("Role requires native handling")
+    if row["builtin"] in (1, 2):
+        uid = caller.user["id"] if caller else None
+        settings = caller_language(db, uid, language_settings(db))
+        key = "label_role_non_member" if row["builtin"] == 1 else "label_role_anonymous"
+        item["name"] = label(anonymous_locale(settings, language), key)
+    item["assignable"] = None if row["assignable"] is None else _boolean(row["assignable"])
+    visibility = ("issues_visibility", "time_entries_visibility", "users_visibility")
+    for name, choices in zip(visibility, VISIBILITIES, strict=True):
+        item[name] = _text(row[name])
+        if ordinary_only and item[name] not in choices:
+            raise ValueError("Unsupported role visibility")
+    raw = row["permissions"] if row["permissions"] is not None else ""
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PERMISSION_RAW_BYTES:
+        raise ValueError("Invalid role permissions")
+    permissions = PERMISSION_PATTERN.findall(raw)
+    if len(permissions) > MAX_PERMISSIONS or any(len(p) > 128 for p in permissions):
+        raise ValueError("Too many or oversized permissions")
+    item["permissions"] = permissions
+    return document("role", item, route["format"])
