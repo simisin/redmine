@@ -16,6 +16,74 @@ import python_direct_reads as direct  # noqa: E402
 from python_issue_status_supervisor import _database_reader  # noqa: E402
 
 
+class ReferenceRequestTests(unittest.TestCase):
+    host = b"redmine.test"
+    tag = b'W/"' + b"1" * 32 + b'"'
+
+    def match(self, target=b"/issue_statuses.json", *, method="GET", path=None, body=b"", more=False,
+              extra=()):
+        return direct.DirectReads.classify(
+            method, target, target.decode() if path is None else path, body, more,
+            [(b"host", self.host), *extra], self.host,
+        )
+
+    def test_all_counters_and_client_profiles(self):
+        routes = {
+            "issue_statuses": ("issue_status", "issue_status_xml"),
+            "trackers": ("trackers", "tracker_xml"),
+            "roles": ("roles_json", "roles_xml"),
+            "roles/1": ("role_detail_json", "role_detail_xml"),
+        }
+        for name in ("time_entry_activities", "issue_priorities", "document_categories"):
+            routes["enumerations/" + name] = (name, name + "_xml")
+        for route, counters in routes.items():
+            for fmt, counter in zip(("json", "xml"), counters, strict=True):
+                target = f"/{route}.{fmt}".encode()
+                for method in ("HEAD", "GET"):
+                    for extra in (
+                        (), ((b"accept", b"application/" + fmt.encode()),),
+                        ((b"user-agent", b"curl/8"), (b"accept", b"*/*")),
+                        ((b"accept-encoding", b"gzip, deflate, br, zstd"), (b"connection", b"Keep-Alive")),
+                        ((b"if-none-match", self.tag), (b"cache-control", b"no-cache")),
+                    ):
+                        self.assertEqual(self.match(target, method=method, extra=extra).counter, counter)
+
+    def test_noncanonical_or_credentialed_requests_stay_native(self):
+        for path in (b"/issues.json", b"/roles/0.xml", b"/roles/01.json", b"/roles/-1.xml",
+                     b"/roles/9223372036854775808.json", b"/roles.xml?key=other", b"/%72oles.json"):
+            self.assertIsNone(self.match(path))
+        for args in (dict(method="POST"), dict(path="/other"), dict(body=b"x"), dict(more=True)):
+            self.assertIsNone(self.match(**args))
+        for header in (b"cookie", b"authorization", b"proxy-authorization", b"x-redmine-api-key",
+                       b"x-redmine-switch-user", b"x-redmine-python-owner", b"x-forwarded-for",
+                       b"forwarded", b"range", b"if-range", b"if-match", b"if-modified-since",
+                       b"transfer-encoding", b"host", b"origin", b"x-http-method-override"):
+            self.assertIsNone(self.match(extra=((header, b"test"),)), header)
+        for key, value in (
+            (b"accept", b"application/xml"), (b"accept", b"application/json;q=0.0, */*"),
+            (b"accept", b"application/json;version=2"), (b"connection", b"keep-alive, cookie"),
+            (b"content-length", b"1"), (b"if-none-match", b"*"), (b"if-none-match", self.tag[2:]),
+            (b"if-none-match", self.tag + b", " + self.tag), (b"accept-encoding", b"identity;q=0"),
+            (b"accept-encoding", b"*;q=0"), (b"accept-encoding", b"gzip,deflate,"),
+        ):
+            self.assertIsNone(self.match(extra=((key, value),)), (key, value))
+        self.assertIsNone(self.match(extra=((b"if-none-match", self.tag),) * 2))
+
+    def test_conditional_get_and_head_retain_only_applicable_headers(self):
+        cache = [(b"etag", self.tag), (b"cache-control", b"private")]
+        headers = cache + [(b"content-length", b"3"), (b"content-type", b"application/json")]
+        for method in ("GET", "HEAD"):
+            for tag in (self.tag, self.tag.replace(b"1", b"2")):
+                request = self.match(method=method, extra=((b"if-none-match", tag),))
+                if tag == self.tag:
+                    expected = (304, cache, b"")
+                elif method == "HEAD":
+                    expected = (200, cache + [(b"content-length", b"0"), headers[-1]], b"")
+                else:
+                    expected = (200, headers, b"abc")
+                self.assertEqual(request.response(headers, b"abc"), expected)
+
+
 class DirectReadTests(unittest.IsolatedAsyncioTestCase):
     target = b"/issue_statuses.json"
 

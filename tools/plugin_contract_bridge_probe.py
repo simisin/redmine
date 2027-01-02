@@ -89,18 +89,20 @@ class OwnerRequestSpec:
     path: str = OWNER_PATH
     scheme: str = "https"
     host: bytes = HOST.encode()
-    accept_encoding: bytes = b"identity"
+    accept_encoding: bytes | None = b"identity"
     body: bytes = b""
     peer: tuple[str, int] = ("203.0.113.9", 1234)
     extra_headers: tuple[tuple[bytes, bytes], ...] = ()
 
     def scope(self) -> dict:
+        headers = [(b"host", self.host)]
+        if self.accept_encoding is not None:
+            headers.append((b"accept-encoding", self.accept_encoding))
         return {
             "type": "http", "scheme": self.scheme, "root_path": "",
             "method": self.method, "raw_path": self.path.encode(),
             "path": self.path, "query_string": b"",
-            "headers": [(b"host", self.host),
-                        (b"accept-encoding", self.accept_encoding), *self.extra_headers],
+            "headers": [*headers, *self.extra_headers],
             "client": self.peer,
         }
 
@@ -1144,6 +1146,55 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
                         f"role-{suffix}-native-{status}")
 
 
+async def supervised_http_control(front: PythonFrontController, socket: Path, deadline: float) -> None:
+    """Compare direct HTTP semantics against the unmarked production Rails peer."""
+    browser = (
+        (b"accept", b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+        (b"accept-language", b"ja,en;q=0.9"), (b"connection", b"keep-alive"),
+        (b"sec-fetch-mode", b"navigate"), (b"upgrade-insecure-requests", b"1"),
+    )
+    observed: list[tuple] = []
+    async with _direct_client(socket) as peer:
+        peer.headers.clear()
+
+        async def compare(spec: OwnerRequestSpec, status: int, *, expected_direct: bool) -> httpx.Headers:
+            headers = _owner_headers()
+            headers.pop("accept-encoding")
+            headers.update({k.decode(): v.decode() for k, v in spec.scope()["headers"]})
+            before = front.direct_responses
+            observed.clear()
+            actual = await _owner_front(front, deadline, observed, spec)
+            result = httpx.Headers(actual.headers)
+            async with peer.stream(spec.method, spec.path, headers=headers) as native:
+                require(actual.status == native.status_code == status, "http-reference-status")
+                for name in ("etag", "content-type", "content-length", "content-encoding", "cache-control",
+                             "x-frame-options", "x-content-type-options", "referrer-policy"):
+                    require(result.get(name) == native.headers.get(name), f"http-reference-{spec.method}-{status}-{name}")
+                content = bytearray()
+                async for chunk in native.aiter_bytes():
+                    require(len(content) + len(chunk) <= MAX_RESPONSE_BYTES, "http-reference-size")
+                    content.extend(chunk)
+                require(actual.body == content, "http-reference-body")
+            require(front.direct_responses == before + int(expected_direct), "http-reference-counter")
+            require(len(observed) == int(not expected_direct) and
+                    not any(key.startswith(b"x-redmine-python-") for item in observed for key in item[2]),
+                    "http-reference-upstream")
+            return result
+
+        for path in (OWNER_PATH, "/trackers.xml", "/roles.json", "/roles/1.xml"):
+            initial = await compare(OwnerRequestSpec(path=path, accept_encoding=None), 200, expected_direct=True)
+            tag = ((b"if-none-match", initial["etag"].encode()),)
+            for method, extra, status in (("HEAD", (), 200), ("GET", tag, 304), ("HEAD", tag, 304),
+                                           ("GET", ((b"if-none-match", b'W/"' + b"0" * 32 + b'"'),), 200)):
+                spec = OwnerRequestSpec(method=method, path=path, accept_encoding=b"gzip, deflate, br, zstd",
+                                        extra_headers=browser + extra)
+                await compare(spec, status, expected_direct=True)
+        await compare(OwnerRequestSpec(path="/enumerations/time_entry_activities.json", accept_encoding=None),
+                      200, expected_direct=False)
+        await compare(OwnerRequestSpec(accept_encoding=b"gzip", extra_headers=((b"cookie", b"fixture=1"),)),
+                      200, expected_direct=False)
+
+
 async def supervised_status_control(probe: Probe, database: Path, socket: Path) -> None:
     """Exercise the production supervisor with only fixture ownership simulated."""
     require(probe.production_pin is not None, "missing-production-pin")
@@ -1239,9 +1290,20 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                             httpx.Headers(denied.headers).get("www-authenticate") == 'Basic realm="Redmine API"'
                             and denied.promotions == fallback.promotions and front.direct_responses == 26,
                             "supervised-login-required")
+                    for method in ("HEAD", "GET"):
+                        conditional = OwnerRequestSpec(
+                            method=method, accept_encoding=None,
+                            extra_headers=((b"if-none-match", headers["etag"].encode()),),
+                        )
+                        observed.clear()
+                        reply = await _owner_front(front, probe.run_deadline, observed, conditional)
+                        require(reply.status == 401 and not reply.body and len(observed) == 1
+                                and not any(k.startswith(b"x-redmine-python-") for k in observed[0][2])
+                                and front.direct_responses == 26, "supervised-conditional-denial")
                 finally:
                     with writer:
                         writer.execute("UPDATE settings SET value='0' WHERE name='login_required'")
+            await supervised_http_control(front, socket, probe.run_deadline)
         require(child.poll() is not None and not _group_alive(child.pid) and
                 not socket.exists(), "supervised-status-cleanup")
         probe.active_groups.discard(child.pid)

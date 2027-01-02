@@ -49,7 +49,7 @@ module Redmine
       "lib/redmine/plugin.rb" => "72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4", # gitleaks:allow -- public source SHA-256
       "lib/redmine/plugin_loader.rb" => "2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2", # gitleaks:allow -- public source SHA-256
       "lib/redmine/preparation.rb" => "3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/project_detail_xml_owner_guard.rb" => "2628d4ed3cac3a94e16aeec9835781c72a6982bb51ed4a961792e1afcfe96eab", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/project_detail_xml_owner_guard.rb" => "b91a995703190d5b2a0f2542039811e0685258451677899abbcdc7cc4ee0ceef", # gitleaks:allow -- public source SHA-256
       "lib/redmine/project_jump_box.rb" => "e5dc6e7dfe44954d4e6d949bb3055c470bc47a5dc141093bd81cf1445c7ad0f9", # gitleaks:allow -- public source SHA-256
       "lib/redmine/projects_xml_owner_guard.rb" => "41cf284671837182efb1b5dfec01df0bdf406d283cb8cce07a397a692c18a83f", # gitleaks:allow -- public source SHA-256
       "lib/redmine/reaction.rb" => "4ceead4c855c4c05d26c72d90615feeb64b616d3cb401f32eaba0f0e01ef1b31", # gitleaks:allow -- public source SHA-256
@@ -59,7 +59,7 @@ module Redmine
       "lib/redmine/views/builders/structure.rb" => "33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b", # gitleaks:allow -- public source SHA-256
       "lib/redmine/views/builders/xml.rb" => "a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273", # gitleaks:allow -- public source SHA-256
       "requirements-python-front-controller.txt" => "fe2a5f9ba6f9faa2479f79407d46077f59c4957f6a1e49158553ac54bd604b70", # gitleaks:allow -- public source SHA-256
-      "tools/python_front_controller.py" => "e583f3eb01e00448286d7e826c368ba4d8ae83276216be43c5987c628578dfdc", # gitleaks:allow -- public source SHA-256
+      "tools/python_front_controller.py" => "5861b8031c3cc533cd7f6560e662fd1903aeefd183ee5a94d735a53ad6093ba2", # gitleaks:allow -- public source SHA-256
       "tools/python_puma_transport.py" => "e3bfd37f7a7ad1b7226836030201ba6c67ec36cee905225af8676386c8d549a4", # gitleaks:allow -- public source SHA-256
       "tools/python_news_index_route.py" => "06ba9ebe6d3560b501d3ff7fdd7d1b0361959253a25209b0577824c18c25b8e7", # gitleaks:allow -- public source SHA-256
       "tools/python_news_route.py" => "7b0a2b06219d77b85f10a879c54e1404387f7b2bd851cd8a939b6655890daf8f", # gitleaks:allow -- public source SHA-256

@@ -235,7 +235,7 @@ use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
 proxy and the embedding defaults are unchanged.
 
 1. On the approved plugin-free Redmine installation, a canonical anonymous
-   GET can run entirely in Python from the first request. The service checks
+   GET or HEAD can run entirely in Python from the first request. The service checks
    the public host, format, headers, empty body and live peer before admission.
    Cookies, credentials, queries and other unsupported profiles stay on Rails.
 2. Python opens a fresh read-only SQLite WAL snapshot. It verifies that REST
@@ -251,10 +251,27 @@ proxy and the embedding defaults are unchanged.
    request or response cache. The shutdown count `Completed direct Python
    responses` is a subset of the route totals.
 4. Other journal modes and unsuccessful direct reads use the per-request
-   protocol. The default service rechecks the current login requirement
+   protocol for canonical requests. The default service rechecks the current login requirement
    before sending a successful fallback, even after a database edit that
    left the Rails settings timestamp unchanged. Restart after changes
    outside SQLite. Never install plugins or runtime overrides in this service.
+
+The direct path accepts a missing `Accept-Encoding` or a plain list of
+`identity`, `gzip`, `deflate`, `br` and `zstd`. Responses use identity.
+Weighted encodings and wildcard encodings stay on Rails. The `Accept`
+field must allow the selected JSON or XML format. Ordinary client and
+browser headers such as `User-Agent`, `Accept-Language` and
+`Connection: keep-alive` do not require Rails.
+
+A single `If-None-Match` containing the emitted weak ETag can return 304.
+The service always checks current access and generates the current
+representation first. A match omits the body, content type and length.
+A changed tag returns the current 200 response. HEAD omits the body.
+The supported Rails stack reports `Content-Length: 0` on HEAD 200 while
+keeping the GET representation's ETag. Python preserves that behavior.
+Other validators, ranges, credentials and ambiguous headers stay on
+Rails. When direct rendering is unavailable for these additional profiles,
+the service forwards the original request without private approval headers.
 
 For a rollback to per-request approvals, explicitly select one or more of
 `--reference-json`, `--reference-xml` and `--roles`. Only the selected groups
