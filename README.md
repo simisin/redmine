@@ -13,7 +13,7 @@ This GPL-2.0-or-later derivative uses [official Redmine 7.0.4](https://www.redmi
 
 ## Development
 
-Run Python tests with `python3 -m unittest discover -s python_tests -p 'test_*.py'`; Rails tests are in `test/`. Keep `README.md` at the root and other Markdown directly in `md/`. Public source excludes `docs/` and `CLAUDE.md`.
+Run Python tests with `python3 -m unittest discover -s python_tests -p 'test_*.py'`, or split them over all cores with `python3 tools/run_python_tests.py`; Rails tests are in `test/`. Keep `README.md` at the root and other Markdown directly in `md/`. Public source excludes `docs/` and `CLAUDE.md`.
 
 ## Details
 

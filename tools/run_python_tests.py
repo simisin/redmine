@@ -12,7 +12,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -86,11 +85,10 @@ def run_all(count):
                 )
             workers.append((index, process, report, log))
         failed = False
-        started = time.monotonic()
         for index, process, report, log in workers:
             status = process.wait()
             failed |= status != 0
-            print(f"::group::worker {index}: exit {status} after {time.monotonic() - started:.0f}s", flush=True)
+            print(f"::group::worker {index}: exit {status}", flush=True)
             sys.stdout.buffer.write(log.read_bytes())
             print("\n::endgroup::", flush=True)
         reports = [report.read_text(encoding="ascii") if report.exists() else "" for _, _, report, _ in workers]
@@ -104,7 +102,7 @@ def run_all(count):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--workers", type=int, default=os.process_cpu_count() or 1)
+    parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--shard", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--report", help=argparse.SUPPRESS)
     options = parser.parse_args()
