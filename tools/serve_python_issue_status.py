@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run one protected, plugin-free issue status supervisor over direct HTTPS."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+from contextlib import ExitStack
+
+import uvicorn
+
+from git_host_ingress_gateway import read_private_key, require_private_file
+from python_issue_status_supervisor import supervised_issue_status_front
+from python_puma_release import ReleasePin
+
+
+def _options(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    for name in ("root", "ruby", "database", "socket", "secret-file", "cert-file", "key-file"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--bundle-path", type=Path)
+    parser.add_argument("--gem-path", action="append", type=Path, default=[])
+    parser.add_argument("--public-host", required=True)
+    parser.add_argument("--listen", type=ipaddress.ip_address, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8443)
+    for name in ("release", "gemfile", "lock"):
+        parser.add_argument("--" + name + "-sha256", required=True)
+    args = parser.parse_args(argv)
+    if not args.bundle_path and not args.gem_path:
+        parser.error("provide --bundle-path or at least one --gem-path")
+    if not 1 <= args.port <= 65535:
+        parser.error("port outside the permitted range")
+    if not all(path.is_file() for path in (args.cert_file, args.key_file, args.secret_file)):
+        parser.error("expected regular certificate, key and secret files")
+    require_private_file(args.key_file)
+    return args
+
+
+def _server(app, args):
+    limits = app.limits
+    config = uvicorn.Config(
+        app, host=str(args.listen), port=args.port, workers=1,
+        ssl_certfile=str(args.cert_file), ssl_keyfile=str(args.key_file),
+        proxy_headers=False, forwarded_allow_ips="", access_log=False,
+        server_header=False, date_header=False, timeout_keep_alive=5,
+        limit_concurrency=2 * (limits.http_connections + limits.websocket_connections),
+        ws_max_size=limits.websocket_message_bytes, ws_max_queue=4,
+    )
+    return uvicorn.Server(config)
+
+
+def main(argv=None) -> None:
+    args = _options(argv)
+    secret = read_private_key(str(args.secret_file)).removesuffix(b"\n")
+    if not re.fullmatch(rb"[a-fA-F0-9]{128}", secret):
+        raise ValueError("Expected a 64-byte hexadecimal Rails secret")
+    stopping = False
+    server = None
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        if server is not None:
+            server.should_exit = True
+
+    with ExitStack() as stack:
+        # Uvicorn replays termination signals after draining requests. Keep
+        # the supervisor alive until its child has been stopped and reaped.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            stack.callback(signal.signal, signum, signal.signal(signum, stop))
+        stack.callback(os.umask, os.umask(0o077))
+        app = stack.enter_context(supervised_issue_status_front(
+            root=args.root, ruby=args.ruby, database=args.database, socket=args.socket,
+            public_host=args.public_host, release_pin=ReleasePin(args.release_sha256),
+            gemfile_sha256=args.gemfile_sha256, lock_sha256=args.lock_sha256,
+            secret_key_base=secret.decode("ascii"), output=sys.stderr.buffer,
+            bundle_path=args.bundle_path, gem_paths=tuple(args.gem_path),
+        ))
+        server = _server(app, args)
+        if not stopping:
+            server.run()
+            if not server.started and not stopping:
+                raise RuntimeError("HTTPS server failed to start")
+        print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",
+              file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

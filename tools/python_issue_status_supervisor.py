@@ -3,17 +3,18 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import stat
 import subprocess
 import time
 from typing import BinaryIO, Iterator
 
 from python_front_controller import PythonFrontController, ProxyLimits, valid_public_host
-from python_project_route import _sqlite_file
+from python_project_route import _owned_file, _sqlite_file
 from python_puma_launcher import launch_puma
 from python_puma_release import ReleasePin
 
@@ -24,6 +25,27 @@ def _socket_identity(path: Path) -> tuple[int, int]:
             or stat.S_IMODE(info.st_mode) != 0o600):
         raise OSError("Unexpected supervised socket")
     return info.st_dev, info.st_ino
+
+
+@contextmanager
+def _database_reader(database: Path, expected: tuple[int, int]) -> Iterator[None]:
+    """Keep cold WAL sidecars available without holding a read transaction."""
+    parent = database.parent.stat()
+    if (not database.is_absolute() or database.resolve(strict=True) != database
+            or parent.st_uid not in (0, os.geteuid()) or parent.st_mode & 0o022
+            or _owned_file(database) != expected):
+        raise OSError("Unexpected supervised database")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{database}{suffix}")
+        if os.path.lexists(sidecar):
+            _owned_file(sidecar)
+    uri = database.as_uri() + "?mode=ro&cache=private"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        reader.execute("PRAGMA schema_version").fetchall()
+        if _sqlite_file(database)[0] != expected:
+            raise OSError("Supervised database changed on startup")
+        yield
 
 
 class _StatusFront(PythonFrontController):
@@ -94,12 +116,13 @@ def supervised_issue_status_front(
             time.sleep(0.05)
         identity = _socket_identity(socket)
         release_pin.verify_child(child, **paths)
-        front = _StatusFront(child=child, ruby=ruby, database=database, socket=socket,
-                             host=public_host, token=token, limits=limits)
-        if (front._socket_id != identity
-                or front._database_id != (database_id.st_dev, database_id.st_ino)):
-            raise OSError("Supervised resources changed on startup")
-        yield front
+        expected = (database_id.st_dev, database_id.st_ino)
+        with _database_reader(database, expected):
+            front = _StatusFront(child=child, ruby=ruby, database=database, socket=socket,
+                                 host=public_host, token=token, limits=limits)
+            if front._socket_id != identity or front._database_id != expected:
+                raise OSError("Supervised resources changed on startup")
+            yield front
     finally:
         if child.poll() is None:
             child.terminate()

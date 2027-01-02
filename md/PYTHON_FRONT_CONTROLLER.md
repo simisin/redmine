@@ -20,7 +20,7 @@ connections use separate transports. Socket activation, shared listeners,
 worker pools and descriptor passing are outside this check. It identifies
 the listener only. It cannot attest to the code, launch environment,
 dependencies, plugins or process that ultimately handles a request.
-Production owner promotion remains disabled.
+The ordinary CLI keeps production owner promotion disabled.
 
 ### Starting a dedicated production peer
 
@@ -168,7 +168,7 @@ The real Rails SQLite integration test compares anonymous and API-key success re
 
 ### Supervised issue status JSON
 
-Only the embedded Linux supervisor can opt into this service. Keep the
+The Linux supervisor supports embedding and a dedicated HTTPS command. Keep the
 ordinary CLI for plugin installations. Set TZ to UTC before starting Python.
 Use trusted, administrator-protected system Ruby libraries and an approved
 plugin-free deployment as described under [release verification](#verifying-the-installed-release).
@@ -192,6 +192,49 @@ server. Each boot generates its own private token. No legacy owner flag
 enables the service. A missing or mutable release pin prevents startup.
 The supervisor checks the live Ruby executable, socket and database identity.
 It stops and reaps its child on exit. Restart the ordinary service to roll back.
+
+#### Direct HTTPS command
+
+Use a dedicated unprivileged Linux account. Install the pinned dependencies
+from `requirements-python-front-controller.txt`. Keep the trusted Python code,
+interpreter, system libraries and the launch configuration outside worker
+control. Obtain all three digests from the approved installation at its final
+paths. Never derive them from the running worker at startup.
+
+```sh
+TZ=UTC python3 tools/serve_python_issue_status.py \
+  --root /opt/redmine --ruby /usr/bin/ruby3.3 --bundle-path /opt/redmine-bundle \
+  --release-sha256 "$RELEASE_SHA256" --gemfile-sha256 "$GEMFILE_SHA256" \
+  --lock-sha256 "$LOCK_SHA256" --database /var/lib/redmine/redmine.sqlite3 \
+  --socket /run/redmine/rails.sock --secret-file /run/redmine/rails.secret \
+  --cert-file /run/redmine/fullchain.pem --key-file /run/redmine/server.key \
+  --public-host redmine.example.test:8443 --listen 127.0.0.1 --port 8443
+```
+
+For explicit gem search directories use repeated `--gem-path` arguments in
+the order used to approve the release. The Rails secret file contains 128
+hexadecimal characters with an optional trailing line feed. The TLS key,
+secret and database must be private files owned by the service account.
+Use private directories for the socket, database and secrets. Provision
+worker-owned runtime directories for `tmp/`, `log/` and `files/`. If automatic
+asset compilation runs on boot, provision `public/assets/` separately for the
+worker or install up-to-date precompiled assets. Keep the installation root
+and all measured release files administrator-owned. Keep stdout
+and stderr private. The server defaults to loopback and ignores forwarded
+proxy headers. Use the exact Host value, including any nonstandard port.
+A read-only SQLite connection keeps WAL sidecars available across requests
+without pinning a transaction. On SIGTERM or SIGINT the command drains
+requests and reports the number of completed Python status responses before
+reaping Puma. Restart the ordinary front and Rails together to roll back.
+
+#### Request eligibility
+
+A cold first request can receive a normal Rails response while the application
+initializes. HTTP 200 alone does not establish Python delivery. To compare
+results on a disposable instance, first request the list with a test cookie
+for a Rails baseline, then send a qualifying anonymous request. Compare the
+body and check the Python completion count at shutdown. Keep the SQL and
+authorization checks active during initialization.
 
 Only a bodyless, query-free anonymous GET to `/issue_statuses.json` with the
 exact public Host and `Accept-Encoding: identity` qualifies. A single
