@@ -2908,6 +2908,9 @@ class PythonFrontController:
         self.custom_fields_index_owned_responses = 0
         self.users_index_owned_responses = 0
         self.issue_promotions = 0
+        self.issue_detail_xml_owned_responses = 0
+        self.issue_index_xml_owned_responses = 0
+        self.project_issue_index_xml_owned_responses = 0
         self.issue_detail_owned_responses = 0
         self.issue_index_owned_responses = 0
         self.project_issue_index_owned_responses = 0

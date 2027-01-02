@@ -316,7 +316,7 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
 
 
 def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], requested: set[str],
-                 detail: bool, origin: str, thumbnails: str, resolve: ResolveNames, *, numbered=False) -> None:
+                 detail: bool, origin: str, thumbnails: str | None, resolve: ResolveNames, *, numbered=False) -> None:
     """Match the field order in the Rails index and show templates."""
     items = {item["id"]: item for item in page}
     if "children" in requested:

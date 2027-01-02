@@ -229,9 +229,10 @@ reaping Puma. Restart the ordinary front and Rails together to roll back.
 
 #### Direct reference reads
 
-With no feature flags, the protected HTTPS command enables 22 JSON and XML
+With no feature flags, the protected HTTPS command enables 32 JSON and XML
 representations. These cover the 14 catalog and role representations
-described below plus project and membership lists and details in each format. For embedded
+described below, project and membership lists and details, global and
+project issue lists, issue details and issue relation lists and details. For embedded
 use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
 proxy and the embedding defaults are unchanged.
 
@@ -276,7 +277,23 @@ lists accept `limit`, `offset` and `page`. Both project and membership lists
 support `nometa=1` or the `X-Redmine-Nometa` header. Unsupported filters,
 query-string credentials and ambiguous scalar parameters stay on Rails.
 
-All 22 representations support a single `X-Redmine-API-Key` header
+Use `/issues.json` or `/projects/{id-or-identifier}/issues.xml` for
+issue lists and `/issues/{id}.json` for details. Both formats support the
+standalone issue filters, pagination and sorting on lists. For example,
+`/projects/1/issues.json?status_id=*&limit=10&include=relations` includes
+closed issues and visible relations. Details can also include journals,
+children, changesets, watchers and allowed statuses. Python checks each
+role's tracker and privacy grants together and applies separate permissions
+for time totals, journal details, custom fields and optional collections.
+
+The `/issues/{id}/relations.json` list requires relation management on
+an active project. The `/relations/{id}.xml` detail checks visibility
+of the related issues. Both routes support both formats. Permission checks
+run again before conditional responses. Attachment includes use the approved
+HTTPS host for download links. When a thumbnail URL depends on the native
+image or PDF tools, the original request goes to Rails.
+
+All 32 representations support a single `X-Redmine-API-Key` header
 with 40 lowercase hexadecimal characters. Python checks the active account
 and key in the same transaction as the data. Only keys with a usage
 timestamp less than 55 seconds old qualify. This leaves a margin before
