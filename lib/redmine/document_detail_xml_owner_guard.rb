@@ -12,8 +12,8 @@ module Redmine
     SOURCE_SHA256 = {
       'app/models/token.rb' => '8bd0bff5777dc4021ebe01b001b9302b4388215197283f6bdeb18f2b2f077a15', # gitleaks:allow -- public source SHA-256
       'app/views/documents/show.api.rsb' => '030da180c9612b37981e0b1800a482d9af947b7599f6a18d4b9b3de3fc36b831', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/news_detail_xml_owner_guard.rb' => '158c0c10c5270d36c8d01f10b58d8591c864704ddb39a1d4f2279995f9b13c98', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/project_documents_index_xml_owner_guard.rb' => 'b647119100e36a4615e90008f84a19abc558f85339c83c0c6b9a3de0c6623ea2', # gitleaks:allow -- public source SHA-256
+      'lib/redmine/news_detail_xml_owner_guard.rb' => 'd4aadee2b2a2b26cd554a5531d087df151a213ab2b4fcbb44b9c67ff0320908c', # gitleaks:allow -- public source SHA-256
+      'lib/redmine/project_documents_index_xml_owner_guard.rb' => '0fe169cc64ac378b9fbfe146fb49d75066a696a0c66053b5d26a6405a29264e6', # gitleaks:allow -- public source SHA-256
       'tools/python_document_detail_xml_route.py' => 'eddcabd7f5acbae50e172ffe6214e2a8fc661a0c895776a1c7f63bb19bc3b8c4' # gitleaks:allow -- public source SHA-256
     }.freeze
 

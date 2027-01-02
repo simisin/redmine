@@ -5,6 +5,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import secrets
 import sqlite3
 import sys
 import tempfile
@@ -32,6 +33,9 @@ class ReferenceRequestTests(unittest.TestCase):
             "issue_statuses": ("issue_status", "issue_status_xml"),
             "trackers": ("trackers", "tracker_xml"),
             "roles": ("roles_json", "roles_xml"),
+            "projects": ("projects_index", "projects_xml"),
+            "projects/1": ("project", "project_detail_xml"),
+            "projects/private-child": ("project", "project_detail_xml"),
             "roles/1": ("role_detail_json", "role_detail_xml"),
         }
         for name in ("time_entry_activities", "issue_priorities", "document_categories"):
@@ -48,7 +52,20 @@ class ReferenceRequestTests(unittest.TestCase):
                     ):
                         self.assertEqual(self.match(target, method=method, extra=extra).counter, counter)
 
-    def test_noncanonical_or_credentialed_requests_stay_native(self):
+    def test_one_canonical_key_without_ambient_credentials(self):
+        header = b"x-redmine-api-key", secrets.token_hex(20).encode()
+        profile = self.match(b"/projects.xml", extra=(header,))
+        self.assertEqual(profile.api_key, header[1])
+        self.assertNotIn(header[1].decode(), repr(profile))
+        for extra in (header, (b"cookie", b"session=x"), (b"authorization", b"Basic dGVzdA=="),
+                      (b"x-redmine-switch-user", b"admin")):
+            self.assertIsNone(self.match(b"/projects.xml", extra=(header, extra)))
+        for key in (b"0", b"01", b"9223372036854775808", b"new", b"autocomplete", b"bulk_destroy",
+                    b"UPPER", b"a/b", b"a%20b"):
+            self.assertIsNone(self.match(b"/projects/" + key + b".json"))
+        self.assertIsNone(self.match(b"/projects.json?offset=2", extra=(header,)))
+
+    def test_noncanonical_or_unsupported_credentials_stay_native(self):
         for path in (b"/issues.json", b"/roles/0.xml", b"/roles/01.json", b"/roles/-1.xml",
                      b"/roles/9223372036854775808.json", b"/roles.xml?key=other", b"/%72oles.json"):
             self.assertIsNone(self.match(path))
@@ -118,6 +135,42 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
         self.reader = self.enterContext(_database_reader(self.db, (info.st_dev, info.st_ino)))
         self.delivery = direct.DirectReads(self.db, self.reader)
 
+    async def test_recent_key_requires_current_access_and_never_writes(self):
+        key = secrets.token_hex(20)
+        self.writer.executescript("""
+            CREATE TABLE tokens(id INTEGER, action TEXT, user_id INTEGER, value TEXT, updated_on TEXT);
+            ALTER TABLE users ADD COLUMN login TEXT;
+            ALTER TABLE users ADD COLUMN firstname TEXT;
+            ALTER TABLE users ADD COLUMN auth_source_id INTEGER;
+            ALTER TABLE users ADD COLUMN must_change_passwd INTEGER;
+            ALTER TABLE users ADD COLUMN twofa_scheme TEXT;
+            ALTER TABLE users ADD COLUMN created_on TEXT;
+            ALTER TABLE users ADD COLUMN updated_on TEXT;
+            ALTER TABLE users ADD COLUMN last_login_on TEXT;
+            ALTER TABLE users ADD COLUMN passwd_changed_on TEXT;
+            INSERT INTO users(id,type,status,admin,login) VALUES (2,'User',1,0,'member');
+        """)
+        with self.writer:
+            self.writer.execute("INSERT INTO tokens VALUES (1,'api',2,?,NULL)", (key,))
+        for timestamp in ("NULL", "datetime('now','-56 seconds')", "datetime('now','+1 day')", "'invalid'"):
+            with self.writer:
+                self.writer.execute(f"UPDATE tokens SET updated_on={timestamp}")
+            self.assertIsNone(await self.delivery.read(self.target, 1, api_key=key.encode()))
+        with self.writer:
+            self.writer.execute("UPDATE tokens SET updated_on=CURRENT_TIMESTAMP")
+            self.writer.execute("UPDATE settings SET value='1' WHERE name='login_required'")
+        version = self.delivery._version()
+        self.assertIsNone(await self.delivery.read(self.target, 1))
+        self.assertIsNotNone(await self.delivery.read(self.target, 1, api_key=key.encode()))
+        self.assertEqual(self.delivery._version(), version)
+        for change in ("UPDATE users SET status=3 WHERE id=2", "DELETE FROM tokens"):
+            with self.writer:
+                self.writer.execute("UPDATE users SET status=1 WHERE id=2")
+                self.writer.execute("UPDATE settings SET value='0' WHERE name='login_required'")
+                self.writer.execute(change)
+            self.assertIsNone(await self.delivery.read(self.target, 1, api_key=key.encode()))
+            self.assertIsNotNone(await self.delivery.read(self.target, 1))
+
     async def test_first_request_and_edits_use_fresh_data(self):
         with patch.object(direct, "_render", wraps=direct._render) as render:
             first, body = await self.delivery.read(self.target, 1)
@@ -158,8 +211,8 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_commit_during_snapshot_discards_bytes(self):
         render = direct._render
 
-        def racing_render(database, target):
-            body = render(database, target)
+        def racing_render(database, target, api_key):
+            body = render(database, target, api_key)
             with closing(sqlite3.connect(database)) as writer, writer:
                 writer.execute("UPDATE settings SET value='1' WHERE name='login_required'")
             return body

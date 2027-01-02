@@ -1146,7 +1146,7 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
                         f"role-{suffix}-native-{status}")
 
 
-async def supervised_http_control(front: PythonFrontController, socket: Path, deadline: float) -> None:
+async def supervised_http_control(front: PythonFrontController, socket: Path, database: Path, deadline: float) -> None:
     """Compare direct HTTP semantics against the unmarked production Rails peer."""
     browser = (
         (b"accept", b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
@@ -1157,13 +1157,21 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, de
     async with _direct_client(socket) as peer:
         peer.headers.clear()
 
+        async def send_once(spec: OwnerRequestSpec, expected_direct: bool) -> OwnerResult:
+            before = front.direct_responses
+            observed.clear()
+            actual = await _owner_front(front, deadline, observed, spec)
+            require(front.direct_responses == before + int(expected_direct), "http-reference-counter")
+            require(len(observed) == int(not expected_direct) and
+                    not any(key.startswith(b"x-redmine-python-") for item in observed for key in item[2]),
+                    "http-reference-upstream")
+            return actual
+
         async def compare(spec: OwnerRequestSpec, status: int, *, expected_direct: bool) -> httpx.Headers:
             headers = _owner_headers()
             headers.pop("accept-encoding")
             headers.update({k.decode(): v.decode() for k, v in spec.scope()["headers"]})
-            before = front.direct_responses
-            observed.clear()
-            actual = await _owner_front(front, deadline, observed, spec)
+            actual = await send_once(spec, expected_direct)
             result = httpx.Headers(actual.headers)
             async with peer.stream(spec.method, spec.path, headers=headers) as native:
                 require(actual.status == native.status_code == status, "http-reference-status")
@@ -1175,10 +1183,6 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, de
                     require(len(content) + len(chunk) <= MAX_RESPONSE_BYTES, "http-reference-size")
                     content.extend(chunk)
                 require(actual.body == content, "http-reference-body")
-            require(front.direct_responses == before + int(expected_direct), "http-reference-counter")
-            require(len(observed) == int(not expected_direct) and
-                    not any(key.startswith(b"x-redmine-python-") for item in observed for key in item[2]),
-                    "http-reference-upstream")
             return result
 
         for path in (OWNER_PATH, "/trackers.xml", "/roles.json", "/roles/1.xml"):
@@ -1193,6 +1197,55 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, de
                       200, expected_direct=False)
         await compare(OwnerRequestSpec(accept_encoding=b"gzip", extra_headers=((b"cookie", b"fixture=1"),)),
                       200, expected_direct=False)
+
+        for path in ("/projects.json", "/projects.xml", "/projects/1.json", "/projects/ecookbook.xml"):
+            await compare(OwnerRequestSpec(path=path), 200, expected_direct=True)
+        await compare(OwnerRequestSpec(path="/projects/2.json"), 401, expected_direct=False)
+
+        # A cold key needs the native timestamp update. Subsequent requests
+        # must authorize in Python, including requests for a private project.
+        key = secrets.token_hex(20)
+        auth = ((b"x-redmine-api-key", key.encode()),)
+        private = "/projects/onlinestore.json"
+        with closing(sqlite3.connect(database)) as writer:
+            with writer:
+                writer.execute("INSERT INTO tokens(action,user_id,value,created_on) VALUES ('api',2,?,CURRENT_TIMESTAMP)",
+                               (key,))
+            try:
+                cold = await send_once(OwnerRequestSpec(path=private, extra_headers=auth), expected_direct=False)
+                require(cold.status == 200 and b"x-redmine-api-key" in observed[0][2], "project-cold-key")
+                used = writer.execute("SELECT updated_on FROM tokens WHERE value=?", (key,)).fetchone()[0]
+                require(used is not None, "project-key-usage")
+                # Restrict the fixture project field to the member's role in project 1.
+                with writer:
+                    writer.execute("UPDATE custom_fields SET visible=0 WHERE id=3 AND type='ProjectCustomField'")
+                    writer.execute("INSERT INTO custom_fields_roles(custom_field_id,role_id) VALUES (3,1)")
+                public = "/projects/1.json"
+                guest = await compare(OwnerRequestSpec(path=public), 200, expected_direct=True)
+                member = await compare(OwnerRequestSpec(path=public, extra_headers=auth), 200, expected_direct=True)
+                require(guest["etag"] != member["etag"], "project-field-grant")
+                tag = httpx.Headers(cold.headers)["etag"].encode()
+                cached = OwnerRequestSpec(path=private, extra_headers=auth + ((b"if-none-match", tag),))
+                for path in ("/projects.json", "/projects.xml", "/projects/2.xml", private,
+                             "/roles/1.xml", "/issue_statuses.json"):
+                    reply = await compare(OwnerRequestSpec(path=path, extra_headers=auth), 200, expected_direct=True)
+                    conditional = auth + ((b"if-none-match", reply["etag"].encode()),)
+                    await compare(OwnerRequestSpec(path=path, method="HEAD", extra_headers=auth),
+                                  200, expected_direct=True)
+                    await compare(OwnerRequestSpec(path=path, extra_headers=conditional), 304, expected_direct=True)
+                require(writer.execute("SELECT updated_on FROM tokens WHERE value=?", (key,)).fetchone()[0] == used,
+                        "project-key-reuse")
+                # Switch the disposable key to an active nonmember, then revoke it.
+                with writer:
+                    writer.execute("UPDATE tokens SET user_id=3 WHERE value=?", (key,))
+                await compare(cached, 403, expected_direct=False)
+                await compare(OwnerRequestSpec(path="/projects.json", extra_headers=auth), 200, expected_direct=True)
+            finally:
+                with writer:
+                    writer.execute("DELETE FROM tokens WHERE value=?", (key,))
+                    writer.execute("DELETE FROM custom_fields_roles WHERE custom_field_id=3 AND role_id=1")
+                    writer.execute("UPDATE custom_fields SET visible=1 WHERE id=3 AND type='ProjectCustomField'")
+            await compare(cached, 401, expected_direct=False)
 
 
 async def supervised_status_control(probe: Probe, database: Path, socket: Path) -> None:
@@ -1303,7 +1356,7 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                 finally:
                     with writer:
                         writer.execute("UPDATE settings SET value='0' WHERE name='login_required'")
-            await supervised_http_control(front, socket, probe.run_deadline)
+            await supervised_http_control(front, socket, database, probe.run_deadline)
         require(child.poll() is not None and not _group_alive(child.pid) and
                 not socket.exists(), "supervised-status-cleanup")
         probe.active_groups.discard(child.pid)

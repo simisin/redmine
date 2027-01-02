@@ -678,7 +678,13 @@ def resource_snapshot(path: Path, credential: tuple[bytes, bytes] | None) -> Ite
         yield db, None
 
 
+def project_document(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None,
+                     language: bytes = b"") -> bytes:
+    """Select and render projects under the same authorization snapshot."""
+    return render_projects(db, query, caller, *_select(db, query, caller, language))
+
+
 def read_projects(path: Path, query: ProjectQuery, credential: tuple[bytes, bytes] | None = None,
                   language: bytes = b"") -> bytes:
     with resource_snapshot(path, credential) as (db, caller):
-        return render_projects(db, query, caller, *_select(db, query, caller, language))
+        return project_document(db, query, caller, language)

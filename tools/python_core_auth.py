@@ -130,6 +130,19 @@ class Caller:
 
 
 @contextmanager
+def recent_key_snapshot(path: Path, key: bytes) -> Iterator[tuple[sqlite3.Connection, Caller]]:
+    """Leave Token.find_active_user's minute-based usage updates to the Rails writer."""
+    with account_snapshot(path, record_token_use=False) as db:
+        token = _api_token(db, key)
+        now = datetime.now(UTC)
+        # Leave headroom for the bounded read near the one-minute boundary.
+        if token["updated_on"] is None or not now - timedelta(seconds=55) < _utc(token["updated_on"]) <= now:
+            raise InvalidCredential
+        user = _user(db, _id(token["user_id"]), now)
+        yield db, Caller(user, None)
+
+
+@contextmanager
 def authenticated_snapshot(path: Path, credential: tuple[bytes, bytes], *,
                            operation: WriteOperation | None = None, record_usage: bool = True) -> Iterator[tuple[sqlite3.Connection, Caller]]:
     """Commit key usage and any authorized change together."""

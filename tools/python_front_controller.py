@@ -8424,7 +8424,7 @@ class PythonFrontController:
             if profile is not None:
                 async with asyncio.timeout_at(response_deadline):
                     self._verify_supervised_peer()
-                    result = await direct.read(target, SCALAR_READ_SECONDS)
+                    result = await direct.read(target, SCALAR_READ_SECONDS, api_key=profile.api_key)
                     if result is not None:
                         self._verify_supervised_peer()
                         if len(result[1]) > self.limits.response_bytes:
@@ -8774,8 +8774,8 @@ class PythonFrontController:
                     try:
                         response_headers = self._response_headers(response.headers.raw)
                         # Expanded client profiles never acquire a private preflight.
-                        # A native success must still respect current login policy.
-                        if profile is not None and response.status_code in (200, 304):
+                        # An anonymous success must still respect current login policy.
+                        if profile is not None and profile.api_key is None and response.status_code in (200, 304):
                             denial = direct.login_denial()
                             if denial is not None:
                                 status, denial_headers = denial
