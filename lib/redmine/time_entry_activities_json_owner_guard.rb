@@ -4,13 +4,14 @@
 
 require 'digest'
 require 'rack/etag'
-require 'redmine/tracker_xml_owner_guard'
+require 'redmine/reference_json_profile'
 require 'redmine/views/builders'
 
 module Redmine
   module TimeEntryActivitiesJsonOwnerGuard
     CONTROLLER_SHA256 = '4fed910bb9944e710084910062241437df45c1cf4b0b8607c142cc4fe0f3cf3c'
     SOURCE_SHA256 = {
+      'lib/redmine/reference_json_profile.rb' => '7693f50459cbe75f03714121ac7da746480a253ff81d8717ca1031c423766e5b',
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/enumeration.rb' => '26138dc52c40e76fe1852e91c30a654790bd2b95238b01fe8e2cd3ce6390b6ce',
       'app/models/time_entry_activity.rb' => '33e26d7e4f1c61c84b408ec772566514ab364e62597373c8d92b920ae58df9e9',
@@ -31,8 +32,8 @@ module Redmine
       'lib/redmine/views/builders.rb' => '7df3dd257f0c5ecdb2af6edcd14e9dff56945bb4e84bc8a1edb266786d53fe97',
       'lib/redmine/views/builders/json.rb' => '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9',
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
-      'lib/redmine/issue_priorities_json_owner_guard.rb' => '20fa7b014761f054c3eee07806aa7eec336aaef28df75367fd40f06d6d174a8f',
-      'lib/redmine/document_categories_json_owner_guard.rb' => '443f64171fa26930927fdf524ab2cbdc519abba069fded7c075b6eaa194d978c',
+      'lib/redmine/issue_priorities_json_owner_guard.rb' => 'b90f3840d916d35895dc3799ec485121c021a078bc6d9c65c7bd7ec6c078993d',
+      'lib/redmine/document_categories_json_owner_guard.rb' => '241ec18399603c8e25fd589f482acde369e46d8dc4030f66febc9a05c44e4132',
       'lib/redmine/tracker_xml_owner_guard.rb' => 'ccb22f5f9695369cd8b1ff178d0b94e06dadb56f5081e77954440a43618bf664'
     }.freeze
     ACTIVE_SUPPORT_JSON_SHA256 = {
@@ -237,16 +238,7 @@ module Redmine
         end
       end
 
-      stack = Rails.application.middleware.to_a
-      return false unless stack.map {|middleware| middleware.klass.name} ==
-                          Redmine::TrackerXmlOwnerGuard::EXPECTED_MIDDLEWARE_NAMES
-
-      transformers = stack.filter_map do |middleware|
-        name = middleware.klass.name
-        [name, middleware.args, middleware.block.nil?] if
-          name&.match?(/(ETag|Deflater|Compression|ContentLength|ConditionalGet|Head)\z/)
-      end
-      return false unless transformers == Redmine::TrackerXmlOwnerGuard::EXPECTED_RESPONSE_MIDDLEWARE
+      return false unless Redmine::ReferenceJsonProfile.current?
 
       return false unless TimeEntryActivity.new.visible_custom_field_values.empty?
 

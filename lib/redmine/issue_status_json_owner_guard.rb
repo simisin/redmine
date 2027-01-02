@@ -5,12 +5,13 @@
 require 'digest'
 require 'rack/etag'
 require 'redmine/issue_status_xml_owner_guard'
-require 'redmine/tracker_xml_owner_guard'
+require 'redmine/reference_json_profile'
 require 'redmine/views/builders'
 
 module Redmine
   module IssueStatusJsonOwnerGuard
     SOURCE_SHA256 = {
+      'lib/redmine/reference_json_profile.rb' => '7693f50459cbe75f03714121ac7da746480a253ff81d8717ca1031c423766e5b',
       'lib/redmine/plugin_loader.rb' => '2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2',
       'lib/redmine/plugin.rb' => '72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4',
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
@@ -27,23 +28,7 @@ module Redmine
     def self.current?(controller)
       return false unless Redmine::IssueStatusXmlOwnerGuard.current?(controller)
 
-      expected_hooks = [Redmine::Hook::ViewListener,
-                        Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook]
-      listeners = Redmine::Hook.listeners
-      return false unless listeners.instance_of?(Array) &&
-                          [[], expected_hooks].include?(listeners.map(&:class))
-
-      stack = Rails.application.middleware.to_a
-      return false unless Redmine::TrackerXmlOwnerGuard.middleware_profile_matches?(
-        Rails.env.to_s, stack.map {|middleware| middleware.klass.name}
-      )
-
-      transformers = stack.filter_map do |middleware|
-        name = middleware.klass.name
-        [name, middleware.args, middleware.block.nil?] if
-          name&.match?(/(ETag|Deflater|Compression|ContentLength|ConditionalGet|Head)\z/)
-      end
-      return false unless transformers == Redmine::TrackerXmlOwnerGuard::EXPECTED_RESPONSE_MIDDLEWARE
+      return false unless Redmine::ReferenceJsonProfile.current?
 
       return false unless SOURCE_SHA256.all? do |file, digest|
         Digest::SHA256.file(Rails.root.join(file)).hexdigest == digest

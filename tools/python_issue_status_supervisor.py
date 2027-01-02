@@ -15,7 +15,7 @@ from typing import BinaryIO, Iterator
 
 from python_front_controller import PythonFrontController, ProxyLimits, valid_public_host
 from python_project_route import _owned_file, _sqlite_file
-from python_puma_launcher import launch_puma
+from python_puma_launcher import REFERENCE_JSON_ROUTES, launch_puma
 from python_puma_release import ReleasePin
 
 
@@ -49,17 +49,22 @@ def _database_reader(database: Path, expected: tuple[int, int]) -> Iterator[None
 
 
 class _StatusFront(PythonFrontController):
-    """Keep the shared gate closed, including for adjacent JSON and XML routes."""
+    """Use only individually configured JSON candidates. Keep the shared gate closed."""
 
-    def __init__(self, *, child, ruby, database, socket, host, token, limits):
+    def __init__(self, *, child, ruby, database, socket, host, token, reference_tokens, limits):
+        references = {}
+        for name, credential in reference_tokens.items():
+            references[f"{name}_database"] = database
+            references[f"{name}_owner_mode"] = True
+            references[f"{name}_owner_token"] = credential
         super().__init__(puma_socket=socket, http_puma_child=child, public_host=host,
                          issue_status_database=database, issue_status_owner_mode=True,
-                         issue_status_owner_token=token, limits=limits)
+                         issue_status_owner_token=token, limits=limits, **references)
         self._ruby = ruby
         self._socket_id = _socket_identity(socket)
         self._database_id = _sqlite_file(database)[0]
 
-    def _check_peer(self) -> None:
+    def _verify_supervised_json_peer(self) -> None:
         child = self._http_puma_child
         if (child.poll() is not None
                 or not (Path("/proc") / str(child.pid) / "exe").samefile(self._ruby)
@@ -76,14 +81,8 @@ class _StatusFront(PythonFrontController):
                 or values.get(b"accept-encoding") != b"identity"
                 or values.get(b"accept", b"*/*") not in (b"*/*", b"application/json")):
             return False
-        self._check_peer()
+        self._verify_supervised_json_peer()
         return True
-
-    async def _issue_status_json_reply(self, *args):
-        result = await super()._issue_status_json_reply(*args)
-        if result[3]:
-            self._check_peer()
-        return result
 
 
 @contextmanager
@@ -92,20 +91,24 @@ def supervised_issue_status_front(
     release_pin: ReleasePin, gemfile_sha256: str, lock_sha256: str,
     secret_key_base: str, output: BinaryIO, bundle_path: Path | None = None,
     gem_paths: tuple[Path, ...] = (), limits: ProxyLimits | None = None,
+    reference_json: bool = False,
 ) -> Iterator[PythonFrontController]:
     """Own one production Puma until the caller finishes serving the ASGI front."""
-    if (type(release_pin) is not ReleasePin or not release_pin.protected
+    if (type(reference_json) is not bool or type(release_pin) is not ReleasePin or not release_pin.protected
             or not public_host.isascii() or not valid_public_host(public_host)
             or public_host != public_host.lower() or os.environ.get("TZ") != "UTC"):
         raise ValueError("Expected a protected release, canonical host and UTC")
     paths = dict(root=root, ruby=ruby, bundle_path=bundle_path, gem_paths=gem_paths)
     token = secrets.token_urlsafe(48).encode("ascii")
+    reference_tokens = {
+        name: secrets.token_urlsafe(48).encode("ascii") for name in REFERENCE_JSON_ROUTES
+    } if reference_json else {}
     database_id = database.stat()
     child = launch_puma(
         **paths, database=database, socket=socket, output=output,
         gemfile_sha256=gemfile_sha256, lock_sha256=lock_sha256,
         secret_key_base=secret_key_base, release_pin=release_pin,
-        status_approval=(public_host, token),
+        status_approval=(public_host, token), reference_tokens=reference_tokens or None,
     )
     identity = None
     try:
@@ -119,7 +122,8 @@ def supervised_issue_status_front(
         expected = (database_id.st_dev, database_id.st_ino)
         with _database_reader(database, expected):
             front = _StatusFront(child=child, ruby=ruby, database=database, socket=socket,
-                                 host=public_host, token=token, limits=limits)
+                                 host=public_host, token=token, limits=limits,
+                                 reference_tokens=reference_tokens)
             if front._socket_id != identity or front._database_id != expected:
                 raise OSError("Supervised resources changed on startup")
             yield front

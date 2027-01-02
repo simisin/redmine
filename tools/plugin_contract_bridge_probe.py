@@ -31,6 +31,10 @@ from python_puma_launcher import launch_puma
 from python_issue_status_supervisor import supervised_issue_status_front
 from python_puma_release import ReleasePin, release_digest
 from python_front_controller import (
+    DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER,
+    ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER,
+    TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER,
+    TRACKER_JSON_PREFLIGHT_HEADER,
     ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER,
     ISSUE_STATUS_JSON_COUNT_HEADER,
     ISSUE_STATUS_JSON_DIGEST_HEADER,
@@ -1054,6 +1058,47 @@ async def production_status_control(probe: Probe, database: Path, socket: Path) 
     probe.stop_puma(child, socket)
 
 
+async def supervised_reference_control(front: PythonFrontController, socket: Path,
+                                       deadline: float) -> None:
+    # The standard fixtures contain an activity custom field. Rails must
+    # render that response even when the supervisor offers private approval.
+    cases = (
+        ("trackers", "/trackers.json", TRACKER_JSON_PREFLIGHT_HEADER, True),
+        ("issue_priorities", "/enumerations/issue_priorities.json",
+         ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, True),
+        ("document_categories", "/enumerations/document_categories.json",
+         DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER, True),
+        ("time_entry_activities", "/enumerations/time_entry_activities.json",
+         TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER, False),
+    )
+    async with _direct_client(socket) as direct:
+        for name, path, marker, eligible in cases:
+            native = await _request(direct, "GET", path, deadline=deadline, headers=_owner_headers())
+            observed: list[tuple] = []
+            response = await _owner_front(front, deadline, observed, OwnerRequestSpec(path=path))
+            require(native.status_code == response.status == 200 and response.body == native.content,
+                    f"reference-{name}-parity")
+            require(len(observed) == (2 if eligible else 1) and all(
+                item[:2] == ("GET", path.encode("ascii")) and
+                [key for key in item[2] if key.startswith(b"x-redmine-python-")] == [marker]
+                for item in observed
+            ), f"reference-{name}-approvals")
+            headers = httpx.Headers(response.headers)
+            require(all(headers.get(key) == native.headers.get(key) for key in
+                        ("etag", "content-type", "content-length", "cache-control")) and
+                    not any(key.startswith("x-redmine-python-") for key in headers),
+                    f"reference-{name}-headers")
+            observed.clear()
+            cookie = OwnerRequestSpec(path=path, extra_headers=((b"cookie", b"fixture=1"),))
+            ordinary = await _owner_front(front, deadline, observed, cookie)
+            require(ordinary.status == 200 and ordinary.body == native.content and
+                    len(observed) == 1 and not any(
+                        key.startswith(b"x-redmine-python-") for key in observed[0][2]
+                    ), f"reference-{name}-cookie")
+            require(getattr(front, f"{name}_owned_responses") == int(eligible),
+                    f"reference-{name}-count")
+
+
 async def supervised_status_control(probe: Probe, database: Path, socket: Path) -> None:
     """Exercise the production supervisor with only fixture ownership simulated."""
     require(probe.production_pin is not None, "missing-production-pin")
@@ -1066,7 +1111,7 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                 release_pin=pin, output=output, secret_key_base=secrets.token_hex(64),
                 gemfile_sha256=hashlib.sha256((probe.source / "Gemfile").read_bytes()).hexdigest(),
                 lock_sha256=hashlib.sha256(probe.lock_file.read_bytes()).hexdigest(),
-                limits=PROBE_LIMITS,
+                limits=PROBE_LIMITS, reference_json=True,
             )
 
         # A writable disposable tree must fail the actual protected check.
@@ -1099,13 +1144,14 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                     "supervised-status-headers")
             for spec in (OwnerRequestSpec(extra_headers=((b"cookie", b"fixture=1"),)),
                          OwnerRequestSpec(path="/issue_statuses.xml"),
-                         OwnerRequestSpec(path="/trackers.json")):
+                         OwnerRequestSpec(path="/trackers.xml")):
                 observed.clear()
                 ordinary = await _owner_front(front, probe.run_deadline, observed, spec)
                 require(ordinary.status == 200 and ordinary.promotions == 1 and
                         len(observed) == 1 and not any(
                             name.startswith(b"x-redmine-python-") for name in observed[0][2]
                         ), "supervised-status-fallback")
+            await supervised_reference_control(front, socket, probe.run_deadline)
         require(child.poll() is not None and not _group_alive(child.pid) and
                 not socket.exists(), "supervised-status-cleanup")
         probe.active_groups.discard(child.pid)

@@ -4,13 +4,14 @@
 
 require 'digest'
 require 'rack/etag'
-require 'redmine/tracker_xml_owner_guard'
+require 'redmine/reference_json_profile'
 require 'redmine/views/builders'
 
 module Redmine
   module IssuePrioritiesJsonOwnerGuard
     CONTROLLER_SHA256 = '4fed910bb9944e710084910062241437df45c1cf4b0b8607c142cc4fe0f3cf3c'
     SOURCE_SHA256 = {
+      'lib/redmine/reference_json_profile.rb' => '7693f50459cbe75f03714121ac7da746480a253ff81d8717ca1031c423766e5b',
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/enumeration.rb' => '26138dc52c40e76fe1852e91c30a654790bd2b95238b01fe8e2cd3ce6390b6ce',
       'app/models/issue_priority.rb' => 'c10364369b9c33e76388e7c42854f70fa8077be695a9585a17d3d2b4864fdb43',
@@ -232,16 +233,7 @@ module Redmine
         end
       end
 
-      stack = Rails.application.middleware.to_a
-      return false unless stack.map {|middleware| middleware.klass.name} ==
-                          Redmine::TrackerXmlOwnerGuard::EXPECTED_MIDDLEWARE_NAMES
-
-      transformers = stack.filter_map do |middleware|
-        name = middleware.klass.name
-        [name, middleware.args, middleware.block.nil?] if
-          name&.match?(/(ETag|Deflater|Compression|ContentLength|ConditionalGet|Head)\z/)
-      end
-      return false unless transformers == Redmine::TrackerXmlOwnerGuard::EXPECTED_RESPONSE_MIDDLEWARE
+      return false unless Redmine::ReferenceJsonProfile.current?
 
       return false unless IssuePriority.new.visible_custom_field_values.empty?
 

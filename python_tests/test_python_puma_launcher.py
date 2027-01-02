@@ -94,6 +94,28 @@ class LauncherTests(unittest.TestCase):
         self.refused(status_approval=approval)
         self.refused(status_approval=approval, release_pin=ReleasePin("0" * 64, protected=False))
 
+    def test_reference_credentials_are_exact_distinct_and_private(self):
+        names = ("trackers", "issue_priorities", "time_entry_activities", "document_categories")
+        tokens = {name: bytes([65 + index]) * 64 for index, name in enumerate(names)}
+        approval = ("example.test", b"s" * 64)
+        pin = ReleasePin("0" * 64)
+        self.refused(reference_tokens=tokens, release_pin=pin)
+        self.refused(reference_tokens=tokens, status_approval=approval)
+        for bad in ({}, tokens | {"projects": b"p" * 64}, tokens | {"trackers": b"x"},
+                    tokens | {"trackers": tokens["issue_priorities"]},
+                    tokens | {"trackers": approval[1]}):
+            self.refused(reference_tokens=bad, status_approval=approval, release_pin=pin)
+        with mock.patch.object(ReleasePin, "verify"):
+            launch_puma(**self.options, reference_tokens=tokens,
+                        status_approval=approval, release_pin=pin)
+        env = self.spawn.call_args.kwargs["env"]
+        for name, token in tokens.items():
+            prefix = f"REDMINE_PYTHON_FRONT_{name.upper()}"
+            self.assertEqual(env[prefix + "_PUBLIC_HOST"], approval[0])
+            self.assertEqual(env[prefix + "_OWNER_TOKEN"], token.decode())
+            self.assertEqual(env[prefix + "_OWNER"], "1")
+            self.assertNotIn(token.decode(), str(self.spawn.call_args.args))
+
     def test_rejects_plugins_and_implicit_code(self):
         for name in ("plugins/example", "plugins/.hidden", "Gemfile.local",
                      "config/additional_environment.rb"):

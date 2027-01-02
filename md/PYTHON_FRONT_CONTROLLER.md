@@ -2,7 +2,7 @@
 
 The Python ASGI front controller forwards existing Redmine HTTP and WebSocket traffic to Rails over a private Unix socket. Authentication, sessions, CSRF, authorization, database writes, and unchanged Ruby plugins still execute in Rails. This is a migration entry point, not a completed Python rewrite.
 
-**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver one JSON representation. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the test-only two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
+**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver status JSON and four optional reference lists. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the test-only two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
 
 ## Supervised HTTP listener check
 
@@ -227,6 +227,25 @@ without pinning a transaction. On SIGTERM or SIGINT the command drains
 requests and reports the number of completed Python status responses before
 reaping Puma. Restart the ordinary front and Rails together to roll back.
 
+#### Reference JSON lists
+
+Add `--reference-json` to the HTTPS command or pass `reference_json=True`
+to `supervised_issue_status_front` to enable these four additional lists.
+
+| GET path | Source |
+| --- | --- |
+| `/trackers.json` | Ordered trackers, linked default statuses and core fields |
+| `/enumerations/issue_priorities.json` | Shared issue priorities |
+| `/enumerations/document_categories.json` | Shared document categories |
+| `/enumerations/time_entry_activities.json` | Shared activities |
+
+The supervisor generates a distinct credential for each list at boot.
+Each request uses the same narrow header and authentication rules as status
+JSON. An enumeration with a custom field stays on Rails. The supervisor
+reports separate completed response counts at shutdown. Omit the option
+and restart to restore status-only service. The ordinary CLI and XML routes
+remain on Rails.
+
 #### Request eligibility
 
 A cold first request can receive a normal Rails response while the application
@@ -236,7 +255,7 @@ for a Rails baseline, then send a qualifying anonymous request. Compare the
 body and check the Python completion count at shutdown. Keep the SQL and
 authorization checks active during initialization.
 
-Only a bodyless, query-free anonymous GET to `/issue_statuses.json` with the
+Only a bodyless, query-free anonymous GET to an enabled JSON path with the
 exact public Host and `Accept-Encoding: identity` qualifies. A single
 User-Agent and Accept of application/json or */* are optional. Other
 requests, including cookies, API keys, conditional headers, XML and other
@@ -267,11 +286,11 @@ Maintainer rule for tracker candidates: keep `CORE_FIELDS` aligned with `Tracker
 
 ### Opt-in Python tracker JSON owner
 
-Set `REDMINE_PYTHON_FRONT_TRACKERS_OWNER=1`, `REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB` to the guarded absolute live SQLite path, and the same private 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_TRACKERS_OWNER_TOKEN` in Rails and the Python front. Set `REDMINE_PYTHON_FRONT_TRACKERS_PUBLIC_HOST` in Rails to the front's configured public host and set `TZ=UTC`. Use a token distinct from the XML and issue-status owners. An unsafe database or WAL sidecar prevents startup. Disable this flag and restart the front to return to the Rails-first shadow candidate.
+Use the [supervised reference JSON option](#reference-json-lists) to enable this route.
 
 Only the exact, credential-free, anonymous, empty-body, query-free `GET /trackers.json` with one `Accept-Encoding: identity` and no conditional or range header can be owned. Rails completes authentication, authorization, callbacks, and ordered tracker selection before a private, bodyless 204 binds the complete tracker, linked status, description, raw bitmask, and ordered core-field data to a typed digest. The front verifies a single bounded, query-only SQLite/WAL snapshot, renders the complete JSON from those rows, and obtains an identical second Rails approval. It then emits the exact Rails body, native `Cache-Control: max-age=0, private, must-revalidate`, weak body ETag, content type and length, and stable security headers. The `trackers_owned_responses` counter increments only after delivery.
 
-A plugin, credential, `X-Redmine-Nometa`, changed data, absent linked status, source/callback/serializer/middleware drift, unsupported encoding, malformed approval, database failure, or deadline uses ordinary Rails. Owner mode suppresses both the old single-approval JSON dispatch and the separate tracker shadow promotion, including on every fallback; with owner mode off, the Rails-first shadow still requires complete byte equality. The reserved `X-Redmine-Python-*` private header namespace is stripped from client forwarding and public responses. A JSON approval containing any other field from this namespace is rejected. HTML, XML, writes, other databases, production activation, and unchanged Ruby-plugin compatibility remain outside this owner profile.
+A missing linked status or changed runtime profile prevents approval. A malformed or mixed approval returns an empty 502 without a retry. Keep the shared owner gate closed.
 
 ### Opt-in Python tracker XML owner
 
@@ -291,11 +310,11 @@ Maintainer rule for priority candidates: match the `IssuePriority.shared.sorted`
 
 ### Opt-in Python ownership pilot for issue priority JSON
 
-Set `REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER=1`, keep `REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_SQLITE_DB` set to the guarded live SQLite file, and provide the same randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN` to both the Python front controller and the private Rails process. Set `REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_PUBLIC_HOST` in Rails to the front's configured public host and set `TZ=UTC` in both processes. Use a token distinct from the issue-status and tracker owner tokens. Keep it in private process configuration. As with the other owner pilots, start Rails and establish its connection before Python when the SQLite database uses WAL so the guarded sidecars exist. Unset owner mode and restart Python to return to the Rails-first priority candidate.
+Use the [supervised reference JSON option](#reference-json-lists) to enable this route.
 
 Only an anonymous, credential-free, empty-body, no-query `GET /enumerations/issue_priorities.json` with `Accept-Encoding: identity` and without conditional or range headers is eligible. Rails completes its original authentication, authorization, and API format negotiation first. A valid route-specific private marker, matched public host and forwarding identity, optional login, enabled REST API, no registered plugins or initialized plugin directories, and no issue-priority custom-field definitions let Rails return a marked 204 after selecting the actual priorities. The approval binds the anonymous principal, settings, count, and ordered row values in a typed digest. Python reads those values from one query-only guarded SQLite transaction, verifies the digest, and obtains a second identical Rails approval. It then renders the core `id`, `name`, `is_default`, and `active` fields in Rails property order with Rails-compatible escaping and sends the native JSON content type, exact length, cache policy, weak ETag, and stable security headers. The process-local `issue_priorities_owned_responses` counter increments only after delivery.
 
-Rails handles denied requests, installed plugins, any issue-priority custom-field definition, and unsupported methods or formats. A malformed or changed marked approval, missing SQLite table, changed or unsafe database, read failure, or deadline miss retries an ordinary Rails GET without the private marker. An unmarked Rails response from either approval request passes through without another fetch. Owner mode suppresses the earlier priority shadow candidate on every path. Client-supplied `X-Redmine-Python-*` headers make Python ownership ineligible; all such headers are stripped before forwarding and from downstream responses. Any configured priority custom field keeps its values on the Rails path. This SQLite-only pilot does not certify installed plugins, PostgreSQL, MySQL, or complete enumeration-route ownership. The independent serializer is compared byte-for-byte with real Rails responses, and a disposable Puma Unix-socket probe exercises the private preflight and Python body.
+Rails handles denied requests, installed plugins, any issue-priority custom-field definition, and unsupported methods or formats. A mismatched approval or failed snapshot returns an empty 502 without a retry.
 
 Maintainer rule for priority ownership: keep preflight after Rails authorization, format selection, and list selection; preserve exact path, host, forwarding identity, and request eligibility gates; retain the source, callback, serializer, plugin, and custom-field checks. Begin one query-only SQLite read transaction before checking settings, principal, `custom_fields`, and `enumerations`; separate SELECT statements without that transaction do not share a snapshot. Keep both strict bodyless approvals and their data digest, suppress priority shadow in owner mode, and never forward a client private marker or reuse another route's token. Recheck property order, controls, supplementary Unicode, native headers, and live Rails bytes whenever the API template or priority model changes.
 
@@ -303,11 +322,11 @@ Maintainer rule for priority ownership: keep preflight after Rails authorization
 
 Set `REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_SQLITE_DB` to the absolute path of the live, process-owned SQLite database to enable the Rails-first candidate for `GET /enumerations/time_entry_activities.json`. The candidate compares at most 256 shared `TimeEntryActivity` rows, including inactive rows, with Rails in position order. It preserves Rails custom values and plugin fields and sends Python bytes only when the complete JSON body matches Rails byte-for-byte. Leave the setting unset for PostgreSQL, MySQL, or an unverified deployment.
 
-To opt into ownership, also set `REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_OWNER=1` and give the Python front controller and the private Rails process the same randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_OWNER_TOKEN`. Keep this token in private process configuration and distinct from every other owner token. A missing or unsafe SQLite file fails startup closed. For WAL databases, establish the Rails connection and sidecars before starting Python. Unset owner mode and restart Python to return to the Rails-first candidate; unset the database setting as well to use only Rails.
+Use the [supervised reference JSON option](#reference-json-lists) to enable this route.
 
 Only an anonymous, credential-free, empty-body, no-query `GET /enumerations/time_entry_activities.json` with `Accept-Encoding: identity` and without conditional or range headers is eligible. Rails completes authentication, authorization, and API format negotiation, selects the shared activity list, and checks the entire callback chain for SQL writes. A valid route-specific private marker, matching public host and forwarding identity, enabled REST API, optional login, no registered plugins or initialized plugin directories, and no `TimeEntryActivityCustomField` definitions let Rails return a bodyless private approval. The approval binds the anonymous principal, settings, count, and each ordered activity's ID, position, STI type, nullable project and parent IDs, UTF-8 name, stored default flag, and active flag in a typed digest. Python verifies those values in one bounded query-only SQLite snapshot and obtains a second identical Rails approval before delivery. It renders `id`, `name`, `is_default`, and `active` in Rails order with compatible escaping and sends the native JSON content type, exact length, private cache policy, weak ETag, and stable security headers. The owner counter increments only after delivery.
 
-Denied requests, credentials, plugins, activity custom fields, unsupported methods or formats, and uncertain data remain on ordinary Rails. A malformed or changed marked approval, unsafe database, render failure, or deadline miss retries an ordinary Rails GET without the private marker. An unmarked Rails response passes through. Owner mode suppresses the earlier activity shadow candidate; client-supplied `X-Redmine-Python-*` headers make ownership ineligible and are stripped before forwarding. Keep the activity token separate from other owner tokens and keep the database connection and WAL sidecars established before starting Python. Disabling owner mode and restarting the front restores the Rails-first comparison. This SQLite-only pilot does not certify installed plugins, PostgreSQL, MySQL, or complete enumeration-route ownership.
+Denied requests, credentials, plugins, activity custom fields, unsupported methods or formats, and uncertain data remain on ordinary Rails. A mismatched approval or failed snapshot returns an empty 502 without a retry.
 
 Maintainer rule for activity ownership: preserve Rails authorization, list selection, write observation, plugin and custom-field guards, source and callback pins, the two bound approvals, and the query-only snapshot. Recheck property order, stored default semantics, controls, supplementary Unicode, native headers, and live Rails bytes whenever the API template or activity model changes. Existing Redmine test fixtures contain a `TimeEntryActivityCustomField`; integration tests may isolate the preflight condition without deleting or retyping shared fixture rows. Use a disposable database without activity custom fields for positive owner verification.
 
@@ -315,9 +334,9 @@ Maintainer rule for activity ownership: preserve Rails authorization, list selec
 
 Set `REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_SQLITE_DB` to the absolute path of the live, process-owned SQLite database to enable a Rails-first candidate for `GET /enumerations/document_categories.json`. It compares at most 256 shared `DocumentCategory` rows in Rails position order, including inactive rows, and sends Python bytes only when the complete response matches Rails byte-for-byte. The JSON `is_default` field reflects each row's stored flag; `DocumentCategory.default` may separately fall back to the first category. Leave the setting unset for PostgreSQL, MySQL, or an unverified deployment.
 
-For ownership, also set `REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER=1` and give Python and the private Rails process the same randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN`. Store this token only in private process configuration and keep it distinct from every other owner token. The owner checks the canonical SQLite file and required WAL sidecars at startup. Start Rails and establish its connection first when WAL is in use. Unset owner mode and restart Python to return to the Rails-first candidate; unset the database setting as well to use only Rails.
+Use the [supervised reference JSON option](#reference-json-lists) to enable this route.
 
-Only an empty-body, no-query JSON GET without conditional or range headers is eligible. Rails completes authentication, authorization, and API format negotiation before approving a private preflight. Approval requires a valid marker, no registered plugins or initialized plugin directories, and no `DocumentCategoryCustomField` definitions. Python checks the same custom-field condition and reads shared categories within one bounded SQLite read transaction. It rejects ambiguous positions or unsupported values, renders `id`, `name`, `is_default`, and `active` in Rails property order with compatible escaping, replaces stale 204 entity headers with an exact JSON length and `no-store`, and counts ownership after delivery. Denial and unsupported requests stay with Rails; missing approval, unsafe or changed data, a read failure, or a deadline miss retries the ordinary Rails GET without the marker.
+Only an empty-body, no-query JSON GET without conditional or range headers is eligible. Rails completes authentication, authorization, and API format negotiation before approving a private preflight. Approval requires a valid marker, no registered plugins or initialized plugin directories, and no `DocumentCategoryCustomField` definitions. Python checks the same custom-field condition and reads shared categories within one bounded SQLite read transaction. It rejects ambiguous positions or unsupported values, renders `id`, `name`, `is_default`, and `active` in Rails property order with compatible escaping, obtains an identical second approval and sends the native cache policy, length and weak ETag. An invalid approval returns an empty 502 without replay.
 
 Maintainer rule for document categories: keep the Rails authorization, plugin, custom-field, exact-path, and guarded SQLite checks together. Do not substitute the model's default fallback for the stored JSON flag. Differential tests that run Python as a second SQLite process need committed fixtures; use nontransactional Rails fixtures, avoid writes to shared settings or enumeration records, and destroy synthetic API tokens in `ensure`. The disposable Puma Unix-socket to ASGI probe matched the 315-byte Rails body and confirmed owned delivery and Rails fallback. This pilot does not establish plugin, project-specific category, other database, or full enumeration compatibility.
 ## Opt-in Python ownership pilot for project issue-category JSON

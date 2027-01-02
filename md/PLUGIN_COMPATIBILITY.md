@@ -111,7 +111,10 @@ test first requires genuine rejection of the writable fixture. It simulates
 administrator ownership only during startup, keeping the file digests,
 live interpreter, socket and actual Rails approvals in place. It checks two
 marked requests, response bytes and headers, then one unmarked Rails request
-each for a cookie, XML and the adjacent tracker route. This fixture does
+each for a cookie and adjacent XML routes. With reference JSON enabled,
+the same process checks tracker, priority and document category parity and
+one marked native response for the activity fixture with a custom field.
+Each cookie request must reach Rails without any private marker. This fixture does
 not validate the permissions of an installed release.
 A wrong owner token must fail the test-only positive control; CI runs that real
 negative case as a separate check. This probe does not certify production

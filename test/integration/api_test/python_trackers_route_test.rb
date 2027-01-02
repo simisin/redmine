@@ -40,6 +40,16 @@ class Redmine::ApiTest::PythonTrackersRouteTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'an extra hook prevents tracker approval' do
+    require_sqlite_candidate
+    approved_response
+    Redmine::Hook.stubs(:listeners).returns([Object.new])
+    get '/trackers.json', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    assert_includes response.body, 'trackers'
+  end
+
   test 'anonymous tracker JSON matches the Python read-only candidate' do
     require_sqlite_candidate
     get '/trackers.json'

@@ -92,6 +92,7 @@ class ServiceTests(unittest.TestCase):
             @contextmanager
             def launch(**options):
                 self.assertTrue(options["release_pin"].protected)
+                self.assertEqual(options["reference_json"], not early)
                 self.assertEqual(options["gem_paths"], (Path("/opt/gems"),))
                 if early:
                     signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
@@ -105,7 +106,7 @@ class ServiceTests(unittest.TestCase):
                   mock.patch.object(sys, "stderr")):
                 server.return_value.run.side_effect = lambda: signal.getsignal(
                     signal.SIGTERM)(signal.SIGTERM, None)
-                service.main(self.argv)
+                service.main(self.argv if early else self.argv + ["--reference-json"])
                 config = server.call_args.args[0]
                 self.assertFalse(config.proxy_headers)
                 self.assertFalse(config.access_log)

@@ -3181,6 +3181,9 @@ class PythonFrontController:
     def _supervised_status_request(self, headers: list[tuple[bytes, bytes]]) -> bool:
         return False
 
+    def _verify_supervised_json_peer(self) -> None:
+        """The supervised front checks the peer again before sending Python bytes."""
+
     @staticmethod
     async def _slot(semaphore: asyncio.Semaphore) -> None:
         try:
@@ -3240,7 +3243,7 @@ class PythonFrontController:
                 b"forwarded", b"x-real-ip", b"x-original-url",
                 b"x-rewrite-url", b"x-redmine-nometa",
             } or name.startswith(b"x-forwarded-")
-            or name.startswith(ISSUE_STATUS_JSON_PREFIX)
+            or name.startswith(b"x-redmine-python-")
             for name, _ in headers
         )
 
@@ -3249,7 +3252,7 @@ class PythonFrontController:
         status: int, headers: list[tuple[bytes, bytes]], body: bytes,
     ) -> tuple[int, int, str] | None:
         private = [(name.lower(), value) for name, value in headers
-                   if name.lower().startswith(ISSUE_STATUS_JSON_PREFIX)]
+                   if name.lower().startswith(b"x-redmine-python-")]
         expected = {
             ISSUE_STATUS_JSON_PREFLIGHT_HEADER,
             ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER,
@@ -3292,7 +3295,7 @@ class PythonFrontController:
         result = [
             (name, value) for name, value in headers
             if name not in OWNER_REPLACED_HEADERS
-            and not name.startswith(ISSUE_STATUS_JSON_PREFIX)
+            and not name.startswith(b"x-redmine-python-")
         ]
         etag = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         result.extend((
@@ -3367,6 +3370,7 @@ class PythonFrontController:
         headers = self._issue_status_json_headers(second_headers, body) if second == first else None
         if headers is None:
             raise ProxyUpstreamError
+        self._verify_supervised_json_peer()
         return 200, headers, body, True
 
     def _issue_status_xml_candidate(
@@ -6696,6 +6700,7 @@ class PythonFrontController:
         headers = self._tracker_json_headers(second_headers, body) if second == first else None
         if headers is None:
             raise ProxyUpstreamError
+        self._verify_supervised_json_peer()
         return 200, headers, body, True
 
     def _issue_priorities_xml_candidate(
@@ -7177,6 +7182,7 @@ class PythonFrontController:
         headers = self._issue_priorities_json_headers(second_headers, body) if second == first else None
         if headers is None:
             raise ProxyUpstreamError
+        self._verify_supervised_json_peer()
         return 200, headers, body, True
 
     def _time_entry_activities_json_candidate(
@@ -7325,6 +7331,7 @@ class PythonFrontController:
         headers = self._time_entry_activities_json_headers(second_headers, body) if second == first else None
         if headers is None:
             raise ProxyUpstreamError
+        self._verify_supervised_json_peer()
         return 200, headers, body, True
 
     def _document_categories_json_candidate(
@@ -7473,6 +7480,7 @@ class PythonFrontController:
         headers = self._document_categories_json_headers(second_headers, body) if second == first else None
         if headers is None:
             raise ProxyUpstreamError
+        self._verify_supervised_json_peer()
         return 200, headers, body, True
 
     def _owned_json_request(
@@ -8356,12 +8364,16 @@ class PythonFrontController:
                 method, target, first_chunk, more, headers
             )
             if not self._owner_admitted():
-                if not json_owner_candidate or not self._supervised_status_request(headers):
-                    json_owner_candidate = None
-                tracker_json_candidate = None
+                if not (
+                    (json_owner_candidate or tracker_json_candidate or issue_priorities_json_candidate
+                     or time_entry_activities_json_candidate or document_categories_json_candidate)
+                    and self._supervised_status_request(headers)
+                ):
+                    json_owner_candidate = tracker_json_candidate = None
+                    issue_priorities_json_candidate = time_entry_activities_json_candidate = None
+                    document_categories_json_candidate = None
                 issue_priorities_xml_candidate = enumeration_xml_candidate = None
-                issue_priorities_json_candidate = time_entry_activities_json_candidate = None
-                document_categories_json_candidate = xml_owner_candidate = None
+                xml_owner_candidate = None
                 tracker_xml_candidate = roles_xml_candidate = queries_xml_candidate = None
                 projects_xml_candidate = project_detail_xml_candidate = None
                 news_detail_xml_candidate = project_news_index_xml_candidate = None
