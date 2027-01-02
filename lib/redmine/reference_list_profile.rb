@@ -2,16 +2,17 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-require 'redmine/tracker_xml_owner_guard'
-
 module Redmine
-  module ReferenceJsonProfile
-    def self.current?
+  module ReferenceListProfile
+    def self.hooks_match?
       expected_hooks = [Redmine::Hook::ViewListener,
                         Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook]
       listeners = Redmine::Hook.listeners
-      return false unless listeners.instance_of?(Array) &&
-                          [[], expected_hooks].include?(listeners.map(&:class))
+      listeners.instance_of?(Array) && [[], expected_hooks].include?(listeners.map(&:class))
+    end
+
+    def self.current?
+      return false unless hooks_match?
 
       stack = Rails.application.middleware.to_a
       return false unless Redmine::TrackerXmlOwnerGuard.middleware_profile_matches?(

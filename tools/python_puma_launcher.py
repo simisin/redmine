@@ -15,6 +15,10 @@ from typing import BinaryIO
 from python_puma_release import ReleasePin
 
 REFERENCE_JSON_ROUTES = ("trackers", "issue_priorities", "time_entry_activities", "document_categories")
+REFERENCE_XML_ROUTES = (
+    "issue_status_xml", "tracker_xml", "issue_priorities_xml",
+    "time_entry_activities_xml", "document_categories_xml",
+)
 
 
 def _path(path: Path, *, directory: bool = False) -> None:
@@ -101,13 +105,18 @@ def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
         })
     if reference_tokens is not None:
         if (status_approval is None or type(reference_tokens) is not dict
-                or set(reference_tokens) != set(REFERENCE_JSON_ROUTES)
+                or set(reference_tokens) not in (
+                    set(REFERENCE_JSON_ROUTES), set(REFERENCE_XML_ROUTES),
+                    set(REFERENCE_JSON_ROUTES + REFERENCE_XML_ROUTES),
+                )
                 or not all(type(value) is bytes and re.fullmatch(rb"[a-zA-Z0-9_-]{64}", value)
                            for value in reference_tokens.values())
-                or len({token, *reference_tokens.values()}) != 1 + len(REFERENCE_JSON_ROUTES)):
+                or len({token, *reference_tokens.values()}) != 1 + len(reference_tokens)):
             raise ValueError("Expected distinct private reference credentials")
-        for route in REFERENCE_JSON_ROUTES:
-            prefix = f"REDMINE_PYTHON_FRONT_{route.upper()}"
+        for route in reference_tokens:
+            # The Python tracker XML reader uses the singular form.
+            setting = "TRACKERS_XML" if route == "tracker_xml" else route.upper()
+            prefix = f"REDMINE_PYTHON_FRONT_{setting}"
             env[f"{prefix}_OWNER"] = "1"
             env[f"{prefix}_OWNER_TOKEN"] = reference_tokens[route].decode("ascii")
             env[f"{prefix}_PUBLIC_HOST"] = host

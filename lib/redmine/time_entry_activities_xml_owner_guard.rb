@@ -14,8 +14,8 @@ module Redmine
       'config/initializers/inflections.rb' => 'a7355bed3b2b87186405c433cd1aa0c78b0d2746c570193bf65e2a0acf389366',
       'app/views/enumerations/index.api.rsb' => 'd4070c8a3a4ea9702e73a12dc991a4c8a7aac96278b33265134031d1fbdc24ba',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/document_categories_xml_owner_guard.rb' => 'ead083bcaf3a27b99dcde285426c8b40653ca35c1287186aca6ea27e1d4c1089',
-      'lib/redmine/time_entry_activities_json_owner_guard.rb' => 'f0ed55e6c600baa7a5b0ed36ecd3fa5fd662175f0030644716a4f059710a627b'
+      'lib/redmine/document_categories_xml_owner_guard.rb' => '2d93b0560ec307ef34110b1d20eea2fa92032a0b38816c92fcc08d0b42452ca0',
+      'lib/redmine/time_entry_activities_json_owner_guard.rb' => '2e897a81e435296cddb4a507b823694dda0913a06f565329e5a51fd48f2e9e28'
     }.freeze
 
     def self.current?(controller)

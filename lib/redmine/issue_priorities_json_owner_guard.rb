@@ -4,14 +4,14 @@
 
 require 'digest'
 require 'rack/etag'
-require 'redmine/reference_json_profile'
+require 'redmine/tracker_xml_owner_guard'
 require 'redmine/views/builders'
 
 module Redmine
   module IssuePrioritiesJsonOwnerGuard
     CONTROLLER_SHA256 = '4fed910bb9944e710084910062241437df45c1cf4b0b8607c142cc4fe0f3cf3c'
     SOURCE_SHA256 = {
-      'lib/redmine/reference_json_profile.rb' => '7693f50459cbe75f03714121ac7da746480a253ff81d8717ca1031c423766e5b',
+      'lib/redmine/reference_list_profile.rb' => 'd05e2fce0d8e7558f77109cbb2ec88873791e7fe142f9f0e2ff0b7187a98b690',
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/enumeration.rb' => '26138dc52c40e76fe1852e91c30a654790bd2b95238b01fe8e2cd3ce6390b6ce',
       'app/models/issue_priority.rb' => 'c10364369b9c33e76388e7c42854f70fa8077be695a9585a17d3d2b4864fdb43',
@@ -32,7 +32,7 @@ module Redmine
       'lib/redmine/views/builders.rb' => '7df3dd257f0c5ecdb2af6edcd14e9dff56945bb4e84bc8a1edb266786d53fe97',
       'lib/redmine/views/builders/json.rb' => '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9',
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
-      'lib/redmine/tracker_xml_owner_guard.rb' => 'ccb22f5f9695369cd8b1ff178d0b94e06dadb56f5081e77954440a43618bf664'
+      'lib/redmine/tracker_xml_owner_guard.rb' => '1855e77d20e6fdc75d3797a5d607bdad6a8f6f8e32a0a682ad18635f1acf7200'
     }.freeze
     ACTIVE_SUPPORT_JSON_SHA256 = {
       'lib/active_support/json/encoding.rb' => '429aa42e84467324d7bdef291fc6e1e695dceb2882a3826e43170a6a4fef765f',
@@ -233,7 +233,7 @@ module Redmine
         end
       end
 
-      return false unless Redmine::ReferenceJsonProfile.current?
+      return false unless Redmine::ReferenceListProfile.current?
 
       return false unless IssuePriority.new.visible_custom_field_values.empty?
 

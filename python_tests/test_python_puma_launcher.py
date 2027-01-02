@@ -116,6 +116,28 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(env[prefix + "_OWNER"], "1")
             self.assertNotIn(token.decode(), str(self.spawn.call_args.args))
 
+    def test_xml_credentials_require_complete_distinct_route_groups(self):
+        xml_names = ("tracker_xml", "issue_status_xml", "issue_priorities_xml",
+                     "time_entry_activities_xml", "document_categories_xml")
+        json_names = ("trackers", "issue_priorities", "time_entry_activities", "document_categories")
+        xml = {name: bytes([65 + i]) * 64 for i, name in enumerate(xml_names)}
+        extra = {name: bytes([75 + i]) * 64 for i, name in enumerate(json_names)}
+        options = dict(status_approval=("example.test", b"s" * 64), release_pin=ReleasePin("0" * 64))
+        for bad in (dict(list(xml.items())[1:]), xml | {"trackers": extra["trackers"]},
+                    xml | extra | {"trackers": xml["tracker_xml"]}):
+            self.refused(reference_tokens=bad, **options)
+        for credentials in (xml, xml | extra):
+            with mock.patch.object(ReleasePin, "verify"):
+                launch_puma(**self.options, reference_tokens=credentials, **options)
+            env = self.spawn.call_args.kwargs["env"]
+            for name, token in credentials.items():
+                setting = "TRACKERS_XML" if name == "tracker_xml" else name.upper()
+                prefix = f"REDMINE_PYTHON_FRONT_{setting}"
+                self.assertEqual(env[prefix + "_OWNER_TOKEN"], token.decode())
+                self.assertEqual(env[prefix + "_PUBLIC_HOST"], "example.test")
+                self.assertEqual(env[prefix + "_OWNER"], "1")
+            self.assertNotIn("REDMINE_PYTHON_FRONT_TRACKER_XML_OWNER", env)
+
     def test_rejects_plugins_and_implicit_code(self):
         for name in ("plugins/example", "plugins/.hidden", "Gemfile.local",
                      "config/additional_environment.rb"):

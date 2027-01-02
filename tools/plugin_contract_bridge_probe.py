@@ -31,6 +31,11 @@ from python_puma_launcher import launch_puma
 from python_issue_status_supervisor import supervised_issue_status_front
 from python_puma_release import ReleasePin, release_digest
 from python_front_controller import (
+    ISSUE_STATUS_XML_PREFLIGHT_HEADER,
+    TRACKER_XML_PREFLIGHT_HEADER,
+    ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
+    DOCUMENT_CATEGORIES_XML_PREFLIGHT_HEADER,
+    TIME_ENTRY_ACTIVITIES_XML_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER,
@@ -1070,6 +1075,14 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
          DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER, True),
         ("time_entry_activities", "/enumerations/time_entry_activities.json",
          TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER, False),
+        ("issue_status_xml", "/issue_statuses.xml", ISSUE_STATUS_XML_PREFLIGHT_HEADER, True),
+        ("tracker_xml", "/trackers.xml", TRACKER_XML_PREFLIGHT_HEADER, True),
+        ("issue_priorities_xml", "/enumerations/issue_priorities.xml",
+         ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER, True),
+        ("document_categories_xml", "/enumerations/document_categories.xml",
+         DOCUMENT_CATEGORIES_XML_PREFLIGHT_HEADER, True),
+        ("time_entry_activities_xml", "/enumerations/time_entry_activities.xml",
+         TIME_ENTRY_ACTIVITIES_XML_PREFLIGHT_HEADER, False),
     )
     async with _direct_client(socket) as direct:
         for name, path, marker, eligible in cases:
@@ -1111,7 +1124,7 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                 release_pin=pin, output=output, secret_key_base=secrets.token_hex(64),
                 gemfile_sha256=hashlib.sha256((probe.source / "Gemfile").read_bytes()).hexdigest(),
                 lock_sha256=hashlib.sha256(probe.lock_file.read_bytes()).hexdigest(),
-                limits=PROBE_LIMITS, reference_json=True,
+                limits=PROBE_LIMITS, reference_json=True, reference_xml=True,
             )
 
         # A writable disposable tree must fail the actual protected check.
@@ -1143,8 +1156,10 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                     not any(name.startswith("x-redmine-python-") for name in headers),
                     "supervised-status-headers")
             for spec in (OwnerRequestSpec(extra_headers=((b"cookie", b"fixture=1"),)),
-                         OwnerRequestSpec(path="/issue_statuses.xml"),
-                         OwnerRequestSpec(path="/trackers.xml")):
+                         OwnerRequestSpec(path="/issue_statuses.xml",
+                                          extra_headers=((b"accept", b"application/json"),)),
+                         OwnerRequestSpec(path="/trackers.xml",
+                                          extra_headers=((b"accept", b"application/json"),))):
                 observed.clear()
                 ordinary = await _owner_front(front, probe.run_deadline, observed, spec)
                 require(ordinary.status == 200 and ordinary.promotions == 1 and

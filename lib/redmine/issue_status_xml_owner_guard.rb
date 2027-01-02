@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require 'digest'
+require 'redmine/tracker_xml_owner_guard'
 require 'redmine/views/builders'
 
 module Redmine
   module IssueStatusXmlOwnerGuard
     CONTROLLER_SHA256 = '35109787638b3606084ee74232b329c119dee040ebcabccba7a9a8d4f8c7a388'
     SOURCE_SHA256 = {
+      'lib/redmine/reference_list_profile.rb' => 'd05e2fce0d8e7558f77109cbb2ec88873791e7fe142f9f0e2ff0b7187a98b690',
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/issue_status.rb' => '14990adb7b02b091117f3121f5948092bf95ebb625101da2fbe7e1ede1f9ec08',
       'app/models/anonymous_user.rb' => '59ff50ff55861ffb4be7c55947050ae54aba30bdb8a23f7967f8d3e71af7c24d',
@@ -49,6 +51,8 @@ module Redmine
     ].freeze
 
     def self.current?(controller)
+      return false unless Redmine::ReferenceListProfile.current?
+
       controller_file = Rails.root.join('app/controllers/issue_statuses_controller.rb').to_s
       return false unless Digest::SHA256.file(controller_file).hexdigest == CONTROLLER_SHA256
       return false unless SOURCE_SHA256.all? do |file, digest|

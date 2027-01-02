@@ -83,6 +83,16 @@ class Redmine::ApiTest::PythonIssueStatusXmlRouteTest < Redmine::ApiTest::Base
     rendered.b
   end
 
+  test 'an additional listener keeps issue status XML on Rails' do
+    require_sqlite
+    approved_response
+    Redmine::Hook.stubs(:listeners).returns([Object.new])
+    get '/issue_statuses.xml', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    assert_includes response.body, '<issue_statuses'
+  end
+
   test 'approved anonymous XML matches exact Rails bytes and headers' do
     require_sqlite
     get '/issue_statuses.xml', headers: front_headers
