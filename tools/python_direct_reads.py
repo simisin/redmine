@@ -15,7 +15,8 @@ import uuid
 
 from python_catalog import ApiDisabled, ENUMERATIONS, LoginRequired, catalog_document, public_snapshot
 from python_core_auth import Caller, InvalidCredential, recent_key_snapshot
-from python_core_memberships import ROLE_PATH, role_document
+from python_core_filter_arrays import InvalidProjectQuery
+from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, MembershipQuery, membership_document, role_document
 from python_core_projects import PROJECT_PATH, ProjectNotFound, ProjectQuery, ProjectUnavailable, project_document
 from python_project_route import _owned_file, _sqlite_file
 
@@ -37,7 +38,7 @@ _SECURITY = {
 
 
 _REQUEST_HEADERS = frozenset({
-    b"host", b"x-redmine-api-key", b"accept", b"accept-encoding", b"accept-language", b"user-agent",
+    b"host", b"x-redmine-api-key", b"x-redmine-nometa", b"accept", b"accept-encoding", b"accept-language", b"user-agent",
     b"connection", b"cache-control", b"pragma", b"if-none-match", b"content-length",
     b"sec-fetch-dest", b"sec-fetch-mode", b"sec-fetch-site", b"sec-fetch-user",
     b"sec-ch-ua", b"sec-ch-ua-mobile", b"sec-ch-ua-platform", b"upgrade-insecure-requests",
@@ -62,7 +63,43 @@ def _accepts(value: bytes, media: bytes) -> bool:
     return accepted
 
 
-def _counter(target: bytes) -> str | None:
+def _canonical_id(value: str) -> bool:
+    return not value.startswith("0") and int(value) <= 2**63 - 1
+
+
+def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, ProjectQuery | MembershipQuery | None]:
+    """Keep URL parameters bound to the route and out of the legacy approval protocol."""
+    route = path.decode("ascii")
+    project = PROJECT_PATH.fullmatch(route)
+    member = MEMBERSHIP_PATH.fullmatch(route)
+    match = project or member
+    if match:
+        key = match["key"]
+        if key and (key in ("new", "autocomplete", "bulk_destroy") or key != key.lower()
+                    or key.isdigit() and not _canonical_id(key)):
+            raise InvalidProjectQuery
+        if len(query) > 8192 or re.search(rb"%(?![0-9a-fA-F]{2})|%(?:00|0a|0d)", query, re.I):
+            raise InvalidProjectQuery
+        xml = match["format"] == "xml"
+        if project:
+            if key and nometa:
+                raise InvalidProjectQuery
+            if key:
+                counter = "project_detail_xml" if xml else "project"
+            else:
+                counter = "projects_xml" if xml else "projects_index"
+            return counter, ProjectQuery.parse(project, query, nometa)
+        if member["id"] and (nometa or not _canonical_id(member["id"])):
+            raise InvalidProjectQuery
+        counter = "membership_detail" if member["id"] else "memberships_index"
+        return counter + ("_xml" if xml else ""), MembershipQuery.parse(member, query, nometa)
+
+    if query or nometa:
+        raise InvalidProjectQuery
+    return _reference_counter(path), None
+
+
+def _reference_counter(target: bytes) -> str:
     if target in _CATALOG:
         name, fmt = _CATALOG[target]
         if name == "issue_statuses":
@@ -70,28 +107,18 @@ def _counter(target: bytes) -> str | None:
         if name == "trackers" and fmt == "xml":
             return "tracker_xml"
         return name if fmt == "json" else name + "_xml"
-    path = target.decode("ascii")
-    project = PROJECT_PATH.fullmatch(path)
-    if project:
-        key = project["key"]
-        if key:
-            if key in ("new", "autocomplete", "bulk_destroy") or key != key.lower():
-                return None
-            if key.isdigit() and (key.startswith("0") or int(key) > 2**63 - 1):
-                return None
-            return "project" if project["format"] == "json" else "project_detail_xml"
-        return "projects_index" if project["format"] == "json" else "projects_xml"
-    role = ROLE_PATH.fullmatch(path)
-    if role is None:
-        return None
-    if role["id"] and (role["id"].startswith("0") or int(role["id"]) > 2**63 - 1):
-        return None
+    role = ROLE_PATH.fullmatch(target.decode("ascii"))
+    if not role or (role["id"] and not _canonical_id(role["id"])):
+        raise InvalidProjectQuery
     return ("role_detail_" if role["id"] else "roles_") + role["format"]
 
 
 @dataclass(frozen=True)
 class ReferenceRequest:
+    path: bytes
     counter: str
+    selection: ProjectQuery | MembershipQuery | None = field(repr=False)
+    language: bytes = field(repr=False)
     head: bool
     validator: bytes | None
     api_key: bytes | None = field(default=None, repr=False)
@@ -107,29 +134,29 @@ class ReferenceRequest:
         return 200, headers, body
 
 
-def _document(db: sqlite3.Connection, target: bytes, caller: Caller | None) -> bytes:
-    if target in _CATALOG:
-        return catalog_document(db, *_CATALOG[target], supervised=True)
-    path = target.decode("ascii")
-    project = PROJECT_PATH.fullmatch(path)
-    if project:
-        return project_document(db, ProjectQuery.parse(project, b"", False), caller)
-    route = ROLE_PATH.fullmatch(path)
-    if route is None or (route["id"] and route["id"].startswith("0")):
+def _document(db: sqlite3.Connection, request: ReferenceRequest, caller: Caller | None) -> bytes:
+    if isinstance(request.selection, ProjectQuery):
+        return project_document(db, request.selection, caller, request.language)
+    if isinstance(request.selection, MembershipQuery):
+        return membership_document(db, request.selection, caller, request.language)
+    if request.path in _CATALOG:
+        return catalog_document(db, *_CATALOG[request.path], supervised=True)
+    route = ROLE_PATH.fullmatch(request.path.decode("ascii"))
+    if route is None:
         raise ValueError("Unknown reference target")
-    return role_document(db, route, caller, b"", ordinary_only=True)
+    return role_document(db, route, caller, request.language, ordinary_only=True)
 
 
-def _render(database: Path, target: bytes, api_key: bytes | None) -> bytes:
+def _render(database: Path, request: ReferenceRequest) -> bytes:
     # Never retry a failed authenticated read as anonymous in the supervisor.
-    if api_key is not None:
-        with recent_key_snapshot(database, api_key) as (db, caller):
-            return _document(db, target, caller)
+    if request.api_key is not None:
+        with recent_key_snapshot(database, request.api_key) as (db, caller):
+            return _document(db, request, caller)
     with public_snapshot(database) as db:
         user = db.execute("SELECT lastname FROM users WHERE type='AnonymousUser' LIMIT 1").fetchone()
         if user is None or user["lastname"] != "Anonymous":
             raise ValueError("Unsupported anonymous principal")
-        return _document(db, target, None)
+        return _document(db, request, None)
 
 
 def _stable(target: bytes, body: bytes, digest: bytes) -> dict[bytes, bytes]:
@@ -159,11 +186,9 @@ class DirectReads:
     def classify(method: str, target: bytes, path: object, body: bytes, more: bool,
                 headers: list[tuple[bytes, bytes]], host: bytes) -> ReferenceRequest | None:
         """Admit only direct Python reads. Never use this profile for private Rails approvals."""
+        raw_path, separator, query = target.partition(b"?")
         if (method not in ("GET", "HEAD") or body or more or not target.isascii()
-                or path != target.decode("ascii")):
-            return None
-        counter = _counter(target)
-        if counter is None:
+                or path != raw_path.decode("ascii") or (separator and not query)):
             return None
         values = dict(headers)
         if (len(values) != len(headers) or values.keys() - _REQUEST_HEADERS
@@ -172,7 +197,7 @@ class DirectReads:
                 or values.get(b"cache-control", b"no-cache").lower() not in (b"no-cache", b"max-age=0")
                 or values.get(b"pragma", b"no-cache").lower() != b"no-cache"):
             return None
-        media = b"application/json" if target.endswith(b".json") else b"application/xml"
+        media = b"application/json" if raw_path.endswith(b".json") else b"application/xml"
         if not _accepts(values.get(b"accept", b"*/*"), media):
             return None
         # This service serves identity only. Standard compression offers
@@ -186,7 +211,12 @@ class DirectReads:
         key = values.get(b"x-redmine-api-key")
         if key is not None and not re.fullmatch(rb"[0-9a-f]{40}", key):
             return None
-        return ReferenceRequest(counter, method == "HEAD", validator, key)
+        try:
+            counter, selection = _selection(raw_path, query, b"x-redmine-nometa" in values)
+        except InvalidProjectQuery:
+            return None
+        return ReferenceRequest(raw_path, counter, selection, values.get(b"accept-language", b""),
+                                method == "HEAD", validator, key)
 
     def login_denial(self) -> tuple[int, list[tuple[bytes, bytes]]] | None:
         """Reject a successful fallback if Rails still has a stale login setting."""
@@ -219,21 +249,19 @@ class DirectReads:
             pass
         return None
 
-    async def read(self, target: bytes, timeout: float, *,
-                   api_key: bytes | None = None) -> tuple[list[tuple[bytes, bytes]], bytes] | None:
+    async def read(self, request: ReferenceRequest, timeout: float) -> tuple[list[tuple[bytes, bytes]], bytes] | None:
         started = time.monotonic()
         version = self._version()
         if version is None:
             return None
         try:
-            body = await asyncio.wait_for(asyncio.to_thread(_render, self.database, target, api_key), timeout)
-        except (ApiDisabled, InvalidCredential, LoginRequired, ProjectNotFound, ProjectUnavailable,
-                sqlite3.Error, OSError, ValueError,
-                OverflowError, TypeError):
+            body = await asyncio.wait_for(asyncio.to_thread(_render, self.database, request), timeout)
+        except (ApiDisabled, InvalidCredential, InvalidProjectQuery, LoginRequired, ProjectNotFound,
+                ProjectUnavailable, sqlite3.Error, OSError, ValueError, OverflowError, TypeError):
             return None
         if len(body) > MAX_BODY_BYTES or self._version() != version:
             return None
-        headers = _stable(target, body, hashlib.sha256(body).digest())
+        headers = _stable(request.path, body, hashlib.sha256(body).digest())
         headers[b"date"] = formatdate(usegmt=True).encode("ascii")
         headers[b"x-request-id"] = str(uuid.uuid4()).encode("ascii")
         headers[b"x-runtime"] = f"{time.monotonic() - started:.6f}".encode("ascii")

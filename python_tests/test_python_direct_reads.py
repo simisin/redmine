@@ -24,7 +24,7 @@ class ReferenceRequestTests(unittest.TestCase):
     def match(self, target=b"/issue_statuses.json", *, method="GET", path=None, body=b"", more=False,
               extra=()):
         return direct.DirectReads.classify(
-            method, target, target.decode() if path is None else path, body, more,
+            method, target, target.partition(b'?')[0].decode() if path is None else path, body, more,
             [(b"host", self.host), *extra], self.host,
         )
 
@@ -34,6 +34,8 @@ class ReferenceRequestTests(unittest.TestCase):
             "trackers": ("trackers", "tracker_xml"),
             "roles": ("roles_json", "roles_xml"),
             "projects": ("projects_index", "projects_xml"),
+            "projects/1/memberships": ("memberships_index", "memberships_index_xml"),
+            "memberships/3": ("membership_detail", "membership_detail_xml"),
             "projects/1": ("project", "project_detail_xml"),
             "projects/private-child": ("project", "project_detail_xml"),
             "roles/1": ("role_detail_json", "role_detail_xml"),
@@ -63,7 +65,38 @@ class ReferenceRequestTests(unittest.TestCase):
         for key in (b"0", b"01", b"9223372036854775808", b"new", b"autocomplete", b"bulk_destroy",
                     b"UPPER", b"a/b", b"a%20b"):
             self.assertIsNone(self.match(b"/projects/" + key + b".json"))
-        self.assertIsNone(self.match(b"/projects.json?offset=2", extra=(header,)))
+        self.assertIsNone(self.match(b"/projects.json?key=other", extra=(header,)))
+
+    def test_queries_bind_to_the_path_and_list_options(self):
+        request = self.match(b"/projects.json?limit=2&page=3&status=1%7C5&include=enabled_modules,trackers",
+                             extra=((b"x-redmine-nometa", b"1"), (b"accept-language", b"ja")))
+        self.assertEqual(request.path, b"/projects.json")
+        self.assertEqual(request.language, b"ja")
+        self.assertEqual(request.selection.offset, 4)
+        self.assertEqual(request.selection.statuses, (1, 5))
+        self.assertTrue(request.selection.nometa)
+        self.assertEqual(request.selection.include, {"trackers", "enabled_modules"})
+        member = self.match(b"/projects/ecookbook/memberships.xml?limit=500&offset=8&page=9&nometa=1")
+        self.assertEqual(member.selection.limit, 100)
+        self.assertEqual(member.selection.offset, 8)
+        self.assertTrue(member.selection.nometa)
+        self.assertIsNone(self.match(b"/projects.json?limit=1", path="/projects.xml"))
+        self.assertIsNone(self.match(b"/projects.json?limit=1", extra=((b"accept", b"application/xml"),)))
+        self.assertNotIn("sensitive", repr(self.match(b"/projects.json?name=sensitive")))
+
+    def test_unsupported_query_shapes_stay_native(self):
+        for target in (
+            b"/projects.json?", b"/projects.xml?%6Bey=x", b"/projects.json?name=%0D",
+            b"/projects.json?limit=1&limit=2", b"/projects.xml?limit=1&%6cimit=3",
+            b"/projects.xml?name=%ZZ", b"/projects.json?offset=%FF", b"/projects.xml?include=unknown",
+            b"/projects.json?f[]=id&op[id]=%3D&v[id][]=1&status=5", b"/projects/1.json?limit=2",
+            b"/projects/1/memberships.xml?include=trackers", b"/memberships/1.json?offset=1",
+            b"/projects/01/memberships.xml", b"/memberships/9223372036854775808.json",
+            b"/memberships/0.xml", b"/roles.json?limit=2", b"/trackers.xml?nometa=1",
+        ):
+            self.assertIsNone(self.match(target), target)
+        for target in (b"/roles.xml", b"/memberships/1.json", b"/projects/1.xml"):
+            self.assertIsNone(self.match(target, extra=((b"x-redmine-nometa", b"1"),)))
 
     def test_noncanonical_or_unsupported_credentials_stay_native(self):
         for path in (b"/issues.json", b"/roles/0.xml", b"/roles/01.json", b"/roles/-1.xml",
@@ -135,6 +168,15 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
         self.reader = self.enterContext(_database_reader(self.db, (info.st_dev, info.st_ino)))
         self.delivery = direct.DirectReads(self.db, self.reader)
 
+    async def read(self, target, timeout, *, api_key=None, delivery=None):
+        headers = [(b"host", b"redmine.test")]
+        if api_key is not None:
+            headers.append((b"x-redmine-api-key", api_key))
+        service = delivery or self.delivery
+        request = service.classify("GET", target, target.partition(b"?")[0].decode(), b"", False,
+                                   headers, b"redmine.test")
+        return await service.read(request, timeout) if request else None
+
     async def test_recent_key_requires_current_access_and_never_writes(self):
         key = secrets.token_hex(20)
         self.writer.executescript("""
@@ -155,26 +197,26 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
         for timestamp in ("NULL", "datetime('now','-56 seconds')", "datetime('now','+1 day')", "'invalid'"):
             with self.writer:
                 self.writer.execute(f"UPDATE tokens SET updated_on={timestamp}")
-            self.assertIsNone(await self.delivery.read(self.target, 1, api_key=key.encode()))
+            self.assertIsNone(await self.read(self.target, 1, api_key=key.encode()))
         with self.writer:
             self.writer.execute("UPDATE tokens SET updated_on=CURRENT_TIMESTAMP")
             self.writer.execute("UPDATE settings SET value='1' WHERE name='login_required'")
         version = self.delivery._version()
-        self.assertIsNone(await self.delivery.read(self.target, 1))
-        self.assertIsNotNone(await self.delivery.read(self.target, 1, api_key=key.encode()))
+        self.assertIsNone(await self.read(self.target, 1))
+        self.assertIsNotNone(await self.read(self.target, 1, api_key=key.encode()))
         self.assertEqual(self.delivery._version(), version)
         for change in ("UPDATE users SET status=3 WHERE id=2", "DELETE FROM tokens"):
             with self.writer:
                 self.writer.execute("UPDATE users SET status=1 WHERE id=2")
                 self.writer.execute("UPDATE settings SET value='0' WHERE name='login_required'")
                 self.writer.execute(change)
-            self.assertIsNone(await self.delivery.read(self.target, 1, api_key=key.encode()))
-            self.assertIsNotNone(await self.delivery.read(self.target, 1))
+            self.assertIsNone(await self.read(self.target, 1, api_key=key.encode()))
+            self.assertIsNotNone(await self.read(self.target, 1))
 
     async def test_first_request_and_edits_use_fresh_data(self):
         with patch.object(direct, "_render", wraps=direct._render) as render:
-            first, body = await self.delivery.read(self.target, 1)
-            again, repeated = await self.delivery.read(self.target, 1)
+            first, body = await self.read(self.target, 1)
+            again, repeated = await self.read(self.target, 1)
             self.assertEqual(render.call_count, 2)
         self.assertEqual(body, b'{"issue_statuses":[{"id":1,"name":"Open","is_closed":false,"description":null}]}')
         self.assertEqual(repeated, body)
@@ -182,7 +224,7 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(first)[b"etag"], b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"')
         with self.writer:
             self.writer.execute("UPDATE issue_statuses SET name='Changed'")
-        headers, updated = await self.delivery.read(self.target, 1)
+        headers, updated = await self.read(self.target, 1)
         self.assertIn(b"Changed", updated)
         self.assertNotEqual(dict(first)[b"etag"], dict(headers)[b"etag"])
 
@@ -211,15 +253,15 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_commit_during_snapshot_discards_bytes(self):
         render = direct._render
 
-        def racing_render(database, target, api_key):
-            body = render(database, target, api_key)
+        def racing_render(database, request):
+            body = render(database, request)
             with closing(sqlite3.connect(database)) as writer, writer:
                 writer.execute("UPDATE settings SET value='1' WHERE name='login_required'")
             return body
 
         with patch.object(direct, "_render", side_effect=racing_render):
-            self.assertIsNone(await self.delivery.read(self.target, 1))
-        self.assertIsNone(await self.delivery.read(self.target, 1))
+            self.assertIsNone(await self.read(self.target, 1))
+        self.assertIsNone(await self.read(self.target, 1))
 
     async def test_policy_and_identity_must_be_proven_on_first_read(self):
         for statement in (
@@ -237,7 +279,7 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
                 with self.writer:
                     self.writer.execute(statement)
                 for target in (self.target, b"/roles/1.xml"):
-                    self.assertIsNone(await self.delivery.read(target, 1))
+                    self.assertIsNone(await self.read(target, 1))
                 self.writer.executescript("""
                     DELETE FROM schema_migrations;
                     DELETE FROM users;
@@ -248,54 +290,54 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dangling_default_status_and_blank_names_use_rails(self):
         target = b"/trackers.xml"
-        self.assertIsNotNone(await self.delivery.read(target, 1))
+        self.assertIsNotNone(await self.read(target, 1))
         with self.writer:
             self.writer.execute("UPDATE trackers SET default_status_id=99")
-        self.assertIsNone(await self.delivery.read(target, 1))
+        self.assertIsNone(await self.read(target, 1))
         with self.writer:
             self.writer.execute("UPDATE trackers SET default_status_id=NULL")
-        self.assertIsNotNone(await self.delivery.read(target, 1))
+        self.assertIsNotNone(await self.read(target, 1))
         with self.writer:
             self.writer.execute("UPDATE trackers SET default_status_id=1")
             self.writer.execute("UPDATE issue_statuses SET name='  '")
             self.writer.execute("UPDATE enumerations SET name='  '")
         for path in (target, self.target, b"/enumerations/issue_priorities.json"):
-            self.assertIsNone(await self.delivery.read(path, 1))
+            self.assertIsNone(await self.read(path, 1))
 
     async def test_enumeration_fields_use_rails_even_if_hidden(self):
         target = b"/enumerations/issue_priorities.json"
-        self.assertIsNotNone(await self.delivery.read(target, 1))
+        self.assertIsNotNone(await self.read(target, 1))
         with self.writer:
             self.writer.execute("INSERT INTO custom_fields(type,visible) VALUES ('IssuePriorityCustomField',0)")
-        self.assertIsNone(await self.delivery.read(target, 1))
+        self.assertIsNone(await self.read(target, 1))
 
     async def test_only_ordinary_roles_and_ordered_lists(self):
-        _, body = await self.delivery.read(b"/roles/1.json", 1)
+        _, body = await self.read(b"/roles/1.json", 1)
         self.assertEqual(json.loads(body)["role"]["permissions"], ["view_issues"])
-        _, xml = await self.delivery.read(b"/roles.xml", 1)
+        _, xml = await self.read(b"/roles.xml", 1)
         self.assertIn(b"Developer", xml)
         self.assertNotIn(b"Anonymous", xml)
         for target in (b"/roles/2.xml", b"/roles/100.json", b"/roles/01.xml", b"/other.json"):
-            self.assertIsNone(await self.delivery.read(target, 1))
+            self.assertIsNone(await self.read(target, 1))
         with self.writer:
             self.writer.execute("UPDATE roles SET builtin=0,position=1 WHERE id=2")
             self.writer.execute("UPDATE roles SET users_visibility='other' WHERE id=1")
-        self.assertIsNone(await self.delivery.read(b"/roles.json", 1))
-        self.assertIsNone(await self.delivery.read(b"/roles/1.json", 1))
+        self.assertIsNone(await self.read(b"/roles.json", 1))
+        self.assertIsNone(await self.read(b"/roles/1.json", 1))
 
     async def test_read_bounds_and_observer(self):
         with patch.object(direct, "_render", return_value=b"x" * (direct.MAX_BODY_BYTES + 1)):
-            self.assertIsNone(await self.delivery.read(self.target, 1))
+            self.assertIsNone(await self.read(self.target, 1))
         with patch.object(direct.asyncio, "to_thread", side_effect=TimeoutError):
-            self.assertIsNone(await self.delivery.read(self.target, 1))
+            self.assertIsNone(await self.read(self.target, 1))
         self.reader.execute("BEGIN")
-        self.assertIsNone(await self.delivery.read(self.target, 1))
+        self.assertIsNone(await self.read(self.target, 1))
         self.reader.rollback()
         with patch.object(direct, "_owned_file", return_value=(0, 0)):
             with self.assertRaises(OSError):
-                await self.delivery.read(self.target, 1)
+                await self.read(self.target, 1)
         self.reader.close()
-        self.assertIsNone(await self.delivery.read(self.target, 1))
+        self.assertIsNone(await self.read(self.target, 1))
 
     async def test_non_wal_files_use_per_request_protocol(self):
         other = self.db.with_name("other.db")
@@ -304,4 +346,4 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
         info = other.stat()
         with _database_reader(other, (info.st_dev, info.st_ino)) as reader:
             ordinary = direct.DirectReads(other, reader)
-            self.assertIsNone(await ordinary.read(self.target, 1))
+            self.assertIsNone(await self.read(self.target, 1, delivery=ordinary))

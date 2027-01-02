@@ -123,7 +123,10 @@ and that unsupported data receives one unmarked request under the
 additional client profiles. The probe compares public and private project
 reads in JSON and XML. It requires a native usage update for a cold key,
 checks direct reads and role-based field visibility, then checks that a nonmember and a
-revoked key cannot reuse the private ETag.
+revoked key cannot reuse the private ETag. Project and membership probes
+cover pagination, role-dependent associations, list metadata and private
+membership details. Unsupported queries must retain the original request
+target on the single unmarked send.
 
 A simulated unavailable Python read on the original profile must restore two marked approvals.
 Activities with custom fields, built-in roles and missing records must each

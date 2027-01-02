@@ -105,7 +105,8 @@ def main(argv=None) -> None:
                 raise RuntimeError("HTTPS server failed to start")
         if args.direct:
             print(f"Completed direct Python responses: {app.direct_responses}", file=sys.stderr)
-            for name in ("projects_index", "project", "projects_xml", "project_detail_xml"):
+            for name in ("projects_index", "project", "projects_xml", "project_detail_xml",
+                         "memberships_index", "membership_detail", "memberships_index_xml", "membership_detail_xml"):
                 count = getattr(app, f"{name}_owned_responses")
                 print(f"Completed Python {name} responses: {count}", file=sys.stderr)
         print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",

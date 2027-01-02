@@ -229,16 +229,16 @@ reaping Puma. Restart the ordinary front and Rails together to roll back.
 
 #### Direct reference reads
 
-With no feature flags, the protected HTTPS command enables 18 JSON and XML
+With no feature flags, the protected HTTPS command enables 22 JSON and XML
 representations. These cover the 14 catalog and role representations
-described below plus project lists and details in each format. For embedded
+described below plus project and membership lists and details in each format. For embedded
 use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
 proxy and the embedding defaults are unchanged.
 
 1. On the approved plugin-free Redmine installation, a canonical
    GET or HEAD can run entirely in Python from the first request. The service checks
    the public host, format, headers, empty body and live peer before admission.
-   Cookies, OAuth, queries and other unsupported profiles stay on Rails.
+   Cookies, OAuth and unsupported query profiles stay on Rails.
 2. Python opens a fresh read-only SQLite WAL snapshot. It verifies that REST
    is enabled and no plugin migrations or settings are present. Anonymous
    reads require optional login and one unprivileged anonymous principal. The same
@@ -261,9 +261,22 @@ Use `/projects.json` for the default active project list and
 `/projects/{id-or-identifier}.json` for a visible project. Both also
 accept `.xml`. The service checks project visibility, parent visibility
 and custom field access for the current caller before comparing ETags.
-Queries including pagination and `include` stay on Rails.
+Project lists support paging, sorting and filtering with the standalone
+project query parser. For example, `/projects.json?status=1%7C5&limit=10&page=2`
+requests the second page of active and closed projects. A saved `query_id`
+requires access to that query. A blank `sort` preserves its order. On lists and
+details, `include` accepts `trackers`, `issue_categories`, `time_entry_activities`,
+`enabled_modules` and `issue_custom_fields`. The service applies the caller's
+role and module permissions before returning associations.
 
-All 18 representations support a single `X-Redmine-API-Key` header
+Use `/projects/{id-or-identifier}/memberships.json` for a project's members
+or `/memberships/{id}.xml` for a single membership. Both formats work on
+both routes. Each request checks access to the owning project. Membership
+lists accept `limit`, `offset` and `page`. Both project and membership lists
+support `nometa=1` or the `X-Redmine-Nometa` header. Unsupported filters,
+query-string credentials and ambiguous scalar parameters stay on Rails.
+
+All 22 representations support a single `X-Redmine-API-Key` header
 with 40 lowercase hexadecimal characters. Python checks the active account
 and key in the same transaction as the data. Only keys with a usage
 timestamp less than 55 seconds old qualify. This leaves a margin before
