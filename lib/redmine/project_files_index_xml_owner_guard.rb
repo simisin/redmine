@@ -38,9 +38,9 @@ module Redmine
       'lib/redmine/views/api_template_handler.rb' =>
         '845549c27cf86acc68f0b8bdde7282e7a68a1e11fcb6baa77e21b506c213fbbc',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/news_detail_xml_owner_guard.rb' => '42ad344db910ed5ecc1ade73e5a00e806a40425f881d960768855f50aebc3878',
+      'lib/redmine/news_detail_xml_owner_guard.rb' => 'b37d62c24c2e7e09833044a1a6a5644a5904c5d5b6a7ea82dabf27c0a31742de',
       'tools/python_files_index_shadow.py' => '7ba5d2ce8dc943922e94d205d7708d9b2eaf5c615f88a56158d654c46b8a2e47',
-      'tools/python_front_controller.py' => 'a58ae0ee61c9cf9d164bfb121e3b9dbb29577fca29661d21fdd9f26b7a5959e0',
+      'tools/python_front_controller.py' => '20d7880b03a63d78873bf7ca7799998093b5e5985862c3edf721a988e4cf7cba',
       'tools/python_puma_transport.py' => 'e3bfd37f7a7ad1b7226836030201ba6c67ec36cee905225af8676386c8d549a4',
       'tools/python_project_files_index_xml_route.py' => '779002b2f49a840c6bac96309a1e6cb69179232712d9c2056d4bc5ac82cd6441',
     }.freeze

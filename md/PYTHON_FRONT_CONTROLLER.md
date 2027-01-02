@@ -2,7 +2,7 @@
 
 The Python ASGI front controller forwards existing Redmine HTTP and WebSocket traffic to Rails over a private Unix socket. Authentication, sessions, CSRF, authorization, database writes, and unchanged Ruby plugins still execute in Rails. This is a migration entry point, not a completed Python rewrite.
 
-**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver status JSON, four additional JSON lists, five XML lists and role APIs in both formats. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
+**Ordinary proxy routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver status JSON, four additional JSON lists, five XML lists and role APIs in both formats. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
 
 ## Supervised HTTP listener check
 
@@ -224,8 +224,42 @@ and stderr private. The server defaults to loopback and ignores forwarded
 proxy headers. Use the exact Host value, including any nonstandard port.
 A read-only SQLite connection keeps WAL sidecars available across requests
 without pinning a transaction. On SIGTERM or SIGINT the command drains
-requests and reports the number of completed Python status responses before
+requests and reports the number of completed Python responses by route before
 reaping Puma. Restart the ordinary front and Rails together to roll back.
+
+#### Direct reference reads
+
+With no feature flags, the protected HTTPS command enables all 14 JSON and
+XML representations described below. This includes status JSON. For embedded
+use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
+proxy and the embedding defaults are unchanged.
+
+1. The first eligible request uses two matching Rails approvals around a
+   Python snapshot. Only a successfully delivered Python response with the
+   expected security, media and cache headers qualifies for direct reads.
+2. On SQLite WAL, the service keeps up to 256 observations for 30 seconds
+   each. An observation binds the exact path, client address and incoming
+   header profile to a database generation and response digest. The service
+   retains neither response bodies nor credentials in this table.
+3. An identical request reads the data again through the standalone core,
+   including its plugin and anonymous access checks. The service verifies
+   the content digest, live peer and SQLite generation before sending new
+   bytes. A direct response makes zero HTTP requests to Puma. The shutdown
+   count `Completed direct Python responses` is a subset of the route totals.
+4. Writes, expiry, incompatible data and changed request profiles require
+   fresh approvals. The same read-only SQLite connection observes
+   `PRAGMA data_version` across requests. Other journal modes use the
+   per-request protocol. For eligible anonymous requests, the default service
+   checks the current login requirement before sending a successful fallback,
+   even if a database edit did not update the Rails settings timestamp.
+   Restart after any deployment or policy change
+   outside SQLite. Never install plugins or runtime overrides in this service.
+
+For a rollback to per-request approvals, explicitly select one or more of
+`--reference-json`, `--reference-xml` and `--roles`. Only the selected groups
+and status JSON are then enabled. Use `--status-only` by itself for just the
+original status JSON service. Restart the ordinary proxy and Rails together
+for full Rails handling.
 
 #### Reference JSON lists
 
@@ -242,8 +276,7 @@ to `supervised_issue_status_front` to enable these four additional lists.
 The supervisor generates a distinct credential for each list at boot.
 Each request uses the same narrow header and authentication rules as status
 JSON. An enumeration with a custom field stays on Rails. The supervisor
-reports separate completed response counts at shutdown. Omit the option
-and restart to disable these four lists.
+reports separate completed response counts at shutdown. Use `--status-only` or select only the other groups to disable these lists.
 
 #### Reference XML lists
 
@@ -257,7 +290,7 @@ service. The ordinary CLI keeps all lists on Rails.
 Each format and list has a separate credential and completion count.
 A custom field on an enumeration keeps both formats of that list on Rails.
 The supervisor verifies the Puma peer before sending a Python response.
-To disable XML, omit the XML option and restart the service. No data
+To disable this group, select only the other groups or use `--status-only`. No data
 migration is needed.
 
 #### Supervised role reads
@@ -279,8 +312,7 @@ permission names. Python requires matching values in its SQLite snapshot and
 checks both private approvals for the native security headers and date.
 
 Built-in roles, missing records and authorization denials retain the Rails
-response. Cookies and authenticated requests do not use this protocol. Omit
-`--roles` and restart to disable both role formats.
+response. Cookies and authenticated requests do not use this protocol. To disable both role formats, select only the other groups or use `--status-only`.
 
 #### Request eligibility
 
@@ -298,7 +330,7 @@ User-Agent and a single Accept header are optional. Accept must be `*/*`,
 including cookies, API keys, conditional headers, mismatched formats and other
 paths, receive ordinary Rails handling. The shared owner gate remains closed.
 
-Rails verifies the anonymous principal, authorization, settings, callbacks,
+For the initial and renewed approvals Rails verifies the anonymous principal, authorization, settings, callbacks,
 middleware, listener profile, plugin absence and absence of writes. Python
 reads the approved rows in a bounded SQLite snapshot, serializes them and
 requires a second matching approval before delivery. A native non-204 reply

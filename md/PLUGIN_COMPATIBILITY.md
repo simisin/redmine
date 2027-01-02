@@ -119,7 +119,10 @@ for each format.
 The roles option also compares anonymous role lists and permission details
 with native JSON and XML. Built-in and missing roles must receive a single
 native response with no Python counter increment.
-Each cookie request must reach Rails without any private marker. This fixture does
+On the protected default, verified repeats must re-render identical bytes
+with zero upstream sends and fresh request IDs. A separate database commit
+or changed client profile must restore the two approvals. Each cookie
+request must reach Rails without any private marker. This fixture does
 not validate the permissions of an installed release.
 A wrong owner token must fail the test-only positive control; CI runs that real
 negative case as a separate check. This probe does not certify production
