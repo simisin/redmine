@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Production child launch contract. The bridge separately runs real Puma."""
+
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+from python_puma_launcher import launch_puma  # noqa: E402
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux supervision only")
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = root = Path(folder.name).resolve()
+        (root / "plugins").mkdir()
+        (root / "plugins/README").touch()
+        (root / "config").mkdir()
+        (root / "config/database.yml").write_text("test:\n  adapter: sqlite3\n")
+        (root / "Gemfile").write_text("gem 'puma'")
+        (root / "Gemfile.lock").write_text("pinned")
+        (root / "app.db").touch(mode=0o600)
+        self.options = dict(
+            root=root, database=root / "app.db", socket=root / "app.sock",
+            ruby=Path(sys.executable).resolve(), gem_paths=(root,), bundle_path=root,
+            gemfile_sha256=hashlib.sha256(b"gem 'puma'").hexdigest(),
+            lock_sha256=hashlib.sha256(b"pinned").hexdigest(),
+            secret_key_base="ab" * 64, output=subprocess.DEVNULL,
+        )
+        if not os.geteuid():
+            self.skipTest("Requires unprivileged filesystem ownership")
+        popen = mock.patch("subprocess.Popen")
+        self.spawn = popen.start()
+        self.addCleanup(popen.stop)
+
+    def refused(self, **options):
+        with self.assertRaises((OSError, ValueError)):
+            launch_puma(**(self.options | options))
+        self.spawn.assert_not_called()
+
+    def test_child_uses_a_fresh_frozen_environment(self):
+        ambient = dict.fromkeys((
+            "RUBYOPT", "RUBYLIB", "LD_PRELOAD", "BUNDLE_GEMFILE", "BUNDLE_WITHOUT",
+            "RAILS_MASTER_KEY", "REDMINE_PLUGINS_DIRECTORY", "WEB_CONCURRENCY",
+            "REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN", "PUMA_CONFIG_FILE",
+            "GEM_PATH", "DATABASE_URL", "PATH",
+        ), "ambient")
+        with mock.patch.dict(os.environ, ambient):
+            child = launch_puma(**self.options)
+        self.assertIs(child, self.spawn.return_value)
+        argv, = self.spawn.call_args.args
+        args = self.spawn.call_args.kwargs
+        env = args["env"]
+        self.assertNotIn("ambient", env.values())
+        self.assertNotIn(self.options["secret_key_base"], str(argv))
+        self.assertEqual(argv[0], str(self.options["ruby"]))
+        self.assertIn("--no-config", argv)
+        self.assertEqual(argv[argv.index("-w") + 1], "0")
+        self.assertEqual(argv[-1], f"unix://{self.root}/app.sock?umask=0177")
+        self.assertEqual(env["RAILS_ENV"], "production")
+        self.assertEqual(env["BUNDLE_FROZEN"], "true")
+        self.assertEqual(env["BUNDLE_IGNORE_CONFIG"], "1")
+        self.assertEqual(env["DATABASE_URL"], f"sqlite3:{self.root}/app.db")
+        self.assertEqual(env["GEM_PATH"], str(self.root))
+        self.assertTrue(args["start_new_session"] and args["close_fds"])
+        self.assertEqual(args["umask"], 0o077)
+
+    def test_rejects_plugins_and_implicit_code(self):
+        for name in ("plugins/example", "plugins/.hidden", "Gemfile.local",
+                     "config/additional_environment.rb"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.symlink_to(self.root / "missing")
+                self.refused()
+                path.unlink()
+        (self.root / "plugins/example").mkdir()
+        self.refused()
+
+    def test_rejects_manifest_and_adapter_drift(self):
+        self.refused(lock_sha256="0" * 64)
+        self.refused(gemfile_sha256="0" * 64)
+        (self.root / "config/database.yml").write_text("adapter: <%= adapter %>")
+        self.refused()
+
+    def test_requires_private_literal_paths(self):
+        self.refused(socket=self.root / "app?option.sock")
+        self.refused(socket=self.root / "app.db")
+        self.refused(secret_key_base="")
+        alias = self.root / "alias"
+        alias.symlink_to(self.options["database"])
+        self.refused(database=alias)
+        (self.root / "app.db").chmod(0o644)
+        self.refused()
+        (self.root / "app.db").chmod(0o600)
+        self.root.chmod(0o755)
+        self.refused()
+
+    def test_rejects_privileged_process(self):
+        with mock.patch("os.geteuid", return_value=0):
+            self.refused()

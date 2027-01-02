@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Launch the plugin-free production Rails peer for a Linux Python supervisor."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+from typing import BinaryIO
+
+
+def _path(path: Path, *, directory: bool = False) -> None:
+    if (not path.is_absolute() or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+", str(path))
+            or path.resolve(strict=True) != path
+            or not (path.is_dir() if directory else path.is_file())):
+        raise ValueError("Expected a canonical deployment path")
+
+
+def _check_bundle(root: Path, gemfile_sha256: str, lock_sha256: str) -> None:
+    # The Gemfile reads this file and can evaluate ERB in adapter settings.
+    config = root / "config/database.yml"
+    _path(config)
+    if b"<%" in config.read_bytes():
+        raise ValueError("Dynamic database configuration is unsupported")
+    for name, digest in (("Gemfile", gemfile_sha256), ("Gemfile.lock", lock_sha256)):
+        path = root / name
+        _path(path)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError("Puma bundle manifest changed")
+    for name in ("Gemfile.local", "config/additional_environment.rb"):
+        if os.path.lexists(root / name):
+            raise ValueError("Local Rails overrides are not supported")
+    plugins = root / "plugins"
+    _path(plugins, directory=True)
+    for entry in plugins.iterdir():
+        if entry.name != "README" or not stat.S_ISREG(entry.lstat().st_mode):
+            raise ValueError("A dedicated plugin-free Rails tree is required")
+
+
+def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
+                gemfile_sha256: str, lock_sha256: str, secret_key_base: str,
+                output: BinaryIO, bundle_path: Path | None = None,
+                gem_paths: tuple[Path, ...] = ()) -> subprocess.Popen[bytes]:
+    """Return an owned child. The supervisor handles readiness, logs and shutdown."""
+    if sys.platform != "linux" or os.geteuid() == 0:
+        raise ValueError("An unprivileged Linux supervisor is required")
+    _path(root, directory=True)
+    _path(ruby)
+    _path(database)
+    _path(socket.parent, directory=True)
+    if (not re.fullmatch(r"[a-zA-Z0-9_-]+[.]sock", socket.name)
+            or len(os.fsencode(socket)) > 107 or os.path.lexists(socket)):
+        raise ValueError("Expected an unused private Puma socket")
+    for path in (socket.parent, database):
+        info = path.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("Expected private supervisor-owned paths")
+    if not re.fullmatch(r"[a-fA-F0-9]{128}", secret_key_base):
+        raise ValueError("Supply a persistent 64-byte Rails secret in hex")
+    _check_bundle(root, gemfile_sha256, lock_sha256)
+
+    env = {
+        "PATH": f"{ruby.parent}:/usr/bin:/bin",
+        "HOME": "/nonexistent", "TMPDIR": str(socket.parent),
+        "LANG": "C.UTF-8", "TZ": "UTC",
+        "BUNDLE_IGNORE_CONFIG": "1", "BUNDLE_FROZEN": "true",
+        "BUNDLE_GEMFILE": str(root / "Gemfile"),
+        "RAILS_ENV": "production", "RACK_ENV": "production",
+        "RAILS_LOG_TO_STDOUT": "1", "SECRET_KEY_BASE": secret_key_base,
+        "DATABASE_URL": f"sqlite3:{database}",
+    }
+    if bundle_path is not None:
+        _path(bundle_path, directory=True)
+        env["BUNDLE_PATH"] = str(bundle_path)
+    if gem_paths:
+        for directory in gem_paths:
+            _path(directory, directory=True)
+        env["GEM_PATH"] = os.pathsep.join(map(str, gem_paths))
+
+    # Load Puma using this interpreter and its frozen bundle without a PATH
+    # search for a separate executable or a user-supplied Puma config file.
+    return subprocess.Popen(
+        [str(ruby), "-rbundler/setup", "-e", 'load Gem.bin_path("puma", "puma")',
+         "--", "--no-config", "-w", "0", "-e", "production",
+         # Puma otherwise resets the process umask while binding.
+         "-b", f"unix://{socket}?umask=0177"],
+        cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=output,
+        stderr=subprocess.STDOUT, close_fds=True, start_new_session=True, umask=0o077,
+    )
