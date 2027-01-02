@@ -25,9 +25,11 @@ When a migration adds a trigger, add it to `install_git_host_guards` as well.
 
 ## Step 4 — Verification
 
-The second hosted run passed all 19 required checks. In all 12 Rails jobs the number of runs (7,915) and skips matched the last serial run on `main`. Assertion counts matched exactly on MySQL, Trilogy and PostgreSQL; on SQLite they differed by 1 to 5 of about 64,000, and serial runs differ from each other by 3.
+The second hosted run passed all 19 required checks, and so did the next one after merging `main`. In all 12 second-run Rails jobs the number of runs (7,915) and skips matched the last serial run on `main`. Assertion counts matched exactly on MySQL, Trilogy and PostgreSQL; on SQLite they differed by 1 to 5 of about 64,000, and serial runs differ from each other by 3.
 
 | Job | Serial | Parallel |
 | --- | --- | --- |
-| Slowest Tests job in a run | 23 min (median) | 9.6 min |
-| `inventory` | 11 min (median) | 4.2 min |
+| Slowest Tests job in a run | 23 min (median) | 9.6 and 12 min |
+| `inventory` | 11 min (median) | 4.1 and 4.2 min |
+
+A repeat run of the same commit passed as well. Two of its jobs took 17 and 24 minutes because downloading Ubuntu packages during setup took up to 14 minutes; their tests took the usual 6 to 8 minutes. That delay is unrelated to this change and can recur.
