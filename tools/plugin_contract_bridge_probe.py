@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
@@ -28,6 +28,7 @@ import httpx
 
 from python_issue_status_route import issue_status_json
 from python_puma_launcher import launch_puma
+from python_issue_status_supervisor import supervised_issue_status_front
 from python_puma_release import ReleasePin, release_digest
 from python_front_controller import (
     ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER,
@@ -78,6 +79,7 @@ class OwnerRequestSpec:
     accept_encoding: bytes = b"identity"
     body: bytes = b""
     peer: tuple[str, int] = ("203.0.113.9", 1234)
+    extra_headers: tuple[tuple[bytes, bytes], ...] = ()
 
     def scope(self) -> dict:
         return {
@@ -85,7 +87,7 @@ class OwnerRequestSpec:
             "method": self.method, "raw_path": self.path.encode(),
             "path": self.path, "query_string": b"",
             "headers": [(b"host", self.host),
-                        (b"accept-encoding", self.accept_encoding)],
+                        (b"accept-encoding", self.accept_encoding), *self.extra_headers],
             "client": self.peer,
         }
 
@@ -1052,6 +1054,63 @@ async def production_status_control(probe: Probe, database: Path, socket: Path) 
     probe.stop_puma(child, socket)
 
 
+async def supervised_status_control(probe: Probe, database: Path, socket: Path) -> None:
+    """Exercise the production supervisor with only fixture ownership simulated."""
+    require(probe.production_pin is not None, "missing-production-pin")
+    paths = probe._production_paths()
+    pin = ReleasePin(probe.production_pin.sha256)
+    with probe._log("puma-status") as output:
+        def service():
+            return supervised_issue_status_front(
+                **paths, database=database, socket=socket, public_host=HOST,
+                release_pin=pin, output=output, secret_key_base=secrets.token_hex(64),
+                gemfile_sha256=hashlib.sha256((probe.source / "Gemfile").read_bytes()).hexdigest(),
+                lock_sha256=hashlib.sha256(probe.lock_file.read_bytes()).hexdigest(),
+                limits=PROBE_LIMITS,
+            )
+
+        # A writable disposable tree must fail the actual protected check.
+        try:
+            with service():
+                raise ProbeError("writable-production-admitted")
+        except ValueError as error:
+            require("protected paths" in str(error), "writable-production-refusal")
+
+        with ExitStack() as stack:
+            with mock.patch("python_puma_release._protected", new=lambda _info: None):
+                front = stack.enter_context(service())
+            child = front._http_puma_child
+            probe.processes.append(child)
+            probe.active_groups.add(child.pid)
+            async with _direct_client(socket) as direct:
+                native = await _request(direct, "GET", OWNER_PATH, deadline=probe.run_deadline,
+                                        headers=_owner_headers())
+            observed: list[tuple] = []
+            promoted = await _owner_front(front, probe.run_deadline, observed)
+            require(native.status_code == promoted.status == 200 and
+                    promoted.body == native.content and promoted.promotions == 1,
+                    "supervised-status-promotion")
+            require(len(observed) == 2 and all(item[3] for item in observed),
+                    "supervised-status-approvals")
+            headers = httpx.Headers(promoted.headers)
+            require(all(headers.get(name) == native.headers.get(name) for name in
+                        ("etag", "content-type", "content-length", "cache-control")) and
+                    not any(name.startswith("x-redmine-python-") for name in headers),
+                    "supervised-status-headers")
+            for spec in (OwnerRequestSpec(extra_headers=((b"cookie", b"fixture=1"),)),
+                         OwnerRequestSpec(path="/issue_statuses.xml"),
+                         OwnerRequestSpec(path="/trackers.json")):
+                observed.clear()
+                ordinary = await _owner_front(front, probe.run_deadline, observed, spec)
+                require(ordinary.status == 200 and ordinary.promotions == 1 and
+                        len(observed) == 1 and not any(
+                            name.startswith(b"x-redmine-python-") for name in observed[0][2]
+                        ), "supervised-status-fallback")
+        require(child.poll() is not None and not _group_alive(child.pid) and
+                not socket.exists(), "supervised-status-cleanup")
+        probe.active_groups.discard(child.pid)
+
+
 async def run_probe(probe: Probe) -> None:
     direct_db, front_db = probe.prepare()
     sockets = probe.scratch / "sockets"
@@ -1073,6 +1132,7 @@ async def run_probe(probe: Probe) -> None:
                                           inject_wrong_token=probe.inject_wrong_token)
     probe.stop_puma(plugin_free, front_socket)
     await production_status_control(probe, front_db, front_socket)
+    await supervised_status_control(probe, front_db, front_socket)
     plugin_loaded = probe.start_puma("puma-plugin-loaded", front_db, plugin=True,
                                       socket=front_socket)
     stale = _owner_app(front_socket, front_db, TOKEN, child=plugin_free, test_only=False)

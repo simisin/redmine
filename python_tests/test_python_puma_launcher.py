@@ -89,6 +89,11 @@ class LauncherTests(unittest.TestCase):
         launch_puma(**self.options, release_pin=pin)
         self.spawn.assert_called_once()
 
+    def test_private_approval_requires_protected_release(self):
+        approval = ("example.test", b"s" * 64)
+        self.refused(status_approval=approval)
+        self.refused(status_approval=approval, release_pin=ReleasePin("0" * 64, protected=False))
+
     def test_rejects_plugins_and_implicit_code(self):
         for name in ("plugins/example", "plugins/.hidden", "Gemfile.local",
                      "config/additional_environment.rb"):
