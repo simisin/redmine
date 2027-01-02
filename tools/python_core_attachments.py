@@ -77,7 +77,7 @@ def thumbnail_kind(filename, mode):
     return None
 
 
-def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails: str) -> dict:
+def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails: str | None) -> dict:
     identifier = _id(row["id"])
     filename = _text(row["filename"], required=True)
     if filename in (".", "..") or "/" in filename or "\\" in filename:
@@ -90,7 +90,10 @@ def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails
         "content_type": _text(row["content_type"]), "description": _text(row["description"]),
         "content_url": f"{origin}/attachments/download/{identifier}/{encoded}",
     }
-    if thumbnail_kind(filename, thumbnails):
+    if thumbnails is None and thumbnail_kind(filename, "images_and_pdf"):
+        # The protected peer owns the runtime ImageMagick and Ghostscript checks.
+        raise ValueError("Native thumbnail capability required")
+    if thumbnails is not None and thumbnail_kind(filename, thumbnails):
         attachment["thumbnail_url"] = f"{origin}/attachments/thumbnail/{identifier}"
     if row["author_id"] in authors:
         attachment["author"] = authors[row["author_id"]]
@@ -99,7 +102,7 @@ def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails
 
 
 def add_attachments(db: sqlite3.Connection, container: str, items: dict, origin: str,
-                    thumbnails: str, resolve: ResolveNames) -> None:
+                    thumbnails: str | None, resolve: ResolveNames) -> None:
     marks = ",".join("?" for _ in items)
     rows = db.execute(f"""
         SELECT id, container_id, filename, filesize, content_type, description, author_id, created_on

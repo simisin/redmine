@@ -128,6 +128,12 @@ cover pagination, role-dependent associations, list metadata and private
 membership details. Unsupported queries must retain the original request
 target on the single unmarked send.
 
+The issue probe checks global and project lists, details, journal privacy,
+assignment changes and both ends of a relation. It compares the response
+after withdrawing access with the previously issued ETag. A request for
+attachment metadata that depends on native thumbnail support must reach
+the original Rails peer.
+
 A simulated unavailable Python read on the original profile must restore two marked approvals.
 Activities with custom fields, built-in roles and missing records must each
 receive a single native response with no Python counter increment.

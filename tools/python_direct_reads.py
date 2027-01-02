@@ -16,6 +16,7 @@ import uuid
 from python_catalog import ApiDisabled, ENUMERATIONS, LoginRequired, catalog_document, public_snapshot
 from python_core_auth import Caller, InvalidCredential, recent_key_snapshot
 from python_core_filter_arrays import InvalidProjectQuery
+from python_core_issues import ISSUE_PATH, RELATION_PATH, IssueQuery, issue_document, relation_document
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, MembershipQuery, membership_document, role_document
 from python_core_projects import PROJECT_PATH, ProjectNotFound, ProjectQuery, ProjectUnavailable, project_document
 from python_project_route import _owned_file, _sqlite_file
@@ -67,12 +68,16 @@ def _canonical_id(value: str) -> bool:
     return not value.startswith("0") and int(value) <= 2**63 - 1
 
 
-def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, ProjectQuery | MembershipQuery | None]:
+Selection = ProjectQuery | MembershipQuery | IssueQuery | None
+
+
+def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, Selection]:
     """Keep URL parameters bound to the route and out of the legacy approval protocol."""
     route = path.decode("ascii")
     project = PROJECT_PATH.fullmatch(route)
     member = MEMBERSHIP_PATH.fullmatch(route)
-    match = project or member
+    issue = ISSUE_PATH.fullmatch(route)
+    match = project or member or issue
     if match:
         key = match["key"]
         if key and (key in ("new", "autocomplete", "bulk_destroy") or key != key.lower()
@@ -89,13 +94,29 @@ def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, ProjectQue
             else:
                 counter = "projects_xml" if xml else "projects_index"
             return counter, ProjectQuery.parse(project, query, nometa)
-        if member["id"] and (nometa or not _canonical_id(member["id"])):
+        if match["id"] and (nometa or not _canonical_id(match["id"])):
+            raise InvalidProjectQuery
+        if issue:
+            counter = "project_issue_index" if key else "issue_index"
+            if issue["id"]:
+                counter = "issue_detail"
+            return counter + ("_xml" if xml else ""), IssueQuery.parse(issue, query, nometa)
+        if not member:
             raise InvalidProjectQuery
         counter = "membership_detail" if member["id"] else "memberships_index"
         return counter + ("_xml" if xml else ""), MembershipQuery.parse(member, query, nometa)
 
     if query or nometa:
         raise InvalidProjectQuery
+    relation = RELATION_PATH.fullmatch(route)
+    if relation:
+        if not _canonical_id(relation["issue"] or relation["id"]):
+            raise InvalidProjectQuery
+        if relation["issue"]:
+            counter = "issue_relations_index_xml" if relation["format"] == "xml" else "issue_relations"
+        else:
+            counter = "issue_relation_detail_xml" if relation["format"] == "xml" else "issue_relation_detail"
+        return counter, None
     return _reference_counter(path), None
 
 
@@ -117,7 +138,8 @@ def _reference_counter(target: bytes) -> str:
 class ReferenceRequest:
     path: bytes
     counter: str
-    selection: ProjectQuery | MembershipQuery | None = field(repr=False)
+    selection: Selection = field(repr=False)
+    origin: str
     language: bytes = field(repr=False)
     head: bool
     validator: bytes | None
@@ -135,13 +157,19 @@ class ReferenceRequest:
 
 
 def _document(db: sqlite3.Connection, request: ReferenceRequest, caller: Caller | None) -> bytes:
+    if isinstance(request.selection, IssueQuery):
+        return issue_document(db, request.selection, caller, request.origin, None, request.language)
     if isinstance(request.selection, ProjectQuery):
         return project_document(db, request.selection, caller, request.language)
     if isinstance(request.selection, MembershipQuery):
         return membership_document(db, request.selection, caller, request.language)
     if request.path in _CATALOG:
         return catalog_document(db, *_CATALOG[request.path], supervised=True)
-    route = ROLE_PATH.fullmatch(request.path.decode("ascii"))
+    path = request.path.decode("ascii")
+    relation = RELATION_PATH.fullmatch(path)
+    if relation:
+        return relation_document(db, relation, caller)
+    route = ROLE_PATH.fullmatch(path)
     if route is None:
         raise ValueError("Unknown reference target")
     return role_document(db, route, caller, request.language, ordinary_only=True)
@@ -215,7 +243,8 @@ class DirectReads:
             counter, selection = _selection(raw_path, query, b"x-redmine-nometa" in values)
         except InvalidProjectQuery:
             return None
-        return ReferenceRequest(raw_path, counter, selection, values.get(b"accept-language", b""),
+        origin = "https://" + host.decode("ascii").removesuffix(":443")
+        return ReferenceRequest(raw_path, counter, selection, origin, values.get(b"accept-language", b""),
                                 method == "HEAD", validator, key)
 
     def login_denial(self) -> tuple[int, list[tuple[bytes, bytes]]] | None:

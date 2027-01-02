@@ -476,45 +476,50 @@ def read_relations(path: Path, route: re.Match[str], query: bytes,
                    credential: tuple[bytes, bytes] | None = None) -> bytes:
     if query:
         raise InvalidProjectQuery
-    identifier = int(route["issue"] or route["id"])
     with resource_snapshot(path, credential) as (db, caller):
-        if not 0 < identifier <= 2**63 - 1:
-            raise ProjectNotFound
-        access = project_access(db, caller=caller)
-        visible, args = access.visible()
-        if route["issue"]:
-            issue = db.execute(
-                f"""SELECT i.project_id, p.status, ({visible}) AS allowed
-                    FROM issues i LEFT JOIN projects p ON p.id=i.project_id WHERE i.id=?""",
-                (*args, identifier),
-            ).fetchone()
-            if issue is None:
-                raise ProjectNotFound
-            if not issue["allowed"]:
-                raise ProjectUnavailable if caller else LoginRequired
-            # The index has an additional controller authorization check. It is
-            # mapped to a non-read permission, which closed projects disallow.
-            if issue["status"] != 1:
-                raise ProjectUnavailable
-            if not access.permits(issue["project_id"], "manage_issue_relations"):
-                raise ProjectUnavailable if caller else LoginRequired
-            entries = relations_for(db, access, [identifier])[identifier]
-            return document("relations", entries, route["format"])
+        return relation_document(db, route, caller)
 
-        row = db.execute(
-            "SELECT id, issue_from_id, issue_to_id, relation_type, delay FROM issue_relations WHERE id=?",
-            (identifier,),
+
+def relation_document(db: sqlite3.Connection, route: re.Match[str], caller: Caller | None) -> bytes:
+    """Check both endpoints and the separate relation-list grant in this snapshot."""
+    identifier = int(route["issue"] or route["id"])
+    if not 0 < identifier <= 2**63 - 1:
+        raise ProjectNotFound
+    access = project_access(db, caller=caller)
+    visible, args = access.visible()
+    if route["issue"]:
+        issue = db.execute(
+            f"""SELECT i.project_id, p.status, ({visible}) AS allowed
+                FROM issues i LEFT JOIN projects p ON p.id=i.project_id WHERE i.id=?""",
+            (*args, identifier),
         ).fetchone()
-        if row is None:
+        if issue is None:
             raise ProjectNotFound
-        # IssueRelation#visible? checks each endpoint that still exists.
-        endpoints = db.execute(
-            f"SELECT ({visible}) FROM issues i WHERE i.id IN (?,?)",
-            (*args, row["issue_from_id"], row["issue_to_id"]),
-        ).fetchall()
-        if not all(endpoint[0] for endpoint in endpoints):
+        if not issue["allowed"]:
             raise ProjectUnavailable if caller else LoginRequired
-        return document("relation", relation_item(row), route["format"])
+        # The index has an additional controller authorization check. It is
+        # mapped to a non-read permission, which closed projects disallow.
+        if issue["status"] != 1:
+            raise ProjectUnavailable
+        if not access.permits(issue["project_id"], "manage_issue_relations"):
+            raise ProjectUnavailable if caller else LoginRequired
+        entries = relations_for(db, access, [identifier])[identifier]
+        return document("relations", entries, route["format"])
+
+    row = db.execute(
+        "SELECT id, issue_from_id, issue_to_id, relation_type, delay FROM issue_relations WHERE id=?",
+        (identifier,),
+    ).fetchone()
+    if row is None:
+        raise ProjectNotFound
+    # IssueRelation#visible? checks each endpoint that still exists.
+    endpoints = db.execute(
+        f"SELECT ({visible}) FROM issues i WHERE i.id IN (?,?)",
+        (*args, row["issue_from_id"], row["issue_to_id"]),
+    ).fetchall()
+    if not all(endpoint[0] for endpoint in endpoints):
+        raise ProjectUnavailable if caller else LoginRequired
+    return document("relation", relation_item(row), route["format"])
 
 
 def read_queries(path: Path, extension: str, query: bytes, nometa: bool,
@@ -678,35 +683,52 @@ def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search,
                                                (*order.join_args, *args, *order.args))]
 
 
+@dataclass(frozen=True)
+class IssueQuery:
+    route: re.Match[str] | dict
+    params: dict
+    direct: dict
+    explicit: dict | None
+    requested: set[str]
+    offset: int
+    limit: int
+    nometa: bool
+
+    @classmethod
+    def parse(cls, route, query: bytes, nometa: bool, *, listing=False, gantt=False, calendar=False,
+              session=None, explicit=None) -> IssueQuery:
+        detail = route["id"]
+        allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
+        # Browser schedules can combine list filters, the current author, issue IDs and date ranges.
+        fields = 10 if calendar or listing else 8
+        if session and (gantt or calendar):
+            fields = 11
+        if listing or gantt or calendar:
+            fields += len(ISSUE_DATES) + 1
+        if detail:
+            params = query_parameters(query, allowed)
+        elif listing or gantt or calendar:
+            params = _issue_parameters(query, allowed, fields)
+        else:
+            params, explicit = api_parameters(query, allowed, ISSUE_FILTER, fields)
+        direct = _direct_conditions(params, listing or calendar)
+        requested = issue_includes(params.pop("include", ""), bool(detail))
+        if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":
+            raise InvalidProjectQuery
+        offset, limit = pagination(params)
+        if "query_id" in params and (direct or params.keys() & (FILTERS | {"issue_id", "subproject_id"})):
+            raise InvalidProjectQuery
+        return cls(route, params, direct, explicit, requested, offset, limit, nometa)
+
+
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
                 render_feed=None,
                 issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None, search=None, explicit=None):
-    detail = route["id"]
-    allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
-    # Browser schedules can combine list filters, the current author, issue IDs and date ranges.
     listing = render_list or render_feed
-    fields = 10 if render_calendar or listing else 8
-    if session and (gantt or render_calendar):
-        fields = 11
-    if listing or gantt or render_calendar:
-        fields += len(ISSUE_DATES) + 1
-    if detail:
-        params = query_parameters(query, allowed)
-    elif listing or gantt or render_calendar:
-        params = _issue_parameters(query, allowed, fields)
-    else:
-        params, explicit = api_parameters(query, allowed, ISSUE_FILTER, fields)
-    direct = _direct_conditions(params, listing or render_calendar)
-    requested = issue_includes(params.pop("include", ""), bool(detail))
-    if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":
-        raise InvalidProjectQuery
-    offset, limit = pagination(params)
-    if "query_id" in params and (direct or params.keys() & (FILTERS | {"issue_id", "subproject_id"})):
-        raise InvalidProjectQuery
-    metadata = {}
-    project_id = group = group_field = None
+    selection = IssueQuery.parse(route, query, nometa, listing=listing, gantt=gantt, calendar=render_calendar,
+                                 session=session, explicit=explicit)
     authenticated = render_detail or listing or render_calendar
     if session is not None and (credential is not None or not authenticated):
         raise ProjectUnavailable
@@ -714,72 +736,93 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     with source as (db, caller):
         if authenticated and caller is None:
             raise LoginRequired
-        if gantt:
-            sizes = ()
-            limit = _gantt_limit(db)
-        elif render_list:
-            sizes = _list_sizes(db)
-            if "limit" not in params:
-                offset, limit = pagination(dict(params, limit=str(sizes[0])))
-        settings = _issue_settings(db)
-        access = project_access(db, caller=caller)
-        visible, args = access.visible()
-        clauses = [visible]
-        if detail:
-            if int(detail) > 2**63 - 1 or not db.execute("SELECT 1 FROM issues WHERE id=?", (detail,)).fetchone():
-                raise ProjectNotFound
-            clauses.append("i.id=?")
-            args.append(int(detail))
-        else:
-            key = route["key"] or params.get("project_id")
-            project_id = project_scope(db, key, access)
-            if render_calendar and not schedule_allowed(db, access, project_id, "calendar"):
-                raise ProjectUnavailable
-            if gantt and not gantt_allowed(db, access, project_id):
-                raise ProjectUnavailable
-            params, group, group_field, scope, owners = _collection_scope(
-                db, access, settings, project_id, params, direct, clauses, args, issue_ids=issue_ids,
-                session=session, search=search, language=language, default_list=default_list, gantt=gantt,
-                calendar=render_calendar is not None, explicit=explicit,
-            )
-            if render_calendar:
-                # Calendar dates, milestone scope and issue selection must share the same snapshot.
-                return render_calendar(db, access, project_id, settings, clauses, args, language, scope, owners)
-        if exporting:
-            offset, limit = 0, export_limit(db)
-            if limit is None:
-                raise ValueError("Unsupported issue export limit")
-        if gantt:
-            order = ordering.Order("p.lft, i.id")
-        else:
-            order = ordering.build(db, access, params.get("sort", "id:desc"), group, group_field, project_id)
-        source = BASE + LINKS + order.joins
-        bindings = (*order.join_args, *args)
-        where = " WHERE " + " AND ".join(clauses)
-        if render_feed:
-            # Feed limits apply to the entire authorized query, independently of list pagination.
-            return render_feed(db, access, project_id, settings, source, where, bindings, order.sql, order.args)
-        if not (detail or nometa or params.get("nometa", "").strip()):
-            total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
-            metadata = {"total_count": total, "offset": offset, "limit": limit}
-        columns = LIST_COLUMNS if render_list else COLUMNS
-        if gantt:
-            columns += ", v.effective_date, v.status AS version_status"
-        cursor = db.execute(columns + source + where + " ORDER BY " + order.sql + " LIMIT ? OFFSET ?",
-                            (*bindings, *order.args, limit, offset))
-        rows = cursor if exporting else cursor.fetchall()
-        if detail and not rows:
-            raise ProjectUnavailable if caller else LoginRequired
-        resolve = access.resolve_names(db, settings, language)
-        if render_list:
-            scope = {} if exporting or gantt else {"selection": (where, args)}
-            return render_list(db, access, project_id, rows, settings, resolve, metadata, group, sizes, **scope)
-        items = _items(db, rows, access, settings, resolve, extended_prose=render_detail is not None)
-        if items and requested:
-            add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve,
-                         numbered=render_detail is not None)
-        if detail:
-            if render_detail:
-                return render_detail(db, caller, items[0], language, access=access)
-            return document("issue", items[0], route["format"])
-        return document("issues", items, route["format"], **metadata)
+        return issue_document(
+            db, selection, caller, origin, thumbnails, language,
+            render_detail=render_detail, render_list=render_list, exporting=exporting, render_feed=render_feed,
+            issue_ids=issue_ids, gantt=gantt, render_calendar=render_calendar, default_list=default_list,
+            session=session, search=search,
+        )
+
+
+def issue_document(db, selection: IssueQuery, caller: Caller | None, origin: str, thumbnails: str | None,
+                   language: bytes, *, render_detail=None, render_list=None, exporting=False, render_feed=None,
+                   issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None, search=None):
+    """Scope the entire response to the caller and one authorized database transaction."""
+    route = selection.route
+    detail = route["id"]
+    offset, limit = selection.offset, selection.limit
+    requested, nometa = selection.requested, selection.nometa
+    # Scope construction consumes project predicates and expands saved filters.
+    params, direct = selection.params.copy(), selection.direct.copy()
+    explicit = selection.explicit.copy() if selection.explicit is not None else None
+    metadata = {}
+    project_id = group = group_field = None
+    if gantt:
+        sizes = ()
+        limit = _gantt_limit(db)
+    elif render_list:
+        sizes = _list_sizes(db)
+        if "limit" not in params:
+            offset, limit = pagination(dict(params, limit=str(sizes[0])))
+    settings = _issue_settings(db)
+    access = project_access(db, caller=caller)
+    visible, args = access.visible()
+    clauses = [visible]
+    if detail:
+        if int(detail) > 2**63 - 1 or not db.execute("SELECT 1 FROM issues WHERE id=?", (detail,)).fetchone():
+            raise ProjectNotFound
+        clauses.append("i.id=?")
+        args.append(int(detail))
+    else:
+        key = route["key"] or params.get("project_id")
+        project_id = project_scope(db, key, access)
+        if render_calendar and not schedule_allowed(db, access, project_id, "calendar"):
+            raise ProjectUnavailable
+        if gantt and not gantt_allowed(db, access, project_id):
+            raise ProjectUnavailable
+        params, group, group_field, scope, owners = _collection_scope(
+            db, access, settings, project_id, params, direct, clauses, args, issue_ids=issue_ids,
+            session=session, search=search, language=language, default_list=default_list, gantt=gantt,
+            calendar=render_calendar is not None, explicit=explicit,
+        )
+        if render_calendar:
+            # Calendar dates, milestone scope and issue selection must share the same snapshot.
+            return render_calendar(db, access, project_id, settings, clauses, args, language, scope, owners)
+    if exporting:
+        offset, limit = 0, export_limit(db)
+        if limit is None:
+            raise ValueError("Unsupported issue export limit")
+    if gantt:
+        order = ordering.Order("p.lft, i.id")
+    else:
+        order = ordering.build(db, access, params.get("sort", "id:desc"), group, group_field, project_id)
+    source = BASE + LINKS + order.joins
+    bindings = (*order.join_args, *args)
+    where = " WHERE " + " AND ".join(clauses)
+    if render_feed:
+        # Feed limits apply to the entire authorized query, independently of list pagination.
+        return render_feed(db, access, project_id, settings, source, where, bindings, order.sql, order.args)
+    if not (detail or nometa or params.get("nometa", "").strip()):
+        total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
+        metadata = {"total_count": total, "offset": offset, "limit": limit}
+    columns = LIST_COLUMNS if render_list else COLUMNS
+    if gantt:
+        columns += ", v.effective_date, v.status AS version_status"
+    cursor = db.execute(columns + source + where + " ORDER BY " + order.sql + " LIMIT ? OFFSET ?",
+                        (*bindings, *order.args, limit, offset))
+    rows = cursor if exporting else cursor.fetchall()
+    if detail and not rows:
+        raise ProjectUnavailable if caller else LoginRequired
+    resolve = access.resolve_names(db, settings, language)
+    if render_list:
+        scope = {} if exporting or gantt else {"selection": (where, args)}
+        return render_list(db, access, project_id, rows, settings, resolve, metadata, group, sizes, **scope)
+    items = _items(db, rows, access, settings, resolve, extended_prose=render_detail is not None)
+    if items and requested:
+        add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve,
+                     numbered=render_detail is not None)
+    if detail:
+        if render_detail:
+            return render_detail(db, caller, items[0], language, access=access)
+        return document("issue", items[0], route["format"])
+    return document("issues", items, route["format"], **metadata)

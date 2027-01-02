@@ -1147,6 +1147,77 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
                         f"role-{suffix}-native-{status}")
 
 
+async def supervised_issue_control(compare, writer: sqlite3.Connection, key: str) -> None:
+    """Check real API responses and revoke visibility without changing the cached issue."""
+    auth = ((b"x-redmine-api-key", key.encode()),)
+    language = ((b"accept-language", b"ja,en;q=0.9"),)
+    case = 0
+
+    async def check(path, headers=(), status=200, *, direct=True, method="GET"):
+        nonlocal case
+        case += 1
+        spec = OwnerRequestSpec(path=path, method=method, extra_headers=headers)
+        try:
+            return await compare(spec, status, expected_direct=direct)
+        except ProbeError as error:
+            raise ProbeError(f"issue-{case} {error}") from error
+
+    for path in (
+        "/issues.json", "/issues.xml?limit=2&offset=1&nometa=1",
+        "/projects/ecookbook/issues.json?status_id=*&subproject_id=!*",
+        "/projects/1/issues.xml?limit=2&page=2&include=relations",
+        "/issues.json?status_id=1%7C2&sort=priority:desc,subject",
+        "/issues.xml?project_id=1&tracker_id=1", "/issues/1.json", "/issues/2.xml",
+        "/issues/1.xml?include=children,journals,relations", "/issues/3.json?include=attachments",
+        "/issues/3.xml?include=attachments,relations", "/relations/2.json", "/relations/2.xml",
+    ):
+        await check(path, language)
+    await check("/issues.json?limit=2", ((b"x-redmine-nometa", b"1"),))
+    await check("/issues/2.json?include=attachments", direct=False)
+    await check("/issues.json?limit=1&limit=2", direct=False)
+    await check("/issues/2/relations.xml", status=401, direct=False)
+    await check("/issues/4.json", status=401, direct=False)
+    await check("/issues/999999.xml", status=404, direct=False)
+
+    for path in (
+        "/issues.json?assigned_to_id=me", "/issues.xml?status_id=*&limit=3",
+        "/projects/2/issues.json", "/projects/onlinestore/issues.xml",
+        "/issues/4.json", "/issues/4.xml", "/issues/2/relations.json", "/issues/2/relations.xml",
+        "/issues/1.json?include=journals,watchers,changesets,allowed_statuses",
+    ):
+        result = await check(path, auth)
+        await check(path, auth, method="HEAD")
+        await check(path, auth + ((b"if-none-match", result["etag"].encode()),), 304)
+
+    notes = "/issues/1.json?include=journals"
+    before = await check(notes)
+    relation = await check("/relations/2.xml")
+    try:
+        with writer:
+            writer.execute("UPDATE journals SET private_notes=1 WHERE id=2")
+            writer.execute("UPDATE issues SET is_private=1 WHERE id=3")
+        stale = ((b"if-none-match", before["etag"].encode()),)
+        after = await check(notes, stale)
+        require(after["etag"] != before["etag"], "journal-visibility")
+        await check("/relations/2.xml", ((b"if-none-match", relation["etag"].encode()),), 401, direct=False)
+        await check("/issues/2.json?include=relations")
+        await check("/issues/3.xml", status=401, direct=False)
+        await check("/issues/3.xml", auth)
+        # User 3 can see this private issue only while assigned to it.
+        with writer:
+            writer.execute("UPDATE tokens SET user_id=3 WHERE value=?", (key,))
+        current = await check("/issues/3.json", auth)
+        with writer:
+            writer.execute("UPDATE issues SET assigned_to_id=NULL WHERE id=3")
+        await check("/issues/3.json", auth + ((b"if-none-match", current["etag"].encode()),), 403, direct=False)
+        await check("/issues.xml?status_id=*&limit=5", auth)
+    finally:
+        with writer:
+            writer.execute("UPDATE tokens SET user_id=2 WHERE value=?", (key,))
+            writer.execute("UPDATE issues SET assigned_to_id=3, is_private=0 WHERE id=3")
+            writer.execute("UPDATE journals SET private_notes=0 WHERE id=2")
+
+
 async def supervised_http_control(front: PythonFrontController, socket: Path, database: Path, deadline: float) -> None:
     """Compare direct HTTP semantics against the unmarked production Rails peer."""
     browser = (
@@ -1281,6 +1352,7 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
                 ))
                 require(writer.execute("SELECT updated_on FROM tokens WHERE value=?", (key,)).fetchone()[0] == used,
                         "project-key-reuse")
+                await supervised_issue_control(compare, writer, key)
                 # Switch the disposable key to an active nonmember, then revoke it.
                 with writer:
                     writer.execute("UPDATE tokens SET user_id=3 WHERE value=?", (key,))

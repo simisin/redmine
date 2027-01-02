@@ -33,6 +33,11 @@ class ReferenceRequestTests(unittest.TestCase):
             "issue_statuses": ("issue_status", "issue_status_xml"),
             "trackers": ("trackers", "tracker_xml"),
             "roles": ("roles_json", "roles_xml"),
+            "issues": ("issue_index", "issue_index_xml"),
+            "projects/private-child/issues": ("project_issue_index", "project_issue_index_xml"),
+            "issues/1": ("issue_detail", "issue_detail_xml"),
+            "issues/2/relations": ("issue_relations", "issue_relations_index_xml"),
+            "relations/2": ("issue_relation_detail", "issue_relation_detail_xml"),
             "projects": ("projects_index", "projects_xml"),
             "projects/1/memberships": ("memberships_index", "memberships_index_xml"),
             "memberships/3": ("membership_detail", "membership_detail_xml"),
@@ -84,6 +89,28 @@ class ReferenceRequestTests(unittest.TestCase):
         self.assertIsNone(self.match(b"/projects.json?limit=1", extra=((b"accept", b"application/xml"),)))
         self.assertNotIn("sensitive", repr(self.match(b"/projects.json?name=sensitive")))
 
+    def test_issue_selection_preserves_scope_and_metadata(self):
+        path = b"/projects/example/issues.xml?limit=2&page=3&status_id=*&include=attachments,relations"
+        profile = self.match(path, extra=((b"x-redmine-nometa", b"1"),))
+        query = profile.selection
+        self.assertEqual(profile.origin, "https://redmine.test")
+        self.assertEqual(query.route["key"], "example")
+        self.assertEqual(query.route["format"], "xml")
+        self.assertEqual(query.requested, {"attachments", "relations"})
+        self.assertTrue(query.nometa)
+        self.assertEqual((query.offset, query.limit), (4, 2))
+        self.assertEqual(query.params["status_id"], "*")
+        selection = self.match(b"/issues.json?f[]=status_id&op[status_id]=%3D&v[status_id][]=1&v[status_id][]=2")
+        self.assertEqual(selection.selection.explicit["status_id"], ("=", ["1", "2"]))
+        for path in (b"/issues/0.json", b"/issues/01.json", b"/projects/00/issues.xml",
+                     b"/issues.json?key=other", b"/issues.xml?limit=1&limit=2", b"/issues.xml?include=journals",
+                     b"/projects/1/issues.json?project_id=2", b"/issues/1.xml?include=unsupported",
+                     b"/issues/1.json?limit=1", b"/issues/0/relations.json", b"/relations/01.xml",
+                     b"/relations/2.json?key=other", b"/issues/2/relations.xml?limit=2"):
+            self.assertIsNone(self.match(path), path)
+        for path in (b"/issues/1.json", b"/relations/2.xml", b"/issues/1/relations.xml"):
+            self.assertIsNone(self.match(path, extra=((b"x-redmine-nometa", b"1"),)))
+
     def test_unsupported_query_shapes_stay_native(self):
         for target in (
             b"/projects.json?", b"/projects.xml?%6Bey=x", b"/projects.json?name=%0D",
@@ -99,7 +126,7 @@ class ReferenceRequestTests(unittest.TestCase):
             self.assertIsNone(self.match(target, extra=((b"x-redmine-nometa", b"1"),)))
 
     def test_noncanonical_or_unsupported_credentials_stay_native(self):
-        for path in (b"/issues.json", b"/roles/0.xml", b"/roles/01.json", b"/roles/-1.xml",
+        for path in (b"/issues.atom", b"/roles/0.xml", b"/roles/01.json", b"/roles/-1.xml",
                      b"/roles/9223372036854775808.json", b"/roles.xml?key=other", b"/%72oles.json"):
             self.assertIsNone(self.match(path))
         for args in (dict(method="POST"), dict(path="/other"), dict(body=b"x"), dict(more=True)):
