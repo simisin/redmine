@@ -56,14 +56,14 @@ module Redmine
       'lib/redmine/plugin_loader.rb' => '2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2', # gitleaks:allow -- public source SHA-256
       'lib/redmine/preparation.rb' => '3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c', # gitleaks:allow -- public source SHA-256
       'lib/redmine/project_jump_box.rb' => 'e5dc6e7dfe44954d4e6d949bb3055c470bc47a5dc141093bd81cf1445c7ad0f9', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/projects_xml_owner_guard.rb' => '34ef6f37f0b4b889ad7cd77dc9fa9e62180af8a048da45bcb5300e49990c0222', # gitleaks:allow -- public source SHA-256
+      'lib/redmine/projects_xml_owner_guard.rb' => '41cf284671837182efb1b5dfec01df0bdf406d283cb8cce07a397a692c18a83f', # gitleaks:allow -- public source SHA-256
       'lib/redmine/sudo_mode.rb' => '67b387c23c01b5f9b38eb34a797c66334c4a068bd3c595a34bb4ad0da83a2b21', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/tracker_xml_owner_guard.rb' => 'ccb22f5f9695369cd8b1ff178d0b94e06dadb56f5081e77954440a43618bf664', # gitleaks:allow -- public source SHA-256
+      'lib/redmine/tracker_xml_owner_guard.rb' => '1855e77d20e6fdc75d3797a5d607bdad6a8f6f8e32a0a682ad18635f1acf7200', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/api_template_handler.rb' => '845549c27cf86acc68f0b8bdde7282e7a68a1e11fcb6baa77e21b506c213fbbc', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/builders.rb' => '7df3dd257f0c5ecdb2af6edcd14e9dff56945bb4e84bc8a1edb266786d53fe97', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273', # gitleaks:allow -- public source SHA-256
-      'python_tests/test_python_front_controller.py' => 'b6f5b2b03288d9f14e37f83f1cf239a9efb144c169639c383a465862f0231ef6', # gitleaks:allow -- public source SHA-256
+      'python_tests/test_python_front_controller.py' => '044ef544cf5378ef2c8c04c89a5e5b7fe3e47264d39f5af83ca3b6a61efc7c3e', # gitleaks:allow -- public source SHA-256
       'python_tests/test_python_project_route.py' => '64a15850948aedb1e98e150e03f92aa2719034cbdf98f96edf5f8186ea042386', # gitleaks:allow -- public source SHA-256
       'python_tests/test_python_projects_index_route.py' => '4b4c8dc208edb317917a58c264aa228c471706742bb4f409a5b6e8ceef079499', # gitleaks:allow -- public source SHA-256
       'python_tests/test_python_projects_xml_route.py' => 'a068608c6a99b44a1c278845d64329b6902a56b1387f2adc4e2bf73fa1c81a3c', # gitleaks:allow -- public source SHA-256
@@ -72,7 +72,7 @@ module Redmine
       'test/integration/api_test/python_project_route_test.rb' => '98d2896d4890aeed5d9acc3ba9159ddcee3f2e58cd70e422c9677e104aa64061', # gitleaks:allow -- public source SHA-256
       'test/integration/api_test/python_projects_index_route_test.rb' => 'ade5164d62ff6f737deb32da8a988657ab8364598a13327d7c07c7041cd3e857', # gitleaks:allow -- public source SHA-256
       'test/integration/api_test/python_projects_xml_route_test.rb' => 'b7003caa78e37aaf9cecf04188854f75ff5c58963b0fc0aacced02700c61e37e', # gitleaks:allow -- public source SHA-256
-      'tools/python_front_controller.py' => 'eb45a710b114c6b7721c0035c2e9ad8caf957a96541ec4a7541ddf2d3027e4f1', # gitleaks:allow -- public source SHA-256
+      'tools/python_front_controller.py' => '99234da4895470a453a5f0ffc6b4c6fbeeb9944eb77bcf7ce315b3c50c245808', # gitleaks:allow -- public source SHA-256
       'tools/python_puma_transport.py' => 'e3bfd37f7a7ad1b7226836030201ba6c67ec36cee905225af8676386c8d549a4', # gitleaks:allow -- public source SHA-256
       'tools/python_project_detail_xml_route.py' => 'fda9c6f7ed23e4400aa70084d224bd100a64f31eb35b3697886d6eafb0160628', # gitleaks:allow -- public source SHA-256
       'tools/python_project_route.py' => 'fc8515f9944e54546bd9f802c6150a3042f189b55df591d095f2ad9ce7a4c5c3', # gitleaks:allow -- public source SHA-256

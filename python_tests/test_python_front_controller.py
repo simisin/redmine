@@ -11355,6 +11355,28 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         for request in self.backend.requests:
             self.assertIn((ISSUE_STATUS_XML_PREFLIGHT_HEADER, front.issue_status_xml_owner_token), request["headers"])
 
+    async def test_reference_xml_rejects_mixed_approvals_on_either_leg(self):
+        try:
+            with patch.dict(os.environ, TZ="UTC"):
+                time.tzset()
+                for route, path in (("issue_status_xml", b"/issue_statuses.xml"),
+                                    ("tracker_xml", b"/trackers.xml")):
+                    _, front, approval = getattr(self, f"prepare_{route}_owner")()
+                    mixed = (204, approval[1] + [(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"approved")],
+                             [b""])
+                    for leg in (1, 2):
+                        with self.subTest(route=route, leg=leg):
+                            self.backend.requests.clear()
+                            self.backend.scripted_responses = [approval] * (leg - 1) + [mixed]
+                            output = await self.request(
+                                front=front, method="GET", path=path, query=b"", chunks=[b""],
+                                headers=self.tracker_xml_headers(),
+                            )
+                            self.assert_xml_fail_closed(output, leg)
+                            self.assertEqual(0, getattr(front, f"{route}_owned_responses"))
+        finally:
+            time.tzset()
+
     async def test_issue_status_xml_owner_rejects_ambiguous_204_and_preserves_plugin_native(self):
         _, front, approval = self.prepare_issue_status_xml_owner()
         ordinary_204 = (204, [(b"cache-control", b"no-store")], [b""])

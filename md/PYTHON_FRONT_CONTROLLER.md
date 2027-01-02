@@ -2,7 +2,7 @@
 
 The Python ASGI front controller forwards existing Redmine HTTP and WebSocket traffic to Rails over a private Unix socket. Authentication, sessions, CSRF, authorization, database writes, and unchanged Ruby plugins still execute in Rails. This is a migration entry point, not a completed Python rewrite.
 
-**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver status JSON and four optional reference lists. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the test-only two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
+**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver status JSON, four additional JSON lists and five XML lists. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
 
 ## Supervised HTTP listener check
 
@@ -243,8 +243,22 @@ The supervisor generates a distinct credential for each list at boot.
 Each request uses the same narrow header and authentication rules as status
 JSON. An enumeration with a custom field stays on Rails. The supervisor
 reports separate completed response counts at shutdown. Omit the option
-and restart to restore status-only service. The ordinary CLI and XML routes
-remain on Rails.
+and restart to disable these four lists.
+
+#### Reference XML lists
+
+Add `--reference-xml` to the HTTPS command or pass `reference_xml=True`
+to `supervised_issue_status_front`. This enables `/issue_statuses.xml`,
+`/trackers.xml`, `/enumerations/issue_priorities.xml`,
+`/enumerations/document_categories.xml` and `/enumerations/time_entry_activities.xml`.
+The two options work independently. Status JSON remains enabled in this
+service. The ordinary CLI keeps all lists on Rails.
+
+Each format and list has a separate credential and completion count.
+A custom field on an enumeration keeps both formats of that list on Rails.
+The supervisor verifies the Puma peer before sending a Python response.
+To disable XML, omit the XML option and restart the service. No data
+migration is needed.
 
 #### Request eligibility
 
@@ -255,10 +269,11 @@ for a Rails baseline, then send a qualifying anonymous request. Compare the
 body and check the Python completion count at shutdown. Keep the SQL and
 authorization checks active during initialization.
 
-Only a bodyless, query-free anonymous GET to an enabled JSON path with the
+Only a bodyless, query-free anonymous GET to an enabled JSON or XML path with the
 exact public Host and `Accept-Encoding: identity` qualifies. A single
-User-Agent and Accept of application/json or */* are optional. Other
-requests, including cookies, API keys, conditional headers, XML and other
+User-Agent and a single Accept header are optional. Accept must be `*/*`,
+`application/json` for JSON or `application/xml` for XML. Other requests,
+including cookies, API keys, conditional headers, mismatched formats and other
 paths, receive ordinary Rails handling. The shared owner gate remains closed.
 
 Rails verifies the anonymous principal, authorization, settings, callbacks,
@@ -270,7 +285,7 @@ failed read results in an empty 502 without replay. The route counter changes
 only on completed Python delivery. System libraries remain an operator trust
 assumption. Do not run untrusted code under the supervisor account.
 
-This pilot owns one JSON response representation while Rails remains an authentication and plugin sidecar. It has no PostgreSQL or MySQL owner mode, no plugin-owned JSON fields, and no ownership of XML, HTML, writes, issue data, or other API routes. The independent serializer is compared with real Rails responses in the SQLite test database; deployment-specific data and plugin behavior still require their own gates before broadening ownership.
+The supervised lists require plugin-free SQLite. Rails still handles authentication. HTML, writes and other API routes remain on Rails. Verify deployment-specific data before enabling any list.
 
 Maintainer rule for collection candidates: cap rows and text before materialization, bind reader arguments without a placeholder record ID, preserve Rails and plugin fields, and require complete byte equality after Rails authorization. An invalid API key can still receive an anonymous success when global login is optional; test that behavior and required-login denial against real Rails. Do not count a promoted response as Python route ownership.
 
@@ -294,9 +309,9 @@ A missing linked status or changed runtime profile prevents approval. A malforme
 
 ### Opt-in Python tracker XML owner
 
-Set `REDMINE_PYTHON_FRONT_TRACKERS_XML_OWNER=1`, `REDMINE_PYTHON_FRONT_TRACKERS_XML_SQLITE_DB` to an absolute guarded live SQLite path, and distinct `REDMINE_PYTHON_FRONT_TRACKERS_XML_OWNER_TOKEN` in both Rails and the front. Set the matching Rails owner flag and `REDMINE_PYTHON_FRONT_TRACKERS_XML_PUBLIC_HOST`, with `TZ=UTC`. Only canonical anonymous, credential-free, query-free, empty-body `GET /trackers.xml` with exactly one `Accept-Encoding: identity` value is eligible. Rails completes its ordinary authentication, authorization, callbacks, and tracker selection before a private bodyless 204 binds the ordered trackers, linked status, description, and enabled core fields to a typed digest. The front verifies one query-only SQLite snapshot and obtains an identical second approval before emitting Builder-equivalent XML with the native private cache policy, weak ETag, length, content type, and stable security headers.
+Use the [supervised reference XML option](#reference-xml-lists). Only canonical anonymous, credential-free, query-free, empty-body `GET /trackers.xml` with exactly one `Accept-Encoding: identity` value is eligible. Rails completes its ordinary authentication, authorization, callbacks, and tracker selection before a private bodyless 204 binds the ordered trackers, linked status, description, and enabled core fields to a typed digest. The front verifies one query-only SQLite snapshot and obtains an identical second approval before emitting Builder-equivalent XML with the native private cache policy, weak ETag, length, content type, and stable security headers.
 
-The standard production front uses one ordinary unmarked Rails request for installed or registered plugins and other ineligible requests. In the test-only marked XML protocol, a native non-204 Rails response, including an authorization denial on the second leg, passes through once. An unmarked 204 on a marked leg, malformed private approval, failed or stale SQLite/WAL snapshot, or a missed deadline after a marked private 204 fails closed with a bodyless 502 and no unmarked replay. All client-supplied `X-Redmine-Python-Trackers-Xml-*` headers are stripped. The existing `/trackers.json` owner and shadow route remain independent. Disable the XML owner flag and restart the front to roll back without changing data. Production activation and the unchanged Ruby-plugin compatibility matrix require separate evidence.
+The standard production front uses one ordinary unmarked Rails request for installed or registered plugins and other ineligible requests. In the marked XML protocol, a native non-204 Rails response, including an authorization denial on the second leg, passes through once. An unmarked 204 on a marked leg, malformed private approval, failed or stale SQLite/WAL snapshot, or a missed deadline after a marked private 204 fails closed with a bodyless 502 and no unmarked replay. All client-supplied `X-Redmine-Python-Trackers-Xml-*` headers are stripped. The existing `/trackers.json` owner and shadow route remain independent. Remove the XML option and restart the front to roll back without changing data. Production activation and the unchanged Ruby-plugin compatibility matrix require separate evidence.
 
 ## Opt-in Python issue priority list response
 

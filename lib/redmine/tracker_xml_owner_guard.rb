@@ -4,12 +4,14 @@
 
 require 'digest'
 require 'rack/etag'
+require 'redmine/reference_list_profile'
 require 'redmine/views/builders'
 
 module Redmine
   module TrackerXmlOwnerGuard
     CONTROLLER_SHA256 = '5b1ae4554903acb34f9945540622c64da3d5bfef91333ebad98ea91bc87e20b2'
     SOURCE_SHA256 = {
+      'lib/redmine/reference_list_profile.rb' => 'd05e2fce0d8e7558f77109cbb2ec88873791e7fe142f9f0e2ff0b7187a98b690',
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/tracker.rb' => '9fa3fcab4a71af532914f65af964a98d5129b85e703bc4730354db86ee6e104f',
       'app/models/issue_status.rb' => '14990adb7b02b091117f3121f5948092bf95ebb625101da2fbe7e1ede1f9ec08',
@@ -101,6 +103,8 @@ module Redmine
     end
 
     def self.current?(controller)
+      return false unless Redmine::ReferenceListProfile.hooks_match?
+
       controller_file = Rails.root.join('app/controllers/trackers_controller.rb').to_s
       return false unless Digest::SHA256.file(controller_file).hexdigest == CONTROLLER_SHA256
       return false unless SOURCE_SHA256.all? do |file, digest|

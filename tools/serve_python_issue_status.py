@@ -16,7 +16,7 @@ import uvicorn
 
 from git_host_ingress_gateway import read_private_key, require_private_file
 from python_issue_status_supervisor import supervised_issue_status_front
-from python_puma_launcher import REFERENCE_JSON_ROUTES
+from python_puma_launcher import REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES
 from python_puma_release import ReleasePin
 
 
@@ -29,6 +29,8 @@ def _options(argv):
     parser.add_argument("--public-host", required=True)
     parser.add_argument("--reference-json", action="store_true",
                         help="also serve anonymous tracker and enumeration JSON")
+    parser.add_argument("--reference-xml", action="store_true",
+                        help="also serve anonymous status, tracker and enumeration XML")
     parser.add_argument("--listen", type=ipaddress.ip_address, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8443)
     for name in ("release", "gemfile", "lock"):
@@ -82,7 +84,8 @@ def main(argv=None) -> None:
             public_host=args.public_host, release_pin=ReleasePin(args.release_sha256),
             gemfile_sha256=args.gemfile_sha256, lock_sha256=args.lock_sha256,
             secret_key_base=secret.decode("ascii"), output=sys.stderr.buffer,
-            bundle_path=args.bundle_path, gem_paths=tuple(args.gem_path), reference_json=args.reference_json,
+            bundle_path=args.bundle_path, gem_paths=tuple(args.gem_path),
+            reference_json=args.reference_json, reference_xml=args.reference_xml,
         ))
         server = _server(app, args)
         if not stopping:
@@ -91,8 +94,11 @@ def main(argv=None) -> None:
                 raise RuntimeError("HTTPS server failed to start")
         print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",
               file=sys.stderr)
-        if args.reference_json:
-            for name in REFERENCE_JSON_ROUTES:
+        for enabled, routes in ((args.reference_json, REFERENCE_JSON_ROUTES),
+                                (args.reference_xml, REFERENCE_XML_ROUTES)):
+            if not enabled:
+                continue
+            for name in routes:
                 count = getattr(app, f"{name}_owned_responses")
                 print(f"Completed Python {name} responses: {count}", file=sys.stderr)
 

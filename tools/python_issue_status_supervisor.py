@@ -15,7 +15,7 @@ from typing import BinaryIO, Iterator
 
 from python_front_controller import PythonFrontController, ProxyLimits, valid_public_host
 from python_project_route import _owned_file, _sqlite_file
-from python_puma_launcher import REFERENCE_JSON_ROUTES, launch_puma
+from python_puma_launcher import REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES, launch_puma
 from python_puma_release import ReleasePin
 
 
@@ -49,7 +49,7 @@ def _database_reader(database: Path, expected: tuple[int, int]) -> Iterator[None
 
 
 class _StatusFront(PythonFrontController):
-    """Use only individually configured JSON candidates. Keep the shared gate closed."""
+    """Use only individually configured reference lists. Keep the shared gate closed."""
 
     def __init__(self, *, child, ruby, database, socket, host, token, reference_tokens, limits):
         references = {}
@@ -64,7 +64,7 @@ class _StatusFront(PythonFrontController):
         self._socket_id = _socket_identity(socket)
         self._database_id = _sqlite_file(database)[0]
 
-    def _verify_supervised_json_peer(self) -> None:
+    def _verify_supervised_peer(self) -> None:
         child = self._http_puma_child
         if (child.poll() is not None
                 or not (Path("/proc") / str(child.pid) / "exe").samefile(self._ruby)
@@ -73,15 +73,15 @@ class _StatusFront(PythonFrontController):
                 or child.poll() is not None):
             raise OSError("Supervised status peer changed")
 
-    def _supervised_status_request(self, headers):
+    def _supervised_reference_request(self, headers, media_type: bytes) -> bool:
         values = dict(headers)
         if (len(headers) != len(values)
                 or values.keys() - {b"host", b"accept", b"accept-encoding", b"user-agent"}
                 or values.get(b"host") != self.public_host
                 or values.get(b"accept-encoding") != b"identity"
-                or values.get(b"accept", b"*/*") not in (b"*/*", b"application/json")):
+                or values.get(b"accept", b"*/*") not in (b"*/*", media_type)):
             return False
-        self._verify_supervised_json_peer()
+        self._verify_supervised_peer()
         return True
 
 
@@ -91,18 +91,21 @@ def supervised_issue_status_front(
     release_pin: ReleasePin, gemfile_sha256: str, lock_sha256: str,
     secret_key_base: str, output: BinaryIO, bundle_path: Path | None = None,
     gem_paths: tuple[Path, ...] = (), limits: ProxyLimits | None = None,
-    reference_json: bool = False,
+    reference_json: bool = False, reference_xml: bool = False,
 ) -> Iterator[PythonFrontController]:
     """Own one production Puma until the caller finishes serving the ASGI front."""
-    if (type(reference_json) is not bool or type(release_pin) is not ReleasePin or not release_pin.protected
+    if type(reference_json) is not bool or type(reference_xml) is not bool:
+        raise ValueError("Expected boolean reference list options")
+    if (type(release_pin) is not ReleasePin or not release_pin.protected
             or not public_host.isascii() or not valid_public_host(public_host)
             or public_host != public_host.lower() or os.environ.get("TZ") != "UTC"):
         raise ValueError("Expected a protected release, canonical host and UTC")
     paths = dict(root=root, ruby=ruby, bundle_path=bundle_path, gem_paths=gem_paths)
     token = secrets.token_urlsafe(48).encode("ascii")
-    reference_tokens = {
-        name: secrets.token_urlsafe(48).encode("ascii") for name in REFERENCE_JSON_ROUTES
-    } if reference_json else {}
+    routes = (REFERENCE_JSON_ROUTES if reference_json else ()) + (
+        REFERENCE_XML_ROUTES if reference_xml else ()
+    )
+    reference_tokens = {name: secrets.token_urlsafe(48).encode("ascii") for name in routes}
     database_id = database.stat()
     child = launch_puma(
         **paths, database=database, socket=socket, output=output,

@@ -49,9 +49,9 @@ module Redmine
       "lib/redmine/plugin.rb" => "72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4", # gitleaks:allow -- public source SHA-256
       "lib/redmine/plugin_loader.rb" => "2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2", # gitleaks:allow -- public source SHA-256
       "lib/redmine/preparation.rb" => "3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/project_detail_xml_owner_guard.rb" => "a9c9bbf6a258714cb605878e330fae45d1eae2b94fe24cfae92c84c8f937f44d", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/project_detail_xml_owner_guard.rb" => "e275c4add12bd2c450a9a5bdc6aba2b0e084648a81d35beaaee34e36ce356f8e", # gitleaks:allow -- public source SHA-256
       "lib/redmine/project_jump_box.rb" => "e5dc6e7dfe44954d4e6d949bb3055c470bc47a5dc141093bd81cf1445c7ad0f9", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/projects_xml_owner_guard.rb" => "34ef6f37f0b4b889ad7cd77dc9fa9e62180af8a048da45bcb5300e49990c0222", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/projects_xml_owner_guard.rb" => "41cf284671837182efb1b5dfec01df0bdf406d283cb8cce07a397a692c18a83f", # gitleaks:allow -- public source SHA-256
       "lib/redmine/reaction.rb" => "4ceead4c855c4c05d26c72d90615feeb64b616d3cb401f32eaba0f0e01ef1b31", # gitleaks:allow -- public source SHA-256
       "lib/redmine/sudo_mode.rb" => "67b387c23c01b5f9b38eb34a797c66334c4a068bd3c595a34bb4ad0da83a2b21", # gitleaks:allow -- public source SHA-256
       "lib/redmine/views/api_template_handler.rb" => "845549c27cf86acc68f0b8bdde7282e7a68a1e11fcb6baa77e21b506c213fbbc", # gitleaks:allow -- public source SHA-256
@@ -59,7 +59,7 @@ module Redmine
       "lib/redmine/views/builders/structure.rb" => "33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b", # gitleaks:allow -- public source SHA-256
       "lib/redmine/views/builders/xml.rb" => "a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273", # gitleaks:allow -- public source SHA-256
       "requirements-python-front-controller.txt" => "fe2a5f9ba6f9faa2479f79407d46077f59c4957f6a1e49158553ac54bd604b70", # gitleaks:allow -- public source SHA-256
-      "tools/python_front_controller.py" => "eb45a710b114c6b7721c0035c2e9ad8caf957a96541ec4a7541ddf2d3027e4f1", # gitleaks:allow -- public source SHA-256
+      "tools/python_front_controller.py" => "99234da4895470a453a5f0ffc6b4c6fbeeb9944eb77bcf7ce315b3c50c245808", # gitleaks:allow -- public source SHA-256
       "tools/python_puma_transport.py" => "e3bfd37f7a7ad1b7226836030201ba6c67ec36cee905225af8676386c8d549a4", # gitleaks:allow -- public source SHA-256
       "tools/python_news_index_route.py" => "06ba9ebe6d3560b501d3ff7fdd7d1b0361959253a25209b0577824c18c25b8e7", # gitleaks:allow -- public source SHA-256
       "tools/python_news_route.py" => "7b0a2b06219d77b85f10a879c54e1404387f7b2bd851cd8a939b6655890daf8f", # gitleaks:allow -- public source SHA-256

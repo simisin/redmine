@@ -5,13 +5,12 @@
 require 'digest'
 require 'rack/etag'
 require 'redmine/issue_status_xml_owner_guard'
-require 'redmine/reference_json_profile'
 require 'redmine/views/builders'
 
 module Redmine
   module IssueStatusJsonOwnerGuard
     SOURCE_SHA256 = {
-      'lib/redmine/reference_json_profile.rb' => '7693f50459cbe75f03714121ac7da746480a253ff81d8717ca1031c423766e5b',
+      'lib/redmine/reference_list_profile.rb' => 'd05e2fce0d8e7558f77109cbb2ec88873791e7fe142f9f0e2ff0b7187a98b690',
       'lib/redmine/plugin_loader.rb' => '2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2',
       'lib/redmine/plugin.rb' => '72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4',
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
@@ -27,8 +26,6 @@ module Redmine
 
     def self.current?(controller)
       return false unless Redmine::IssueStatusXmlOwnerGuard.current?(controller)
-
-      return false unless Redmine::ReferenceJsonProfile.current?
 
       return false unless SOURCE_SHA256.all? do |file, digest|
         Digest::SHA256.file(Rails.root.join(file)).hexdigest == digest
