@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from python_puma_launcher import launch_puma  # noqa: E402
+from python_puma_release import ReleasePin, release_digest  # noqa: E402
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux supervision only")
@@ -71,6 +72,22 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(env["GEM_PATH"], str(self.root))
         self.assertTrue(args["start_new_session"] and args["close_fds"])
         self.assertEqual(args["umask"], 0o077)
+
+    def test_changed_gem_blocks_launch_before_ruby_runs(self):
+        for directory in ("app", "lib", "vendor", "deps"):
+            (self.root / directory).mkdir()
+        (self.root / "config.ru").touch()
+        gem = self.root / "deps/puma.rb"
+        gem.write_text("original")
+        self.options.update(bundle_path=self.root / "deps", gem_paths=())
+        digest = release_digest(root=self.root, ruby=self.options["ruby"],
+                                bundle_path=self.root / "deps", protected=False)
+        pin = ReleasePin(digest, protected=False)
+        gem.write_text("changed")
+        self.refused(release_pin=pin)
+        gem.write_text("original")
+        launch_puma(**self.options, release_pin=pin)
+        self.spawn.assert_called_once()
 
     def test_rejects_plugins_and_implicit_code(self):
         for name in ("plugins/example", "plugins/.hidden", "Gemfile.local",

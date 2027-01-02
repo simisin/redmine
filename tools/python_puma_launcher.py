@@ -12,6 +12,8 @@ import subprocess
 import sys
 from typing import BinaryIO
 
+from python_puma_release import ReleasePin
+
 
 def _path(path: Path, *, directory: bool = False) -> None:
     if (not path.is_absolute() or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+", str(path))
@@ -44,7 +46,8 @@ def _check_bundle(root: Path, gemfile_sha256: str, lock_sha256: str) -> None:
 def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
                 gemfile_sha256: str, lock_sha256: str, secret_key_base: str,
                 output: BinaryIO, bundle_path: Path | None = None,
-                gem_paths: tuple[Path, ...] = ()) -> subprocess.Popen[bytes]:
+                gem_paths: tuple[Path, ...] = (),
+                release_pin: ReleasePin | None = None) -> subprocess.Popen[bytes]:
     """Return an owned child. The supervisor handles readiness, logs and shutdown."""
     if sys.platform != "linux" or os.geteuid() == 0:
         raise ValueError("An unprivileged Linux supervisor is required")
@@ -80,6 +83,9 @@ def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
         for directory in gem_paths:
             _path(directory, directory=True)
         env["GEM_PATH"] = os.pathsep.join(map(str, gem_paths))
+
+    if release_pin is not None:
+        release_pin.verify(root=root, ruby=ruby, bundle_path=bundle_path, gem_paths=gem_paths)
 
     # Load Puma using this interpreter and its frozen bundle without a PATH
     # search for a separate executable or a user-supplied Puma config file.

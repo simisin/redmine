@@ -39,9 +39,33 @@ Puma config discovery and refuses plugin directories and local overrides.
 The caller owns readiness, lifetime and cleanup. Wait for the private UDS,
 pass the returned child to `http_puma_child`, and stop and reap the process
 group on failure or shutdown. Keep the normal plugin-enabled Rails service
-for installations with plugins. The launcher checks files at startup only.
-It cannot establish an immutable release, attest installed gems or authorize
-a Python route. Do not derive trusted deployment hashes from the running tree.
+for installations with plugins.
+
+### Verifying the installed release
+
+During trusted installation, call `python_puma_release.release_digest` at the
+final absolute paths with the same `root`, `ruby`, `bundle_path` and ordered
+`gem_paths` that the supervisor will use. Specify at least one gem or bundle
+root. Store the expected digest separately from the worker. Pass
+`release_pin=ReleasePin(expected_digest)` to `launch_puma` and repeat
+`pin.verify_child(child, **paths)` after socket readiness before accepting
+traffic. This checks the running executable through Linux `/proc`.
+On a mismatch stop and reap the child. Never regenerate a trusted pin from
+the live application to recover a failed check.
+
+The digest covers Ruby, Gemfile, Gemfile.lock, config.ru and all entries
+in app, config, lib, plugins, vendor and the explicit gem and bundle roots.
+It includes path names, modes and file contents. The default check requires
+root ownership without group or other write permission throughout these
+trees and their ancestors. Use separate writable storage for runtime data.
+Links, special files, more than 100,000 entries, depth above 64 or more than
+2 GiB of measured file data cause rejection.
+
+Omitting the pin retains the legacy manifest-only check. The test fixture
+uses `protected=False` on a disposable writable tree for drift detection.
+Neither mode grants Python route ownership. These point-in-time checks do
+not cover system shared libraries, implicit gem paths, interpreter defaults,
+runtime hook registration or changes after verification.
 
 ## Run in a disposable environment first
 
