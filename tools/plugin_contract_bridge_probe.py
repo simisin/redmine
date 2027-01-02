@@ -1099,11 +1099,11 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
             response = await _owner_front(front, deadline, observed, OwnerRequestSpec(path=path))
             require(native.status_code == response.status == 200 and response.body == native.content,
                     f"reference-{name}-parity")
-            require(len(observed) == (2 if eligible else 1) and all(
+            require(len(observed) == (0 if eligible else 1) and all(
                 item[:2] == ("GET", path.encode("ascii")) and
                 [key for key in item[2] if key.startswith(b"x-redmine-python-")] == [marker]
                 for item in observed
-            ), f"reference-{name}-approvals")
+            ), f"reference-{name}-first-read")
             headers = httpx.Headers(response.headers)
             require(all(headers.get(key) == native.headers.get(key) for key in
                         ("etag", "content-type", "content-length", "cache-control")) and
@@ -1180,8 +1180,7 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
             require(native.status_code == promoted.status == 200 and
                     promoted.body == native.content and promoted.promotions == 1,
                     "supervised-status-promotion")
-            require(len(observed) == 2 and all(item[3] for item in observed),
-                    "supervised-status-approvals")
+            require(not observed and front.direct_responses == 1, "supervised-status-first-read")
             headers = httpx.Headers(promoted.headers)
             require(all(headers.get(name) == native.headers.get(name) for name in
                         ("etag", "content-type", "content-length", "cache-control")) and
@@ -1201,21 +1200,34 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
             observed.clear()
             again = await _owner_front(front, probe.run_deadline, observed)
             require(not observed and again.promotions == 2 and again.body == native.content
-                    and front.direct_responses == 1, "supervised-status-direct")
+                    and front.direct_responses == 2, "supervised-status-direct")
             await supervised_reference_control(front, socket, probe.run_deadline)
-            require(front.direct_responses == 12, "supervised-direct-count")
+            require(front.direct_responses == 24, "supervised-direct-count")
             observed.clear()
             other = OwnerRequestSpec(extra_headers=((b"user-agent", b"other-client"),))
-            await _owner_front(front, probe.run_deadline, observed, other)
-            require(len(observed) == 2 and front.direct_responses == 12, "supervised-profile-isolation")
-            # A commit on a different connection must invalidate even unchanged response bytes.
-            with closing(sqlite3.connect(database)) as writer, writer:
-                writer.execute("CREATE TABLE direct_probe_generation (id INTEGER)")
-                writer.execute("DROP TABLE direct_probe_generation")
-            observed.clear()
-            refreshed = await _owner_front(front, probe.run_deadline, observed)
-            require(len(observed) == 2 and refreshed.body == native.content and front.direct_responses == 12,
-                    "supervised-generation-change")
+            alternate = await _owner_front(front, probe.run_deadline, observed, other)
+            require(not observed and alternate.body == native.content and front.direct_responses == 25,
+                    "supervised-new-client")
+            # Compare a fresh database generation against an unmarked native response.
+            with closing(sqlite3.connect(database)) as writer:
+                original = writer.execute("SELECT name FROM issue_statuses WHERE id=1").fetchone()[0]
+                try:
+                    with writer:
+                        writer.execute("UPDATE issue_statuses SET name=? WHERE id=1", ('進行中 & <open> "Ω"',))
+                    async with _direct_client(socket) as direct:
+                        updated = await _request(direct, "GET", OWNER_PATH, deadline=probe.run_deadline,
+                                                 headers=_owner_headers())
+                    refreshed = await _owner_front(front, probe.run_deadline, observed)
+                    require(not observed and refreshed.body == updated.content != native.content
+                            and front.direct_responses == 26, "supervised-generation-change")
+                finally:
+                    with writer:
+                        writer.execute("UPDATE issue_statuses SET name=? WHERE id=1", (original,))
+            # The existing supervised protocol still handles an unavailable direct read.
+            with mock.patch.object(front._direct_reads, "read", return_value=None):
+                fallback = await _owner_front(front, probe.run_deadline, observed)
+            require(len(observed) == 2 and all(item[3] for item in observed) and fallback.body == native.content
+                    and front.direct_responses == 26, "supervised-status-approvals")
             # A maintenance write without updated_on must override a stale Rails cache.
             with closing(sqlite3.connect(database)) as writer:
                 try:
@@ -1225,7 +1237,7 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                     denied = await _owner_front(front, probe.run_deadline, observed)
                     require(denied.status == 401 and not denied.body and
                             httpx.Headers(denied.headers).get("www-authenticate") == 'Basic realm="Redmine API"'
-                            and denied.promotions == refreshed.promotions and front.direct_responses == 12,
+                            and denied.promotions == fallback.promotions and front.direct_responses == 26,
                             "supervised-login-required")
                 finally:
                     with writer:

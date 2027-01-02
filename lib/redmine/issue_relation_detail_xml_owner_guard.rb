@@ -9,7 +9,7 @@ require 'redmine/views/builders/xml'
 module Redmine
   module IssueRelationDetailXmlOwnerGuard
     SOURCE_SHA256 = Redmine::VersionDetailXmlOwnerGuard::SOURCE_SHA256.merge(
-      'lib/redmine/version_detail_xml_owner_guard.rb' => '2f39a7b67a419ec8e88acd1b70bc5ba43f7a750b13d1650456b4626af76cb3a5',
+      'lib/redmine/version_detail_xml_owner_guard.rb' => 'e687777c0c87a3c2949050672d74652bc85a20c9f985844d115e6eab9346c9fc',
       'app/controllers/issue_relations_controller.rb' => 'fec8b4d009ede3bed30575b3d839ecb8fd6f724f80653e6e760377fd3722c981',
       'app/models/issue.rb' => '50f3ba9711f1fe084bacefe8731837d07ce51adcd4cc31fd3ba474a98136eee8',
       'app/models/issue_relation.rb' => 'e7235f316241b3ff6b2e1793d33cc854386a92164dbc0ea6b2d5e83cac078e90',

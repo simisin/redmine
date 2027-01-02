@@ -3193,6 +3193,10 @@ class PythonFrontController:
     ) -> bool:
         return False
 
+    def _count_reference(self, reference: str) -> None:
+        counter = f"{reference}_owned_responses"
+        setattr(self, counter, getattr(self, counter) + 1)
+
     def _verify_supervised_peer(self) -> None:
         """The supervised front checks the peer again before sending Python bytes."""
 
@@ -8387,6 +8391,48 @@ class PythonFrontController:
             }:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
+            # Only these candidates survived the existing per-format admission checks.
+            reference = None
+            if json_owner_candidate:
+                reference = "issue_status"
+            elif tracker_json_candidate:
+                reference = "trackers"
+            elif issue_priorities_xml_candidate:
+                reference = "issue_priorities_xml"
+            elif enumeration_xml_candidate:
+                reference = ("document_categories_xml" if target == DOCUMENT_CATEGORIES_XML_PATH
+                             else "time_entry_activities_xml")
+            elif issue_priorities_json_candidate:
+                reference = "issue_priorities"
+            elif time_entry_activities_json_candidate:
+                reference = "time_entry_activities"
+            elif document_categories_json_candidate:
+                reference = "document_categories"
+            elif xml_owner_candidate:
+                reference = "issue_status_xml"
+            elif tracker_xml_candidate:
+                reference = "tracker_xml"
+            elif roles_xml_candidate:
+                reference = "roles_json" if role_json else "roles_xml"
+            elif role_detail_xml_candidate is not None:
+                reference = "role_detail_json" if role_json else "role_detail_xml"
+            response_deadline = asyncio.get_running_loop().time() + self.limits.response_seconds
+            direct = self._direct_reads
+            if reference is not None and direct is not None:
+                async with asyncio.timeout_at(response_deadline):
+                    result = await direct.read(target, SCALAR_READ_SECONDS)
+                    if result is not None:
+                        response_headers, response_body = result
+                        self._verify_supervised_peer()
+                        response_headers = self._response_headers(response_headers)
+                        if len(response_body) > self.limits.response_bytes:
+                            raise ProxyUpstreamError
+                        await send({"type": "http.response.start", "status": 200, "headers": response_headers})
+                        started = True
+                        await send({"type": "http.response.body", "body": response_body})
+                        self._count_reference(reference)
+                        self.direct_responses += 1
+                        return
             request_headers = forwarded
             if owner_route is not None:
                 request_headers = forwarded + [
@@ -8403,47 +8449,9 @@ class PythonFrontController:
             async with httpx.AsyncClient(
                 transport=transport, trust_env=False, timeout=timeout
             ) as client:
-                response_deadline = (
-                    asyncio.get_running_loop().time() + self.limits.response_seconds
-                )
                 async with asyncio.timeout_at(response_deadline):
-                    # Only these candidates survived the existing per-format admission checks.
-                    reference = None
-                    if json_owner_candidate:
-                        reference = "issue_status"
-                    elif tracker_json_candidate:
-                        reference = "trackers"
-                    elif issue_priorities_xml_candidate:
-                        reference = "issue_priorities_xml"
-                    elif enumeration_xml_candidate:
-                        reference = ("document_categories_xml" if target == DOCUMENT_CATEGORIES_XML_PATH
-                                     else "time_entry_activities_xml")
-                    elif issue_priorities_json_candidate:
-                        reference = "issue_priorities"
-                    elif time_entry_activities_json_candidate:
-                        reference = "time_entry_activities"
-                    elif document_categories_json_candidate:
-                        reference = "document_categories"
-                    elif xml_owner_candidate:
-                        reference = "issue_status_xml"
-                    elif tracker_xml_candidate:
-                        reference = "tracker_xml"
-                    elif roles_xml_candidate:
-                        reference = "roles_json" if role_json else "roles_xml"
-                    elif role_detail_xml_candidate is not None:
-                        reference = "role_detail_json" if role_json else "role_detail_xml"
                     if reference is not None:
-                        direct = self._direct_reads
-                        key = direct.begin(target, peer, headers) if direct is not None else None
-                        result = await direct.read(key, SCALAR_READ_SECONDS) if key is not None else None
-                        if result is not None:
-                            response_headers, response_body = result
-                            self._verify_supervised_peer()
-                            self._response_headers(response_headers)
-                            if len(response_body) > self.limits.response_bytes:
-                                raise ProxyUpstreamError
-                            reply = 200, response_headers, response_body, True
-                        elif json_owner_candidate:
+                        if json_owner_candidate:
                             reply = await self._issue_status_json_reply(
                                 client, url, forwarded, response_deadline,
                             )
@@ -8492,7 +8500,7 @@ class PythonFrontController:
                                 as_json=role_json,
                             )
                         status, response_headers, response_body, owned = reply
-                        if direct is not None and result is None and status == 200:
+                        if direct is not None and status == 200:
                             denial = direct.login_denial()
                             if denial is not None:
                                 status, denial_headers = denial
@@ -8502,12 +8510,7 @@ class PythonFrontController:
                         started = True
                         await send({"type": "http.response.body", "body": response_body})
                         if owned:
-                            counter = f"{reference}_owned_responses"
-                            setattr(self, counter, getattr(self, counter) + 1)
-                            if result is not None:
-                                self.direct_responses += 1
-                            elif key is not None:
-                                direct.remember(key, response_headers, response_body)
+                            self._count_reference(reference)
                         return
                     if queries_xml_candidate:
                         query_status, query_headers, query_body, query_owned = (

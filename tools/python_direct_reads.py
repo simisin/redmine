@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Re-render verified public API responses without making a new Puma request."""
+"""Render eligible public reference APIs without a Rails round trip."""
 
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
-from dataclasses import dataclass
 from email.utils import formatdate
 import hashlib
 from pathlib import Path
@@ -14,13 +12,12 @@ import time
 import uuid
 
 from python_catalog import ApiDisabled, ENUMERATIONS, LoginRequired, catalog_document, public_snapshot
-from python_core_memberships import ROLE_PATH, read_roles
-from python_core_projects import ProjectNotFound, ProjectUnavailable
+from python_core_memberships import ROLE_PATH, role_document
+from python_core_projects import ProjectNotFound
 from python_project_route import _owned_file, _sqlite_file
 
 
-MAX_OBSERVATIONS = 256
-LIFETIME_SECONDS = 30
+MAX_BODY_BYTES = 64 * 1024
 _CATALOG = {
     f"/{prefix}{name}.{fmt}".encode(): (name, fmt)
     for prefix, names in (("", ("issue_statuses", "trackers")), ("enumerations/", ENUMERATIONS))
@@ -34,31 +31,20 @@ _SECURITY = {
     b"x-permitted-cross-domain-policies": b"none",
     b"referrer-policy": b"strict-origin-when-cross-origin",
 }
-_DYNAMIC = {b"date", b"x-request-id", b"x-runtime"}
-
-
-@dataclass(frozen=True)
-class ReadKey:
-    target: bytes
-    profile: bytes
-    version: int
-
-
-@dataclass(frozen=True)
-class Observation:
-    digest: bytes
-    expires: float
 
 
 def _render(database: Path, target: bytes) -> bytes:
-    # Both standalone readers authorize and select in a fresh read-only transaction.
-    if target in _CATALOG:
-        with public_snapshot(database) as db:
-            return catalog_document(db, *_CATALOG[target])
-    route = ROLE_PATH.fullmatch(target.decode("ascii"))
-    if route is None:
-        raise ValueError("Unknown reference target")
-    return read_roles(database, route, b"")
+    # Authorize, check native-only cases and render in one read-only transaction.
+    with public_snapshot(database) as db:
+        user = db.execute("SELECT lastname FROM users WHERE type='AnonymousUser' LIMIT 1").fetchone()
+        if user is None or user["lastname"] != "Anonymous":
+            raise ValueError("Unsupported anonymous principal")
+        if target in _CATALOG:
+            return catalog_document(db, *_CATALOG[target], supervised=True)
+        route = ROLE_PATH.fullmatch(target.decode("ascii"))
+        if route is None or (route["id"] and route["id"].startswith("0")):
+            raise ValueError("Unknown reference target")
+        return role_document(db, route, None, b"", ordinary_only=True)
 
 
 def _stable(target: bytes, body: bytes, digest: bytes) -> dict[bytes, bytes]:
@@ -80,8 +66,7 @@ class DirectReads:
         self.reader = reader
         self._identity = _sqlite_file(database)
         self._paths = (database, Path(f"{database}-wal"), Path(f"{database}-shm"))
-        self._known: OrderedDict[ReadKey, Observation] = OrderedDict()
-        # Never wait for a writer on the event loop. A busy observer disables reuse.
+        # Never wait for a writer on the event loop. A busy observer disables direct reads.
         reader.execute("PRAGMA busy_timeout = 0")
         reader.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
 
@@ -114,52 +99,21 @@ class DirectReads:
                 return self.reader.execute("PRAGMA data_version").fetchone()[0]
         except sqlite3.Error:
             pass
-        self._known.clear()
         return None
 
-    def begin(self, target: bytes, peer: bytes, headers: list[tuple[bytes, bytes]]) -> ReadKey | None:
+    async def read(self, target: bytes, timeout: float) -> tuple[list[tuple[bytes, bytes]], bytes] | None:
+        started = time.monotonic()
         version = self._version()
         if version is None:
             return None
-        profile = hashlib.sha256(peer)
-        for name, value in headers:
-            profile.update(b"\0" + name + b"\0" + value)
-        return ReadKey(target, profile.digest(), version)
-
-    def remember(self, key: ReadKey, headers: list[tuple[bytes, bytes]], body: bytes) -> None:
-        """Called only after both approvals and a complete, successfully sent response."""
-        digest = hashlib.sha256(body).digest()
-        stable = {name: value for name, value in headers if name not in _DYNAMIC}
-        if len(dict(headers)) != len(headers) or stable != _stable(key.target, body, digest):
-            return
-        if self._version() != key.version:
-            return
-        self._known[key] = Observation(digest, time.monotonic() + LIFETIME_SECONDS)
-        self._known.move_to_end(key)
-        if len(self._known) > MAX_OBSERVATIONS:
-            self._known.popitem(last=False)
-
-    async def read(self, key: ReadKey, timeout: float) -> tuple[list[tuple[bytes, bytes]], bytes] | None:
-        started = time.monotonic()
-        known = self._known.get(key)
-        if known is None:
-            return None
-        if started >= known.expires:
-            self._known.pop(key, None)
-            return None
         try:
-            body = await asyncio.wait_for(asyncio.to_thread(_render, self.database, key.target), timeout)
-        except (ApiDisabled, LoginRequired, ProjectNotFound, ProjectUnavailable, sqlite3.Error,
-                OSError, ValueError, OverflowError, TypeError):
-            body = None
-        # A concurrent request may already have established a new observation.
-        if self._known.get(key) is not known:
+            body = await asyncio.wait_for(asyncio.to_thread(_render, self.database, target), timeout)
+        except (ApiDisabled, LoginRequired, ProjectNotFound, sqlite3.Error, OSError, ValueError,
+                OverflowError, TypeError):
             return None
-        if (body is None or hashlib.sha256(body).digest() != known.digest
-                or self._version() != key.version or time.monotonic() >= known.expires):
-            self._known.pop(key, None)
+        if len(body) > MAX_BODY_BYTES or self._version() != version:
             return None
-        headers = _stable(key.target, body, known.digest)
+        headers = _stable(target, body, hashlib.sha256(body).digest())
         headers[b"date"] = formatdate(usegmt=True).encode("ascii")
         headers[b"x-request-id"] = str(uuid.uuid4()).encode("ascii")
         headers[b"x-runtime"] = f"{time.monotonic() - started:.6f}".encode("ascii")

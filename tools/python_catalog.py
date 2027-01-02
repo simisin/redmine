@@ -115,9 +115,9 @@ def _statuses(db: sqlite3.Connection) -> list[dict]:
     ]
 
 
-def _trackers(db: sqlite3.Connection) -> list[dict]:
+def _trackers(db: sqlite3.Connection, *, supervised: bool = False) -> list[dict]:
     rows = db.execute(
-        "SELECT t.id, t.name, t.position, t.description, t.fields_bits, "
+        "SELECT t.id, t.name, t.position, t.description, t.fields_bits, t.default_status_id, "
         "s.id AS status_id, s.name AS status_name FROM trackers t "
         "LEFT JOIN issue_statuses s ON t.default_status_id = s.id ORDER BY t.position LIMIT ?",
         (MAX_ROWS + 1,),
@@ -125,10 +125,14 @@ def _trackers(db: sqlite3.Connection) -> list[dict]:
     trackers = []
     for row in _ordered(rows):
         tracker = _identity(row)
+        if supervised and row["default_status_id"] != row["status_id"]:
+            raise ValueError("Missing tracker default status")
         if row["status_id"] is not None:
             tracker["default_status"] = {
                 "id": _id(row["status_id"]), "name": _text(row["status_name"], required=True),
             }
+            if supervised and not tracker["default_status"]["name"].strip():
+                raise ValueError("Blank tracker default status name")
         tracker["description"] = _text(row["description"])
         tracker["enabled_standard_fields"] = _core_fields(row["fields_bits"])
         trackers.append(tracker)
@@ -1271,14 +1275,21 @@ def account_snapshot(path: Path, *, record_token_use: bool, operation: WriteOper
     return _snapshot(path, anonymous=False, record_token_use=record_token_use, operation=operation)
 
 
-def catalog_document(db: sqlite3.Connection, root: str, format_name: str) -> bytes:
+def catalog_document(db: sqlite3.Connection, root: str, format_name: str, *, supervised: bool = False) -> bytes:
     """Render a shared catalog in the caller's authorized transaction."""
     if root not in ITEM_NAMES or format_name not in ("json", "xml"):
         raise ValueError("Unknown catalog")
     if root == "issue_statuses":
         items = _statuses(db)
     elif root == "trackers":
-        items = _trackers(db)
+        items = _trackers(db, supervised=supervised)
     else:
-        items = _enumerations(db, ENUMERATIONS[root])
+        model = ENUMERATIONS[root]
+        if supervised and db.execute(
+            "SELECT 1 FROM custom_fields WHERE type=? LIMIT 1", (model + "CustomField",)
+        ).fetchone():
+            raise ValueError("Enumeration custom fields require Rails")
+        items = _enumerations(db, model)
+    if supervised and any(not item["name"].strip() for item in items):
+        raise ValueError("Blank catalog name")
     return document(root, items, format_name)
