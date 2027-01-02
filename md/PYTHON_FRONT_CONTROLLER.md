@@ -4,6 +4,24 @@ The Python ASGI front controller forwards existing Redmine HTTP and WebSocket tr
 
 **Current production state:** Rails serves every public route. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the test-only two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
 
+## Supervised HTTP listener check
+
+On Linux a supervisor running the front in the same process can pass its own
+live single-process Puma `subprocess.Popen` handle as `http_puma_child` to
+`PythonFrontController`. Each ordinary upstream HTTP request opens a new
+Unix connection. Before sending headers or a body the front checks the
+listener PID and effective UID through `SO_PEERCRED` and polls the child.
+A mismatch or a stopped child produces an empty 502 without an unchecked
+retry. Recreate the front with the new child on restart. Keep HTTPX and
+HTTPCore pins in sync with the transport tests when upgrading.
+
+The CLI does not accept PIDs or enable this option. Git ingress and WebSocket
+connections use separate transports. Socket activation, shared listeners,
+worker pools and descriptor passing are outside this check. It identifies
+the listener only. It cannot attest to the code, launch environment,
+dependencies, plugins or process that ultimately handles a request.
+Production owner promotion remains disabled.
+
 ## Run in a disposable environment first
 
 Install the pinned runtime packages:

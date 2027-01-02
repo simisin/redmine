@@ -11,6 +11,7 @@ import ipaddress
 import os
 import re
 import stat
+import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -32,6 +33,7 @@ from git_host_ingress_gateway import (
     reconciliation_evidence_path,
     require_private_file,
 )
+from python_puma_transport import SupervisedPumaTransport
 from python_issue_categories_route import (
     IssueCategoriesRouteUnavailable,
     issue_category_detail_json,
@@ -1139,6 +1141,7 @@ class PythonFrontController:
         self,
         *,
         puma_socket: Path,
+        http_puma_child: subprocess.Popen | None = None,
         public_host: str,
         limits: ProxyLimits | None = None,
         git_gateway: GitHostIngressGateway | None = None,
@@ -2546,6 +2549,7 @@ class PythonFrontController:
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Issue relation detail owner database is invalid") from exc
         self.puma_socket = puma_socket
+        self._http_puma_child = http_puma_child
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
         self.git_gateway = git_gateway
@@ -3165,6 +3169,11 @@ class PythonFrontController:
             or details.st_mode & 0o077
         ):
             raise OSError("Puma socket and parent must be private and process-owned")
+
+    def _http_transport(self) -> httpx.AsyncBaseTransport:
+        if self._http_puma_child is not None:
+            return SupervisedPumaTransport(self.puma_socket, self._http_puma_child)
+        return httpx.AsyncHTTPTransport(uds=str(self.puma_socket), trust_env=False)
 
     def _owner_admitted(self) -> bool:
         return False
@@ -8386,9 +8395,7 @@ class PythonFrontController:
                 headers=request_headers,
                 content=body_stream() if first_chunk or more else None,
             )
-            transport = httpx.AsyncHTTPTransport(
-                uds=str(self.puma_socket), trust_env=False
-            )
+            transport = self._http_transport()
             timeout = self._upstream_timeout()
             async with httpx.AsyncClient(
                 transport=transport, trust_env=False, timeout=timeout

@@ -88,6 +88,10 @@ registered plugins and its fixture route must return 404. The same request with
 the fixture plugin loaded must return native Rails bytes with zero promotions.
 The final plugin-loaded Puma boot repeats core issue creation and verifies the
 persisted hook result through the Python front.
+The issue status controls bind ordinary upstream HTTP connections to the
+single-process Puma child that the probe started. After the plugin-free
+child exits, a front with its stale handle must return an empty 502 against
+the replacement socket before the new child's plugin fallback is checked.
 A wrong owner token must fail the test-only positive control; CI runs that real
 negative case as a separate check. This probe does not certify production
 Python owner promotion. All owned processes, sockets and databases are
