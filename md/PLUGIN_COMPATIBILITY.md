@@ -64,12 +64,17 @@ data before certifying compatibility.
 ## Real Puma and Python front contract probe
 
 The SQLite/Ruby 3.3 CI job runs `tools/plugin_contract_bridge_probe.py` after
-the Rails suite. To run the same bounded check locally after generating an
-ignored `Gemfile.lock` and installing the pinned Python requirements:
+the Rails suite. Use a complete ignored `Gemfile.lock` for the SQLite
+adapter. Resolve missing checksums with `bundle lock --add-checksums`
+before running the probe. The production child uses frozen Bundler mode.
 
 ```sh
 python3 -m pip install -r requirements-python-front-controller.txt
-python3 tools/plugin_contract_bridge_probe.py
+# Use an owner-only directory under non-group/world-writable ancestors.
+# Keep the path short enough for the Unix socket.
+bridge_tmp="$(mktemp -d "$HOME/bridge.XXXXXXXX")"
+TMPDIR="$bridge_tmp" python3 tools/plugin_contract_bridge_probe.py
+rmdir -- "$bridge_tmp"
 ```
 
 The probe creates a private disposable worktree and two independent SQLite
@@ -92,6 +97,11 @@ The issue status controls bind ordinary upstream HTTP connections to the
 single-process Puma child that the probe started. After the plugin-free
 child exits, a front with its stale handle must return an empty 502 against
 the replacement socket before the new child's plugin fallback is checked.
+The probe also starts a separate production-mode Puma on the disposable
+SQLite database with a fresh secret. It requires identical issue status JSON
+from native Rails, a single unmarked supervised HTTP request and the direct
+Python renderer. The fixture uses local build inputs for consistency checks.
+It establishes neither release provenance nor deployment readiness.
 A wrong owner token must fail the test-only positive control; CI runs that real
 negative case as a separate check. This probe does not certify production
 Python owner promotion. All owned processes, sockets and databases are

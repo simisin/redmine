@@ -81,6 +81,11 @@ jobs:
             python_tests.test_python_front_controller.PythonFrontControllerTest.test_default_admission_keeps_adjacent_owner_families_on_ruby \
             python_tests.test_python_front_controller.PythonFrontControllerTest.test_default_admission_closes_every_owner_candidate \
             python_tests.test_python_front_controller.PythonFrontControllerTest.test_private_marker_send_sites_match_reviewed_inventory
+          # Production Active Storage requires non-writable ancestors.
+          bridge_tmp="$(sudo mktemp -d /var/redmine-bridge.XXXXXXXX)"
+          sudo chown "$(id -u):$(id -g)" "$bridge_tmp"
+          trap 'rmdir -- "$bridge_tmp"' EXIT
+          export TMPDIR="$bridge_tmp"
           "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" tools/plugin_contract_bridge_probe.py
           set +e
           negative_output="$("$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" tools/plugin_contract_bridge_probe.py --inject-wrong-token 2>&1)"

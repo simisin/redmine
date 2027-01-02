@@ -22,6 +22,27 @@ the listener only. It cannot attest to the code, launch environment,
 dependencies, plugins or process that ultimately handles a request.
 Production owner promotion remains disabled.
 
+### Starting a dedicated production peer
+
+A Linux supervisor can use `launch_puma` from `tools/python_puma_launcher.py`
+to start a single plugin-free production child. Supply canonical absolute
+paths for the trusted deployment root, Ruby interpreter, private SQLite
+database and unused socket in an owner-only directory. Use plain filesystem
+paths without URI options. Pass explicit gem directories or a Bundler path
+with the frozen bundle installed, including Puma from the test group.
+Use static SQLite database configuration, independently approved SHA-256
+values for Gemfile and Gemfile.lock, a persistent 64-byte hex-encoded Rails
+secret and a private output stream. Keep the deployment and gems read-only
+to the worker. The launcher starts with an explicit environment, disables
+Puma config discovery and refuses plugin directories and local overrides.
+
+The caller owns readiness, lifetime and cleanup. Wait for the private UDS,
+pass the returned child to `http_puma_child`, and stop and reap the process
+group on failure or shutdown. Keep the normal plugin-enabled Rails service
+for installations with plugins. The launcher checks files at startup only.
+It cannot establish an immutable release, attest installed gems or authorize
+a Python route. Do not derive trusted deployment hashes from the running tree.
+
 ## Run in a disposable environment first
 
 Install the pinned runtime packages:

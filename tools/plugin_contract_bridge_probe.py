@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import hashlib
 import json
 import os
 import secrets
@@ -25,6 +26,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from python_issue_status_route import issue_status_json
+from python_puma_launcher import launch_puma
 from python_front_controller import (
     ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER,
     ISSUE_STATUS_JSON_COUNT_HEADER,
@@ -241,9 +244,10 @@ def _cleanup_worker(kind: str, scratch: Path) -> int:
     try:
         if kind == "mask":
             logs = list(scratch.glob("*.raw"))
-            rails_log = scratch / "source/log/test.log"
-            if rails_log.exists():
-                logs.append(rails_log)
+            for name in ("test.log", "production.log"):
+                rails_log = scratch / "source/log" / name
+                if rails_log.exists():
+                    logs.append(rails_log)
             require(len(logs) <= 32, "raw-log-count")
             for path in logs:
                 _redact_and_scan(path)
@@ -537,14 +541,42 @@ class Probe:
                 cwd=self.worktree, env=self._env(database, plugin=plugin),
                 output=output,
             )
+        return self._wait_for_puma(process, socket)
+
+    def start_production(self, database: Path, socket: Path) -> subprocess.Popen[bytes]:
+        _duration(self.run_deadline, 45, "whole-probe-deadline")
+        ruby = shutil.which("ruby")
+        require(ruby is not None, "ruby-unavailable")
+        bundle = os.environ.get("BUNDLE_PATH")
+        paths = os.environ.get("GEM_PATH", "").split(os.pathsep)
+        with self._log("puma-production") as output:
+            process = launch_puma(
+                root=self.worktree, ruby=Path(ruby).resolve(), database=database,
+                socket=socket, output=output, secret_key_base=secrets.token_hex(64),
+                gemfile_sha256=hashlib.sha256((self.source / "Gemfile").read_bytes()).hexdigest(),
+                lock_sha256=hashlib.sha256(self.lock_file.read_bytes()).hexdigest(),
+                bundle_path=Path(bundle).resolve() if bundle else None,
+                gem_paths=tuple(Path(p).resolve() for p in paths if p and Path(p).is_dir()),
+            )
+        self.processes.append(process)
+        self.active_groups.add(process.pid)
+        return self._wait_for_puma(process, socket, production=True)
+
+    def _wait_for_puma(self, process: subprocess.Popen[bytes],
+                       socket: Path, *, production: bool = False) -> subprocess.Popen[bytes]:
         deadline = time.monotonic() + _duration(
             self.run_deadline, 45, "whole-probe-deadline"
         )
         while time.monotonic() < deadline:
             require(process.poll() is None, "puma-exited")
             if socket.exists():
-                os.chmod(socket, 0o600)
-                require(stat.S_ISSOCK(socket.stat().st_mode), "socket-kind")
+                details = socket.lstat()
+                require(stat.S_ISSOCK(details.st_mode), "socket-kind")
+                if production:
+                    require(details.st_uid == os.geteuid() and
+                            stat.S_IMODE(details.st_mode) == 0o600, "production-socket-mode")
+                else:
+                    os.chmod(socket, 0o600)
                 return process
             time.sleep(0.1)
         raise ProbeError("puma-start-timeout")
@@ -986,6 +1018,24 @@ async def loaded_control(socket: Path, database: Path, positive_native: bytes,
     require(hook_app.issue_status_owned_responses == 0, "loaded-hook-promotion")
 
 
+async def production_status_control(probe: Probe, database: Path, socket: Path) -> None:
+    child = probe.start_production(database, socket)
+    app = PythonFrontController(puma_socket=socket, public_host=HOST,
+                                http_puma_child=child, limits=PROBE_LIMITS)
+    async with _direct_client(socket) as direct:
+        native = await _request(direct, "GET", OWNER_PATH, deadline=probe.run_deadline,
+                                headers=_owner_headers())
+    observed: list[tuple] = []
+    forwarded = await _owner_front(app, probe.run_deadline, observed)
+    require(native.status_code == forwarded.status == 200, "production-status-code")
+    require(native.content == forwarded.body == issue_status_json(database),
+            "production-status-bytes")
+    require(len(observed) == 1 and forwarded.promotions == 0 and
+            not any(name.startswith(b"x-redmine-python-") for name in observed[0][2]),
+            "production-status-ownership")
+    probe.stop_puma(child, socket)
+
+
 async def run_probe(probe: Probe) -> None:
     direct_db, front_db = probe.prepare()
     sockets = probe.scratch / "sockets"
@@ -1006,6 +1056,7 @@ async def run_probe(probe: Probe) -> None:
                                           deadline=probe.run_deadline,
                                           inject_wrong_token=probe.inject_wrong_token)
     probe.stop_puma(plugin_free, front_socket)
+    await production_status_control(probe, front_db, front_socket)
     plugin_loaded = probe.start_puma("puma-plugin-loaded", front_db, plugin=True,
                                       socket=front_socket)
     stale = _owner_app(front_socket, front_db, TOKEN, child=plugin_free, test_only=False)
