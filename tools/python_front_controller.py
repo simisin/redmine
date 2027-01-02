@@ -2980,6 +2980,10 @@ class PythonFrontController:
         self.wiki_private_index_owned_responses = 0
         self.wiki_detail_owned_responses = 0
         self.wiki_revision_owned_responses = 0
+        self.wiki_start_owned_responses = 0
+        self.wiki_start_xml_owned_responses = 0
+        self.wiki_detail_xml_owned_responses = 0
+        self.wiki_revision_xml_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0

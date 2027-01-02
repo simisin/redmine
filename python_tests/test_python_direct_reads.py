@@ -41,6 +41,14 @@ class ReferenceRequestTests(unittest.TestCase):
             "time_entries": ("time_entry_index", "time_entry_index_xml"),
             "projects/1/time_entries": ("project_time_entry_index", "project_time_entry_index_xml"),
             "time_entries/2": ("time_entry_detail", "time_entry_detail_xml"),
+            "projects/1/versions": ("versions", "project_versions_index_xml"),
+            "versions/3": ("version_detail", "version_detail_xml"),
+            "projects/example/issue_categories": ("issue_categories", "issue_categories_index_xml"),
+            "issue_categories/4": ("issue_category_detail", "issue_category_detail_xml"),
+            "projects/1/wiki/index": ("wiki_index", "wiki_index_xml"),
+            "projects/1/wiki": ("wiki_start", "wiki_start_xml"),
+            "projects/example/wiki/Intro": ("wiki_detail", "wiki_detail_xml"),
+            "projects/example/wiki/Guide/3": ("wiki_revision", "wiki_revision_xml"),
             "queries": ("queries_index", "queries_xml"),
             "projects": ("projects_index", "projects_xml"),
             "projects/1/memberships": ("memberships_index", "memberships_index_xml"),
@@ -75,6 +83,41 @@ class ReferenceRequestTests(unittest.TestCase):
                     b"UPPER", b"a/b", b"a%20b"):
             self.assertIsNone(self.match(b"/projects/" + key + b".json"))
         self.assertIsNone(self.match(b"/projects.json?key=other", extra=(header,)))
+
+    def test_resource_metadata_and_wiki_revisions(self):
+        no_meta = ((b"x-redmine-nometa", b"1"),)
+        for target in (b"/projects/1/versions.xml", b"/projects/example/issue_categories.json"):
+            self.assertTrue(self.match(target).selection.show_count)
+            self.assertFalse(self.match(target + b"?nometa=1").selection.show_count)
+            self.assertFalse(self.match(target, extra=no_meta).selection.show_count)
+        for path in (b"/versions/1.json", b"/issue_categories/2.xml", b"/projects/1/wiki/index.json",
+                     b"/projects/1/wiki.json", b"/projects/1/wiki/Guide/2.xml"):
+            self.assertIsNone(self.match(path, extra=no_meta))
+            self.assertIsNone(self.match(path + b"?nometa=1"))
+        revision = self.match(b"/projects/1/wiki.json?version=2&include=attachments")
+        self.assertEqual("wiki_revision", revision.counter)
+        self.assertTrue(revision.selection.attachments)
+        self.assertEqual("2", revision.selection.version)
+        for target in (b"/versions/01.xml", b"/versions/9223372036854775808.json", b"/issue_categories/0.xml",
+                       b"/projects/01/versions.json", b"/projects/ONE/wiki.xml", b"/projects/1/wiki/new.xml",
+                       b"/projects/1/wiki/date_index.json", b"/projects/1/wiki/export.xml",
+                       b"/projects/1/wiki/Guide/0.json", b"/projects/1/wiki/Guide/2.json?version=1",
+                       b"/projects/1/wiki.xml?version=01", b"/projects/1/wiki.xml?version=1&version=2",
+                       b"/projects/1/wiki.json?include=authors", b"/projects/1/versions.json?limit=1"):
+            with self.subTest(target=target):
+                self.assertIsNone(self.match(target))
+
+    def test_only_canonical_encoded_wiki_titles_match_the_decoded_request(self):
+        target = b"/projects/1/wiki/%E8%A8%AD%E8%A8%88%20A.xml"
+        path = "/projects/1/wiki/設計 A.xml"
+        self.assertEqual("wiki_detail_xml", self.match(target, path=path).counter)
+        self.assertIsNone(self.match(target))
+        self.assertIsNone(self.match(target, path=path.replace("A", "B")))
+        for encoded, decoded in (("%41", "A"), ("A%2FB", "A/B"), ("%252F", "%2F"), ("%3F", "?"),
+                                 ("%5C", "\\"), ("%00", "\x00"), ("%23", "#"), ("%69ndex", "index")):
+            with self.subTest(encoded=encoded):
+                self.assertIsNone(self.match(f"/projects/1/wiki/{encoded}.json".encode(),
+                                             path=f"/projects/1/wiki/{decoded}.json"))
 
     def test_time_and_saved_query_profiles(self):
         request = self.match(b"/projects/ecookbook/time_entries.xml?user_id=me&limit=5&page=2")
