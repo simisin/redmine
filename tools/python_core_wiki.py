@@ -194,36 +194,57 @@ def wiki_item(db, project, page, resolve, version=None):
     return item
 
 
+@dataclass(frozen=True)
+class WikiQuery:
+    route: re.Match[str]
+    version: str | None
+    attachments: bool
+
+    @classmethod
+    def parse(cls, route: re.Match[str], query: bytes, *, strict=False) -> WikiQuery:
+        params = query_parameters(query, {"version", "include"})
+        if strict and route["version"] and "version" in params:
+            raise InvalidProjectQuery
+        version = route["version"] or params.get("version")
+        if version is not None and not re.fullmatch(r"[0-9]{1,19}", version):
+            raise InvalidProjectQuery
+        includes = {v.strip() for v in params.get("include", "").split(",") if v.strip()}
+        if includes - {"attachments"}:
+            raise InvalidProjectQuery
+        return cls(route, version, "attachments" in includes)
+
+
 def read_wiki(path: Path, route: re.Match[str], query: bytes, nometa: bool,
               origin: str, thumbnails: str, language: bytes,
               credential: tuple[bytes, bytes] | None = None) -> bytes | WikiRedirect:
-    params = query_parameters(query, {"version", "include"})
-    version = route["version"] or params.get("version")
-    if version is not None and not re.fullmatch(r"[0-9]{1,19}", version):
-        raise InvalidProjectQuery
-    includes = {v.strip() for v in params.get("include", "").split(",") if v.strip()}
-    if includes - {"attachments"}:
-        raise InvalidProjectQuery
+    selection = WikiQuery.parse(route, query)
     with resource_snapshot(path, credential) as (db, caller):
-        project = project_row(db, route["key"], caller)
-        wiki = project_wiki(db, project)
-        granted = resource_permissions(db, project, "wiki", caller)
-        wiki_id = _id(wiki["id"])
-        title = route["title"]
-        if not title or not title.strip():
-            title = _text(wiki["start_page"], required=True)
-        page = _page(db, wiki_id, title)
-        if page is None:
-            redirect = _redirect(db, wiki_id, title, origin, route["version"], caller)
-            if redirect:
-                return redirect
-        if version is not None and "view_wiki_edits" not in granted:
-            raise ProjectUnavailable if caller else LoginRequired
-        if page is None:
-            raise ProjectNotFound
-        page_id = _id(page["id"])
-        resolve = author_resolver(db, language, caller)
-        item = wiki_item(db, project, page, resolve, version)
-        if includes:
-            add_attachments(db, "WikiPage", {page_id: item}, origin, thumbnails, resolve)
-        return document("wiki_page", item, route["format"])
+        return wiki_document(db, selection, caller, origin, thumbnails, language)
+
+
+def wiki_document(db, selection: WikiQuery, caller: Caller | None, origin: str,
+                  thumbnails: str | None, language: bytes) -> bytes | WikiRedirect:
+    """Resolve the current page or the permitted stored revision for this caller."""
+    route, version = selection.route, selection.version
+    project = project_row(db, route["key"], caller)
+    wiki = project_wiki(db, project)
+    granted = resource_permissions(db, project, "wiki", caller)
+    wiki_id = _id(wiki["id"])
+    title = route["title"]
+    if not title or not title.strip():
+        title = _text(wiki["start_page"], required=True)
+    page = _page(db, wiki_id, title)
+    if page is None:
+        redirect = _redirect(db, wiki_id, title, origin, route["version"], caller)
+        if redirect:
+            return redirect
+    if version is not None and "view_wiki_edits" not in granted:
+        raise ProjectUnavailable if caller else LoginRequired
+    if page is None:
+        raise ProjectNotFound
+    page_id = _id(page["id"])
+    resolve = author_resolver(db, language, caller)
+    item = wiki_item(db, project, page, resolve, version)
+    if selection.attachments:
+        add_attachments(db, "WikiPage", {page_id: item}, origin, thumbnails, resolve)
+    return document("wiki_page", item, route["format"])

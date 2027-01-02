@@ -229,13 +229,11 @@ reaping Puma. Restart the ordinary front and Rails together to roll back.
 
 #### Direct reference reads
 
-With no feature flags, the protected HTTPS command enables 40 JSON and XML
-representations. These cover the 14 catalog and role representations
-described below, project and membership lists and details, global and
-project issue lists, issue details and issue relation lists and details. They also
-cover global and project time entry lists, time entry details and saved
-query lists. For embedded use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
-proxy and the embedding defaults are unchanged.
+The protected HTTPS command enables 56 JSON and XML representations by
+default. They cover reference data, roles, projects, memberships, issues,
+relations, time entries, saved queries, versions, issue categories and Wiki
+pages. For embedded use, pass `direct=True` to `supervised_issue_status_front`.
+The ordinary proxy and the embedding defaults are unchanged.
 
 1. On the approved plugin-free Redmine installation, a canonical
    GET or HEAD can run entirely in Python from the first request. The service checks
@@ -308,7 +306,27 @@ time query, pass its `query_id` to a time entry list. A blank `sort` preserves
 the saved order. Access is checked
 again when applying the query or revalidating an ETag.
 
-All 40 representations support a single `X-Redmine-API-Key` header
+Use `/projects/{project}/versions.json` or `/projects/{project}/issue_categories.json`
+for lists and `/versions/{id}.json` or `/issue_categories/{id}.json` for details.
+All four routes also accept XML. A shared version can appear on a project
+without granting access to its owning project. Details require access to the
+owner. Version hours require time tracking permission. List metadata follows
+the `nometa` query parameter or the `X-Redmine-Nometa` header.
+
+Wiki reads support JSON and XML on these paths:
+
+- `/projects/{project}/wiki/index.json` lists pages.
+- `/projects/{project}/wiki.json` reads the start page.
+- `/projects/{project}/wiki/{title}.json` reads a named page.
+- `/projects/{project}/wiki/{title}/{version}.json` reads a stored revision.
+  Use `?version=2` on a start or named page for the same revision check.
+
+Reading a revision requires permission to view Wiki edits. Use canonical
+UTF-8 URL encoding for page titles. Redirects and attachment metadata
+requiring native thumbnail checks go to Rails. For supported pages,
+`?include=attachments` builds download links from the approved HTTPS origin.
+
+All 56 representations support a single `X-Redmine-API-Key` header
 with 40 lowercase hexadecimal characters. Python checks the active account
 and key in the same transaction as the data. Only keys with a usage
 timestamp less than 55 seconds old qualify. This leaves a margin before

@@ -139,6 +139,12 @@ entry details and saved queries. It changes the worker under an own-hours
 role, then transfers a private query to another user. Old ETags must stop
 matching and denied requests must reach the unmarked Rails peer.
 
+The project resource probe checks shared versions, category assignees and
+Wiki pages against native responses. It tests removal of version sharing,
+a changed assignee and loss of access to private details. It also verifies
+that revoking Wiki history access invalidates a revision request while the
+current page remains readable. Rails handles redirects and image previews.
+
 A simulated unavailable Python read on the original profile must restore two marked approvals.
 Activities with custom fields, built-in roles and missing records must each
 receive a single native response with no Python counter increment.

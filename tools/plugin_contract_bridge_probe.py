@@ -22,7 +22,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -102,7 +102,7 @@ class OwnerRequestSpec:
         return {
             "type": "http", "scheme": self.scheme, "root_path": "",
             "method": self.method, "raw_path": path.encode(),
-            "path": path, "query_string": query.encode(),
+            "path": unquote(path), "query_string": query.encode(),
             "headers": [*headers, *self.extra_headers],
             "client": self.peer,
         }
@@ -1158,9 +1158,83 @@ def supervised_checker(compare, label):
         try:
             return await compare(spec, status, expected_direct=direct)
         except ProbeError as error:
-            raise ProbeError(f"{label}-{case} {error}") from error
+            raise ProbeError(f"{label} case {case} {error}") from error
 
     return check
+
+
+async def supervised_resource_control(compare, writer: sqlite3.Connection, key: str) -> None:
+    """Verify the target project's lists and the owning project's detail permissions."""
+    check = supervised_checker(compare, "resource")
+    auth = ((b"x-redmine-api-key", key.encode()),)
+    for path in (
+        "/projects/1/versions.json", "/projects/subproject1/versions.xml?nometa=1",
+        "/versions/1.json", "/versions/2.xml", "/projects/ecookbook/issue_categories.xml",
+        "/projects/1/issue_categories.json?nometa=1", "/issue_categories/1.json", "/issue_categories/2.xml",
+        "/projects/ecookbook/wiki/index.xml", "/projects/1/wiki/index.json", "/projects/1/wiki.json",
+        "/projects/1/wiki.xml", "/projects/1/wiki/CookBook%20documentation.xml",
+        "/projects/1/wiki/Another_page.json", "/projects/1/wiki/CookBook_documentation/2.xml",
+        "/projects/1/wiki.json?version=2", f"/projects/1/wiki/{quote('Этика_менеджмента')}.json",
+    ):
+        await check(path)
+    await check("/projects/1/versions.xml", ((b"x-redmine-nometa", b"1"),))
+    await check("/projects/1/wiki/CookBook%20documentation.xml?include=attachments", direct=False)
+    await check("/projects/1/wiki/Page_with_an_inline_image.json?include=attachments", direct=False)
+    await check("/projects/1/wiki/Missing.xml", status=404, direct=False)
+    await check("/versions/999999.json", status=404, direct=False)
+    # Version 7 is shared with project 1 but belongs to private project 2.
+    private = {}
+    for path in ("/versions/7.xml", "/issue_categories/3.json", "/projects/2/wiki/index.json",
+                 "/projects/onlinestore/wiki.xml"):
+        await check(path, status=401, direct=False)
+        response = await check(path, auth)
+        conditional = auth + ((b"if-none-match", response["etag"].encode()),)
+        private[path] = conditional
+        await check(path, auth, method="HEAD")
+        await check(path, conditional, 304)
+
+    versions = "/projects/1/versions.json"
+    category = "/issue_categories/1.xml"
+    revision = "/projects/1/wiki/CookBook_documentation/2.json"
+    shared = await check(versions)
+    assigned = await check(category)
+    history = await check(revision)
+    permissions = writer.execute("SELECT permissions FROM roles WHERE id=5").fetchone()[0]
+    require("- :view_wiki_edits" in permissions, "wiki-history-fixture")
+    with writer:
+        redirect = writer.execute(
+            "INSERT INTO wiki_redirects(wiki_id,title,redirects_to,created_on,redirects_to_wiki_id) "
+            "VALUES (1,'Moved_page','Another_page',CURRENT_TIMESTAMP,1)"
+        ).lastrowid
+    try:
+        with writer:
+            # Move the fixture text attachment to a page that has no thumbnail candidates.
+            moved = writer.execute(
+                "UPDATE attachments SET container_type='WikiPage', container_id=2 "
+                "WHERE id=1 AND container_type='Issue' AND container_id=3"
+            )
+            require(moved.rowcount == 1, "wiki-attachment-fixture")
+            writer.execute("UPDATE versions SET sharing='none' WHERE id=7")
+            writer.execute("UPDATE issue_categories SET assigned_to_id=NULL WHERE id=1")
+            writer.execute("UPDATE roles SET permissions=? WHERE id=5", (permissions.replace("- :view_wiki_edits", ""),))
+            writer.execute("UPDATE tokens SET user_id=3 WHERE value=?", (key,))
+        for path, previous in ((versions, shared), (category, assigned)):
+            result = await check(path, ((b"if-none-match", previous["etag"].encode()),))
+            require(previous["etag"] != result["etag"], "resource-visibility")
+        await check(revision, ((b"if-none-match", history["etag"].encode()),), 401, direct=False)
+        await check("/projects/1/wiki/CookBook_documentation.json")
+        await check("/projects/1/wiki/Another_page.json?include=attachments")
+        await check("/projects/1/wiki/Moved_page.json", status=302, direct=False)
+        for path, headers in private.items():
+            await check(path, headers, 403, direct=False)
+    finally:
+        with writer:
+            writer.execute("UPDATE attachments SET container_type='Issue', container_id=3 WHERE id=1")
+            writer.execute("DELETE FROM wiki_redirects WHERE id=?", (redirect,))
+            writer.execute("UPDATE versions SET sharing='system' WHERE id=7")
+            writer.execute("UPDATE issue_categories SET assigned_to_id=2 WHERE id=1")
+            writer.execute("UPDATE roles SET permissions=? WHERE id=5", (permissions,))
+            writer.execute("UPDATE tokens SET user_id=2 WHERE value=?", (key,))
 
 
 async def supervised_time_control(compare, writer: sqlite3.Connection, key: str) -> None:
@@ -1315,7 +1389,7 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
             result = httpx.Headers(actual.headers)
             async with peer.stream(spec.method, spec.path, headers=headers) as native:
                 require(actual.status == native.status_code == status, "http-reference-status")
-                for name in ("etag", "content-type", "content-length", "content-encoding", "cache-control",
+                for name in ("etag", "location", "content-type", "content-length", "content-encoding", "cache-control",
                              "x-frame-options", "x-content-type-options", "referrer-policy"):
                     require(result.get(name) == native.headers.get(name), f"http-reference-{spec.method}-{status}-{name}")
                 content = bytearray()
@@ -1420,6 +1494,7 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
                         "project-key-reuse")
                 await supervised_issue_control(compare, writer, key)
                 await supervised_time_control(compare, writer, key)
+                await supervised_resource_control(compare, writer, key)
                 # Switch the disposable key to an active nonmember, then revoke it.
                 with writer:
                     writer.execute("UPDATE tokens SET user_id=3 WHERE value=?", (key,))
