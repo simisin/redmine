@@ -522,20 +522,39 @@ def relation_document(db: sqlite3.Connection, route: re.Match[str], caller: Call
     return document("relation", relation_item(row), route["format"])
 
 
+@dataclass(frozen=True)
+class QueryCatalog:
+    extension: str
+    params: dict[str, str]
+    nometa: bool
+
+    @classmethod
+    def parse(cls, extension: str, query: bytes, nometa: bool) -> QueryCatalog:
+        params = query_parameters(query, {"type", "page", "offset", "limit", "nometa"})
+        kind = QUERY_TYPES.get(params.get("type", "IssueQuery"))
+        if kind is None:
+            raise InvalidProjectQuery
+        params["type"] = kind
+        pagination(params)
+        return cls(extension, params, nometa)
+
+
 def read_queries(path: Path, extension: str, query: bytes, nometa: bool,
                  credential: tuple[bytes, bytes] | None = None) -> bytes:
-    params = query_parameters(query, {"type", "page", "offset", "limit", "nometa"})
-    kind = QUERY_TYPES.get(params.get("type", "IssueQuery"))
-    if kind is None:
-        raise InvalidProjectQuery
-    params["type"] = kind
+    selection = QueryCatalog.parse(extension, query, nometa)
     with resource_snapshot(path, credential) as (db, caller):
-        projects = set()
-        if kind in ("IssueQuery", "TimeEntryQuery"):
-            access = project_access(db, time_only=kind == "TimeEntryQuery", caller=caller)
-            projects = set(access.trackers) if kind == "IssueQuery" else access.show_hours
-        items, metadata = query_page(db, params, projects, nometa, caller)
-        return document("queries", items, extension, **metadata)
+        return query_document(db, selection, caller)
+
+
+def query_document(db, selection: QueryCatalog, caller: Caller | None) -> bytes:
+    """Apply the query subclass visibility before counting or rendering results."""
+    kind = selection.params["type"]
+    projects = set()
+    if kind in ("IssueQuery", "TimeEntryQuery"):
+        access = project_access(db, time_only=kind == "TimeEntryQuery", caller=caller)
+        projects = set(access.trackers) if kind == "IssueQuery" else access.show_hours
+    items, metadata = query_page(db, selection.params, projects, selection.nometa, caller)
+    return document("queries", items, selection.extension, **metadata)
 
 
 def export_limit(db):

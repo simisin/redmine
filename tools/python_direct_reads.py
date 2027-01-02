@@ -16,9 +16,13 @@ import uuid
 from python_catalog import ApiDisabled, ENUMERATIONS, LoginRequired, catalog_document, public_snapshot
 from python_core_auth import Caller, InvalidCredential, recent_key_snapshot
 from python_core_filter_arrays import InvalidProjectQuery
-from python_core_issues import ISSUE_PATH, RELATION_PATH, IssueQuery, issue_document, relation_document
+from python_core_issues import (
+    ISSUE_PATH, RELATION_PATH, IssueQuery, QueryCatalog, issue_document, query_document, relation_document,
+)
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, MembershipQuery, membership_document, role_document
 from python_core_projects import PROJECT_PATH, ProjectNotFound, ProjectQuery, ProjectUnavailable, project_document
+from python_core_queries import QUERY_PATH
+from python_core_time_entries import TIME_PATH, TimeEntryQuery, time_entry_document
 from python_project_route import _owned_file, _sqlite_file
 
 
@@ -68,22 +72,27 @@ def _canonical_id(value: str) -> bool:
     return not value.startswith("0") and int(value) <= 2**63 - 1
 
 
-Selection = ProjectQuery | MembershipQuery | IssueQuery | None
+Selection = ProjectQuery | MembershipQuery | IssueQuery | TimeEntryQuery | QueryCatalog | None
 
 
 def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, Selection]:
     """Keep URL parameters bound to the route and out of the legacy approval protocol."""
     route = path.decode("ascii")
+    if len(query) > 8192 or re.search(rb"%(?![0-9a-fA-F]{2})|%(?:00|0a|0d)", query, re.I):
+        raise InvalidProjectQuery
+    catalog = QUERY_PATH.fullmatch(route)
+    if catalog:
+        counter = "queries_xml" if catalog[1] == "xml" else "queries_index"
+        return counter, QueryCatalog.parse(catalog[1], query, nometa)
     project = PROJECT_PATH.fullmatch(route)
     member = MEMBERSHIP_PATH.fullmatch(route)
     issue = ISSUE_PATH.fullmatch(route)
-    match = project or member or issue
+    time_entry = TIME_PATH.fullmatch(route)
+    match = project or member or issue or time_entry
     if match:
         key = match["key"]
         if key and (key in ("new", "autocomplete", "bulk_destroy") or key != key.lower()
                     or key.isdigit() and not _canonical_id(key)):
-            raise InvalidProjectQuery
-        if len(query) > 8192 or re.search(rb"%(?![0-9a-fA-F]{2})|%(?:00|0a|0d)", query, re.I):
             raise InvalidProjectQuery
         xml = match["format"] == "xml"
         if project:
@@ -96,6 +105,11 @@ def _selection(path: bytes, query: bytes, nometa: bool) -> tuple[str, Selection]
             return counter, ProjectQuery.parse(project, query, nometa)
         if match["id"] and (nometa or not _canonical_id(match["id"])):
             raise InvalidProjectQuery
+        if time_entry:
+            counter = "project_time_entry_index" if key else "time_entry_index"
+            if time_entry["id"]:
+                counter = "time_entry_detail"
+            return counter + ("_xml" if xml else ""), TimeEntryQuery.parse(time_entry, query, nometa)
         if issue:
             counter = "project_issue_index" if key else "issue_index"
             if issue["id"]:
@@ -157,6 +171,10 @@ class ReferenceRequest:
 
 
 def _document(db: sqlite3.Connection, request: ReferenceRequest, caller: Caller | None) -> bytes:
+    if isinstance(request.selection, QueryCatalog):
+        return query_document(db, request.selection, caller)
+    if isinstance(request.selection, TimeEntryQuery):
+        return time_entry_document(db, request.selection, caller, request.language)
     if isinstance(request.selection, IssueQuery):
         return issue_document(db, request.selection, caller, request.origin, None, request.language)
     if isinstance(request.selection, ProjectQuery):
