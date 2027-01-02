@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Render eligible public reference APIs without a Rails round trip."""
+"""Render eligible project and reference APIs without a Rails round trip."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import formatdate
 import hashlib
 from pathlib import Path
@@ -14,8 +14,9 @@ import time
 import uuid
 
 from python_catalog import ApiDisabled, ENUMERATIONS, LoginRequired, catalog_document, public_snapshot
+from python_core_auth import Caller, InvalidCredential, recent_key_snapshot
 from python_core_memberships import ROLE_PATH, role_document
-from python_core_projects import ProjectNotFound
+from python_core_projects import PROJECT_PATH, ProjectNotFound, ProjectQuery, ProjectUnavailable, project_document
 from python_project_route import _owned_file, _sqlite_file
 
 
@@ -36,7 +37,7 @@ _SECURITY = {
 
 
 _REQUEST_HEADERS = frozenset({
-    b"host", b"accept", b"accept-encoding", b"accept-language", b"user-agent",
+    b"host", b"x-redmine-api-key", b"accept", b"accept-encoding", b"accept-language", b"user-agent",
     b"connection", b"cache-control", b"pragma", b"if-none-match", b"content-length",
     b"sec-fetch-dest", b"sec-fetch-mode", b"sec-fetch-site", b"sec-fetch-user",
     b"sec-ch-ua", b"sec-ch-ua-mobile", b"sec-ch-ua-platform", b"upgrade-insecure-requests",
@@ -69,7 +70,18 @@ def _counter(target: bytes) -> str | None:
         if name == "trackers" and fmt == "xml":
             return "tracker_xml"
         return name if fmt == "json" else name + "_xml"
-    role = ROLE_PATH.fullmatch(target.decode("ascii"))
+    path = target.decode("ascii")
+    project = PROJECT_PATH.fullmatch(path)
+    if project:
+        key = project["key"]
+        if key:
+            if key in ("new", "autocomplete", "bulk_destroy") or key != key.lower():
+                return None
+            if key.isdigit() and (key.startswith("0") or int(key) > 2**63 - 1):
+                return None
+            return "project" if project["format"] == "json" else "project_detail_xml"
+        return "projects_index" if project["format"] == "json" else "projects_xml"
+    role = ROLE_PATH.fullmatch(path)
     if role is None:
         return None
     if role["id"] and (role["id"].startswith("0") or int(role["id"]) > 2**63 - 1):
@@ -82,6 +94,7 @@ class ReferenceRequest:
     counter: str
     head: bool
     validator: bytes | None
+    api_key: bytes | None = field(default=None, repr=False)
 
     def response(self, headers: list[tuple[bytes, bytes]], body: bytes) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
         # Rack::ConditionalGet compares the complete emitted weak tag.
@@ -94,18 +107,29 @@ class ReferenceRequest:
         return 200, headers, body
 
 
-def _render(database: Path, target: bytes) -> bytes:
-    # Authorize, check native-only cases and render in one read-only transaction.
+def _document(db: sqlite3.Connection, target: bytes, caller: Caller | None) -> bytes:
+    if target in _CATALOG:
+        return catalog_document(db, *_CATALOG[target], supervised=True)
+    path = target.decode("ascii")
+    project = PROJECT_PATH.fullmatch(path)
+    if project:
+        return project_document(db, ProjectQuery.parse(project, b"", False), caller)
+    route = ROLE_PATH.fullmatch(path)
+    if route is None or (route["id"] and route["id"].startswith("0")):
+        raise ValueError("Unknown reference target")
+    return role_document(db, route, caller, b"", ordinary_only=True)
+
+
+def _render(database: Path, target: bytes, api_key: bytes | None) -> bytes:
+    # Never retry a failed authenticated read as anonymous in the supervisor.
+    if api_key is not None:
+        with recent_key_snapshot(database, api_key) as (db, caller):
+            return _document(db, target, caller)
     with public_snapshot(database) as db:
         user = db.execute("SELECT lastname FROM users WHERE type='AnonymousUser' LIMIT 1").fetchone()
         if user is None or user["lastname"] != "Anonymous":
             raise ValueError("Unsupported anonymous principal")
-        if target in _CATALOG:
-            return catalog_document(db, *_CATALOG[target], supervised=True)
-        route = ROLE_PATH.fullmatch(target.decode("ascii"))
-        if route is None or (route["id"] and route["id"].startswith("0")):
-            raise ValueError("Unknown reference target")
-        return role_document(db, route, None, b"", ordinary_only=True)
+        return _document(db, target, None)
 
 
 def _stable(target: bytes, body: bytes, digest: bytes) -> dict[bytes, bytes]:
@@ -159,7 +183,10 @@ class DirectReads:
         validator = values.get(b"if-none-match")
         if validator is not None and not _ETAG.fullmatch(validator):
             return None
-        return ReferenceRequest(counter, method == "HEAD", validator)
+        key = values.get(b"x-redmine-api-key")
+        if key is not None and not re.fullmatch(rb"[0-9a-f]{40}", key):
+            return None
+        return ReferenceRequest(counter, method == "HEAD", validator, key)
 
     def login_denial(self) -> tuple[int, list[tuple[bytes, bytes]]] | None:
         """Reject a successful fallback if Rails still has a stale login setting."""
@@ -192,14 +219,16 @@ class DirectReads:
             pass
         return None
 
-    async def read(self, target: bytes, timeout: float) -> tuple[list[tuple[bytes, bytes]], bytes] | None:
+    async def read(self, target: bytes, timeout: float, *,
+                   api_key: bytes | None = None) -> tuple[list[tuple[bytes, bytes]], bytes] | None:
         started = time.monotonic()
         version = self._version()
         if version is None:
             return None
         try:
-            body = await asyncio.wait_for(asyncio.to_thread(_render, self.database, target), timeout)
-        except (ApiDisabled, LoginRequired, ProjectNotFound, sqlite3.Error, OSError, ValueError,
+            body = await asyncio.wait_for(asyncio.to_thread(_render, self.database, target, api_key), timeout)
+        except (ApiDisabled, InvalidCredential, LoginRequired, ProjectNotFound, ProjectUnavailable,
+                sqlite3.Error, OSError, ValueError,
                 OverflowError, TypeError):
             return None
         if len(body) > MAX_BODY_BYTES or self._version() != version:

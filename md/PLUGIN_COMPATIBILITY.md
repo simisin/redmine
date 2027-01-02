@@ -120,7 +120,10 @@ The bridge compares ordinary GET and HEAD requests with native Puma,
 including omitted encoding, compression offers and matching and stale
 ETags. It checks that a login policy change prevents an anonymous 304
 and that unsupported data receives one unmarked request under the
-additional client profiles.
+additional client profiles. The probe compares public and private project
+reads in JSON and XML. It requires a native usage update for a cold key,
+checks direct reads and role-based field visibility, then checks that a nonmember and a
+revoked key cannot reuse the private ETag.
 
 A simulated unavailable Python read on the original profile must restore two marked approvals.
 Activities with custom fields, built-in roles and missing records must each

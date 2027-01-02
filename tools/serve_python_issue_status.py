@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Serve public reference reads in Python with a protected Rails peer over HTTPS."""
+"""Serve project and reference reads in Python with a protected Rails peer over HTTPS."""
 
 from __future__ import annotations
 
@@ -105,6 +105,9 @@ def main(argv=None) -> None:
                 raise RuntimeError("HTTPS server failed to start")
         if args.direct:
             print(f"Completed direct Python responses: {app.direct_responses}", file=sys.stderr)
+            for name in ("projects_index", "project", "projects_xml", "project_detail_xml"):
+                count = getattr(app, f"{name}_owned_responses")
+                print(f"Completed Python {name} responses: {count}", file=sys.stderr)
         print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",
               file=sys.stderr)
         for enabled, routes in ((args.reference_json, REFERENCE_JSON_ROUTES),

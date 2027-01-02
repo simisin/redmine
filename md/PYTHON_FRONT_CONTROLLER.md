@@ -229,18 +229,19 @@ reaping Puma. Restart the ordinary front and Rails together to roll back.
 
 #### Direct reference reads
 
-With no feature flags, the protected HTTPS command enables all 14 JSON and
-XML representations described below. This includes status JSON. For embedded
+With no feature flags, the protected HTTPS command enables 18 JSON and XML
+representations. These cover the 14 catalog and role representations
+described below plus project lists and details in each format. For embedded
 use, pass `direct=True` to `supervised_issue_status_front`. The ordinary
 proxy and the embedding defaults are unchanged.
 
-1. On the approved plugin-free Redmine installation, a canonical anonymous
+1. On the approved plugin-free Redmine installation, a canonical
    GET or HEAD can run entirely in Python from the first request. The service checks
    the public host, format, headers, empty body and live peer before admission.
-   Cookies, credentials, queries and other unsupported profiles stay on Rails.
+   Cookies, OAuth, queries and other unsupported profiles stay on Rails.
 2. Python opens a fresh read-only SQLite WAL snapshot. It verifies that REST
-   is enabled, login is optional, the anonymous principal is unique and
-   unprivileged, and no plugin migrations or settings are present. The same
+   is enabled and no plugin migrations or settings are present. Anonymous
+   reads require optional login and one unprivileged anonymous principal. The same
    transaction selects and renders the records. Custom enumeration fields,
    localized built-in roles, unsupported data and responses over 64 KiB
    remain subject to the existing Rails protocol.
@@ -252,9 +253,23 @@ proxy and the embedding defaults are unchanged.
    responses` is a subset of the route totals.
 4. Other journal modes and unsuccessful direct reads use the per-request
    protocol for canonical requests. The default service rechecks the current login requirement
-   before sending a successful fallback, even after a database edit that
+   before sending a successful anonymous fallback, even after a database edit that
    left the Rails settings timestamp unchanged. Restart after changes
    outside SQLite. Never install plugins or runtime overrides in this service.
+
+Use `/projects.json` for the default active project list and
+`/projects/{id-or-identifier}.json` for a visible project. Both also
+accept `.xml`. The service checks project visibility, parent visibility
+and custom field access for the current caller before comparing ETags.
+Queries including pagination and `include` stay on Rails.
+
+All 18 representations support a single `X-Redmine-API-Key` header
+with 40 lowercase hexadecimal characters. Python checks the active account
+and key in the same transaction as the data. Only keys with a usage
+timestamp less than 55 seconds old qualify. This leaves a margin before
+the native one-minute update. Cold keys, denied access and unsupported
+key states go to Rails without private approval headers. The supervisor
+never updates tokens or retries an invalid key as an anonymous direct read.
 
 The direct path accepts a missing `Accept-Encoding` or a plain list of
 `identity`, `gzip`, `deflate`, `br` and `zstd`. Responses use identity.
@@ -269,7 +284,7 @@ representation first. A match omits the body, content type and length.
 A changed tag returns the current 200 response. HEAD omits the body.
 The supported Rails stack reports `Content-Length: 0` on HEAD 200 while
 keeping the GET representation's ETag. Python preserves that behavior.
-Other validators, ranges, credentials and ambiguous headers stay on
+Other validators, ranges, unsupported credentials and ambiguous headers stay on
 Rails. When direct rendering is unavailable for these additional profiles,
 the service forwards the original request without private approval headers.
 
