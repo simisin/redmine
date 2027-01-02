@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Render a Rails-approved anonymous role-list XML response."""
+"""Render a Rails-approved anonymous role-list XML or JSON response."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 from python_project_route import ProjectRouteUnavailable, _sqlite_file
+from python_roles_route import role_json_bytes
 
 MAX_ROWS = 256
 MAX_TEXT_BYTES = 4096
@@ -62,7 +63,7 @@ def _name(value: object, byte_count: object) -> str:
 
 def roles_xml(
     database_path: Path, *, expected_anonymous_id: int, expected_count: int,
-    expected_digest: str,
+    expected_digest: str, as_json: bool = False,
 ) -> bytes:
     """Read one bounded query-only SQLite snapshot and emit native Builder XML."""
     if type(expected_anonymous_id) is not int or not 0 < expected_anonymous_id <= 2**63 - 1:
@@ -117,10 +118,10 @@ def roles_xml(
                 raise RolesXmlUnavailable("Role count changed")
 
             values: list[object] = [
-                "roles-xml-v1", expected_anonymous_id,
+                "roles-json-v1" if as_json else "roles-xml-v1", expected_anonymous_id,
                 "login_required=0", "rest_api_enabled=1", len(rows),
             ]
-            parts = ['<?xml version="1.0" encoding="UTF-8"?><roles type="array">']
+            items = []
             previous_position = -1
             for row in rows:
                 identifier = row["id"]
@@ -136,14 +137,21 @@ def roles_xml(
                 previous_position = position
                 name = _name(row["name"], row["name_bytes"])
                 values.extend((identifier, position, builtin, name, name))
-                escaped = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                parts.append(f"<role><id>{identifier}</id><name>{escaped}</name></role>")
+                items.append({"id": identifier, "name": name})
             if _digest(values) != expected_digest:
                 raise RolesXmlUnavailable("Approved role list changed")
-            parts.append("</roles>")
-            body = "".join(parts).encode("utf-8")
+            if as_json:
+                body = role_json_bytes({"roles": items})
+            else:
+                parts = ['<?xml version="1.0" encoding="UTF-8"?><roles type="array">']
+                for item in items:
+                    identifier, name = item["id"], item["name"]
+                    escaped = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    parts.append(f"<role><id>{identifier}</id><name>{escaped}</name></role>")
+                parts.append("</roles>")
+                body = "".join(parts).encode("utf-8")
             if len(body) > MAX_BODY_BYTES:
-                raise RolesXmlUnavailable("Role XML body is too large")
+                raise RolesXmlUnavailable("Role response body is too large")
         if _sqlite_file(database_path) != identity:
             raise RolesXmlUnavailable("SQLite file changed during read")
         return body

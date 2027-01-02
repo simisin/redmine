@@ -2,7 +2,7 @@
 
 The Python ASGI front controller forwards existing Redmine HTTP and WebSocket traffic to Rails over a private Unix socket. Authentication, sessions, CSRF, authorization, database writes, and unchanged Ruby plugins still execute in Rails. This is a migration entry point, not a completed Python rewrite.
 
-**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver status JSON, four additional JSON lists and five XML lists. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
+**Default routing** keeps all public routes on Rails. The [supervised issue status service](#supervised-issue-status-json) can deliver status JSON, four additional JSON lists, five XML lists and role APIs in both formats. The standard front denies private Python owner promotion even when legacy owner flags and tokens are configured. It sends one ordinary unmarked Rails request for those routes. The ownership pilot sections below preserve historical protocol requirements for test-only fixtures and future admission review; their configuration steps do not activate production ownership. Rails-first scalar and shadow comparisons may still run, but they do not transfer route ownership. Trusted worker identity, immutable code and dependencies, a controlled launch environment, and plugin provenance are prerequisites for a future production admission change. In the two-approval XML protocol, a native non-204 Rails response is forwarded once. An unmarked 204 on either marked leg, or an invalid or changed approval after a marked private 204, fails closed with a bodyless 502; no ordinary unmarked retry follows approval.
 
 ## Supervised HTTP listener check
 
@@ -260,6 +260,28 @@ The supervisor verifies the Puma peer before sending a Python response.
 To disable XML, omit the XML option and restart the service. No data
 migration is needed.
 
+#### Supervised role reads
+
+Add `--roles` to the direct HTTPS command or pass `roles=True` to
+`supervised_issue_status_front`. The option works independently of both
+reference list options. It enables anonymous GET requests to `/roles.json`,
+`/roles.xml`, `/roles/<id>.json` and `/roles/<id>.xml` for ordinary roles on
+the protected SQLite installation. Each path type and format gets a distinct
+credential and counter. Legacy JSON pilot credentials do not enable these reads.
+
+The list contains up to 256 ordinary roles in position order. Lists over
+64 KiB after escaping stay on Rails. Detail responses
+include the role name, assignable flag, issue, time entry and user visibility,
+and ordered permission names. Rails must allow anonymous API access and
+confirm the selected rows twice. Each digest binds the format and identity.
+For detail requests it also binds the role ID, raw permissions and rendered
+permission names. Python requires matching values in its SQLite snapshot and
+checks both private approvals for the native security headers and date.
+
+Built-in roles, missing records and authorization denials retain the Rails
+response. Cookies and authenticated requests do not use this protocol. Omit
+`--roles` and restart to disable both role formats.
+
 #### Request eligibility
 
 A cold first request can receive a normal Rails response while the application
@@ -370,7 +392,9 @@ Only an empty-body, query-free `GET /issue_categories/<canonical-positive-numeri
 
 Maintainer rule: keep the Rails callbacks and API authorization before the preflight, preserve the GET body cursor on fallback, and keep the category index bytes unchanged. Recheck both names because the category has no update timestamp. Test committed Rails/Python detail bytes, index bytes, real Puma owned response and plugin-present fallback when this route or front controller changes. PostgreSQL, MySQL/Trilogy, assigned categories, other formats, writes, and Ruby plugins remain Rails-owned. This pilot does not establish full Python or data parity.
 
-## Opt-in Python ownership pilot for role-list JSON
+## Legacy role-list JSON pilot
+
+For the supported anonymous option see [supervised role reads](#supervised-role-reads). These historical fixture settings do not activate the ordinary front.
 
 Set `REDMINE_PYTHON_FRONT_ROLES_OWNER=1` and `REDMINE_PYTHON_FRONT_ROLES_SQLITE_DB` to the canonical path of the live SQLite database. Give Rails and the Python front controller the same randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_ROLES_OWNER_TOKEN`, distinct from all other owner tokens. Keep it only in private process configuration. Start Rails and establish its connection before Python for WAL databases so the guarded sidecars exist. Unset owner mode and restart Python to return all role requests to Rails.
 
@@ -378,7 +402,9 @@ Only an empty-body, no-query `GET /roles.json` without conditional or range head
 
 The existing API may return roles to an anonymous caller when global login is optional; this pilot does not add an admin restriction or make an independent access decision. It is disabled by default and supports local SQLite only. HTML/XML, role detail, permissions, writes, PostgreSQL/MySQL, and installed-plugin behavior remain Rails-owned. Independent Python bytes are compared with real Rails responses on committed SQLite fixtures. Preserve that differential test and the Rails fallback whenever the API template or `Role.givable` scope changes.
 
-## Opt-in Python ownership pilot for ordinary role detail JSON
+## Legacy ordinary role detail JSON pilot
+
+The [supervised role reads](#supervised-role-reads) option has separate anonymous credentials. The administrator protocol below applies only to historical fixtures.
 
 Set `REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER=1` and `REDMINE_PYTHON_FRONT_ROLE_DETAIL_SQLITE_DB` to the canonical, process-owned live SQLite file. Give Rails and Python the same private, randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER_TOKEN`, distinct from every other owner token. Unset owner mode and restart Python to return detail reads to Rails immediately.
 

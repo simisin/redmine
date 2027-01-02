@@ -11539,8 +11539,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
              for name, value in approval[1]],
         ):
             with self.subTest(headers=headers):
-                self.assertIsNone(front._role_detail_xml_approval(204, headers, b""))
-        self.assertIsNone(front._role_detail_xml_approval(204, approval[1], b"body"))
+                self.assertIsNone(front._role_approval(204, headers, b"", detail=True, as_json=False))
+        self.assertIsNone(front._role_approval(204, approval[1], b"body", detail=True, as_json=False))
         self.backend.scripted_responses = [
             (204, approval[1] + [(b"set-cookie", b"bad=1")], [b""]),
             (200, [(b"content-type", b"application/xml")], [b"<rails/>"]),
@@ -11792,7 +11792,13 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
              (ROLES_XML_DIGEST_HEADER, digest),
              (b"cache-control", b"private, no-store"),
              (b"content-length", b"0"),
-             (b"x-frame-options", b"SAMEORIGIN")],
+             (b"date", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
             [b""],
         )
         return database, front, approval
@@ -11800,6 +11806,56 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def roles_xml_headers():
         return [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+
+    async def test_role_json_approvals_bind_format_identity_and_permissions(self):
+        try:
+            with patch.dict(os.environ, TZ="UTC"):
+                time.tzset()
+                for name, path, digest in (
+                    ("roles", b"/roles.json", roles_xml_digest([
+                        "roles-json-v1", 7, "login_required=0", "rest_api_enabled=1", 1,
+                        3, 1, 0, "A & <B>", "A & <B>",
+                    ])),
+                    ("role_detail", b"/roles/3.json", role_detail_xml_digest([
+                        "role-detail-json-v1", 7, 3, "login_required=0", "rest_api_enabled=1", 0,
+                        "A & <B>", "A & <B>", True, "all", "own",
+                        "members_of_visible_projects", "- :view_issues", 1, "view_issues",
+                    ])),
+                ):
+                    db, front, xml = getattr(self, f"prepare_{name}_xml_owner")()
+                    token = b"synthetic-separate-anonymous-role-json-token"
+                    setattr(front, f"{name}_json_owner_token", token)
+                    headers = [(key.replace(b"-xml-", b"-json-"), value) for key, value in xml[1]]
+                    stale = (204, headers, [b""])
+                    good = (204, [(key, digest.encode() if key.endswith(b"-digest") else value)
+                                  for key, value in headers], [b""])
+                    for replies in ([xml], [stale], [good, xml], [good, stale], [good, good]):
+                        self.backend.requests.clear()
+                        self.backend.scripted_responses = list(replies)
+                        output = await self.request(front=front, method="GET", path=path, query=b"",
+                                                    chunks=[b""], headers=self.roles_xml_headers())
+                        if replies != [good, good]:
+                            self.assert_xml_fail_closed(output, len(replies))
+                            self.assertEqual(0, getattr(front, f"{name}_json_owned_responses"))
+                            continue
+                        self.assertEqual(output[0]["status"], 200)
+                        self.assertEqual(len(self.backend.requests), 2)
+                        self.assertEqual(1, getattr(front, f"{name}_json_owned_responses"))
+                        self.assertEqual(0, getattr(front, f"{name}_xml_owned_responses"))
+                        for request in self.backend.requests:
+                            self.assertIn((headers[0][0], token), request["headers"])
+                        self.assertIn(b"A \\u0026 \\u003cB\\u003e", output[1]["body"])
+                    if name == "role_detail":
+                        self.assertIn(b'"permissions":["view_issues"]', output[1]["body"])
+                        with closing(sqlite3.connect(db)) as conn, conn:
+                            conn.execute("UPDATE roles SET permissions='- :edit_issues'")
+                        self.backend.requests.clear()
+                        self.backend.scripted_responses = [good, good]
+                        output = await self.request(front=front, method="GET", path=path, query=b"",
+                                                    chunks=[b""], headers=self.roles_xml_headers())
+                        self.assert_xml_fail_closed(output, 1)
+        finally:
+            time.tzset()
 
     async def test_roles_xml_owner_uses_two_approvals_and_native_headers(self):
         database, front, approval = self.prepare_roles_xml_owner()
@@ -11839,7 +11895,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
     async def test_roles_xml_owner_rejects_stale_and_mixed_approvals(self):
         database, front, approval = self.prepare_roles_xml_owner()
         mixed = (204, approval[1] + [(b"x-redmine-python-other-preflight", b"approved")], [b""])
-        self.assertIsNone(front._roles_xml_approval(*mixed[:2], b""))
+        self.assertIsNone(front._role_approval(*mixed[:2], b"", detail=False, as_json=False))
         for headers in (
             approval[1] + [(ROLES_XML_COUNT_HEADER, b"1")],
             [pair for pair in approval[1] if pair[0] != ROLES_XML_COUNT_HEADER],
@@ -11847,8 +11903,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             approval[1] + [(b"content-encoding", b"gzip")],
             approval[1] + [(b"transfer-encoding", b"chunked")],
         ):
-            self.assertIsNone(front._roles_xml_approval(204, headers, b""))
-        self.assertIsNone(front._roles_xml_approval(204, approval[1], b"unexpected"))
+            self.assertIsNone(front._role_approval(204, headers, b"", detail=False, as_json=False))
+        self.assertIsNone(front._role_approval(204, approval[1], b"unexpected", detail=False, as_json=False))
         self.backend.scripted_responses = [mixed, (200, [], [b"<rails/>"])]
         output = await self.request(
             front=front, method="GET", path=b"/roles.xml", query=b"", chunks=[b""],

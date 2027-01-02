@@ -10,7 +10,7 @@ module Redmine
   module IssueCategoriesIndexXmlOwnerGuard
     SOURCE_SHA256 = Redmine::IssueCategoryDetailXmlOwnerGuard::SOURCE_SHA256.merge(
       'app/views/issue_categories/index.api.rsb' => 'c713cc27a05b3aa9e7e7839d592f343581a0b7950c7c162cb824a1a74cc7c3c8', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/issue_category_detail_xml_owner_guard.rb' => '76efcea7644617a9c82427086e86eefe9e6879b04733b3d5775e618d53d58df1',
+      'lib/redmine/issue_category_detail_xml_owner_guard.rb' => '0ede7284f734f2fbf334eb4a9fe5ef90fe68aa750efa48f7aff2fc0a75650dc3',
       'tools/python_issue_categories_index_xml_route.py' => 'edf988e95871f2ed7159761ada3f745a720ea7968127447928d5fc4ab4cc19e6'
     ).freeze
 

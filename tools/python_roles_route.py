@@ -50,6 +50,14 @@ def _role_detail_digest(values: tuple[object, ...]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def role_json_bytes(payload: dict) -> bytes:
+    """Use the compact JSON and HTML escaping of the Redmine API builder."""
+    serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    for char in "&<>\u2028\u2029":
+        serialized = serialized.replace(char, f"\\u{ord(char):04x}")
+    return serialized.encode("utf-8")
+
+
 def role_detail_json(
     database_path: Path,
     role_id: int,
@@ -139,18 +147,12 @@ def role_detail_json(
             fields = (name, assignable, *visibility, len(permissions), *permissions)
             if _role_detail_digest(fields) != expected_digest:
                 raise RolesRouteUnavailable("Role approval changed")
-            serialized = json.dumps({"role": {
+            body = role_json_bytes({"role": {
                 "id": role_id, "name": name, "assignable": assignable,
                 "issues_visibility": visibility[0],
                 "time_entries_visibility": visibility[1],
                 "users_visibility": visibility[2], "permissions": permissions,
-            }}, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-            for character, escape in (
-                ("&", "\\u0026"), ("<", "\\u003c"), (">", "\\u003e"),
-                ("\u2028", "\\u2028"), ("\u2029", "\\u2029"),
-            ):
-                serialized = serialized.replace(character, escape)
-            body = serialized.encode("utf-8")
+            }})
             if len(body) > MAX_ROLE_DETAIL_JSON_BYTES:
                 raise RolesRouteUnavailable("Role detail JSON exceeds the limit")
         if _sqlite_file(database_path) != identity:
@@ -216,18 +218,7 @@ def roles_json(database_path: Path) -> bytes:
                 raise RolesRouteUnavailable("Role name is unsupported")
             roles.append({"id": identifier, "name": name})
 
-        serialized = json.dumps(
-            {"roles": roles}, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        )
-        for character, escape in (
-            ("&", "\\u0026"),
-            ("<", "\\u003c"),
-            (">", "\\u003e"),
-            ("\u2028", "\\u2028"),
-            ("\u2029", "\\u2029"),
-        ):
-            serialized = serialized.replace(character, escape)
-        body = serialized.encode("utf-8")
+        body = role_json_bytes({"roles": roles})
         if len(body) > MAX_ROLES_JSON_BYTES:
             raise RolesRouteUnavailable("Role JSON exceeds the limit")
         return body

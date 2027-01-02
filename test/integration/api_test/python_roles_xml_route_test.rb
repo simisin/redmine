@@ -15,6 +15,9 @@ class Redmine::ApiTest::PythonRolesXmlRouteTest < Redmine::ApiTest::Base
   def setup
     super
     @saved_env = %w[
+      REDMINE_PYTHON_FRONT_ROLES_JSON_OWNER
+      REDMINE_PYTHON_FRONT_ROLES_JSON_OWNER_TOKEN
+      REDMINE_PYTHON_FRONT_ROLES_JSON_PUBLIC_HOST
       REDMINE_PYTHON_FRONT_ROLES_XML_OWNER
       REDMINE_PYTHON_FRONT_ROLES_XML_OWNER_TOKEN
       REDMINE_PYTHON_FRONT_ROLES_XML_PUBLIC_HOST TZ
@@ -79,6 +82,33 @@ class Redmine::ApiTest::PythonRolesXmlRouteTest < Redmine::ApiTest::Base
     )
     assert status.success?, errors
     rendered.b
+  end
+
+  test 'anonymous JSON requires the exact format, token and a single marker' do
+    require_sqlite
+    ENV['REDMINE_PYTHON_FRONT_ROLES_JSON_OWNER'] = '1'
+    ENV['REDMINE_PYTHON_FRONT_ROLES_JSON_OWNER_TOKEN'] = 'j' * 64
+    ENV['REDMINE_PYTHON_FRONT_ROLES_JSON_PUBLIC_HOST'] = PUBLIC_HOST
+    marker = OWNER_HEADER.sub('-Xml-', '-Json-')
+    get '/roles.json', headers: front_headers
+    assert_response :success
+    native = response.body
+    get '/roles.json', headers: front_headers.merge(marker => 'j' * 64)
+    assert_response :no_content
+    assert_equal 'approved', response.headers[marker]
+    assert_equal 'private, no-store', response.headers['Cache-Control']
+    assert_empty response.body
+    [
+      {OWNER_HEADER => OWNER_TOKEN},
+      {marker => OWNER_TOKEN},
+      {marker => 'j' * 64, OWNER_HEADER => OWNER_TOKEN},
+      {marker => 'j' * 64, 'Cookie' => 'fixture=1'}
+    ].each do |extra|
+      get '/roles.json', headers: front_headers.merge(extra)
+      assert_response :success
+      assert_nil response.headers[marker]
+      assert_equal native, response.body
+    end
   end
 
   test 'anonymous fixture roles match native XML bytes and headers' do
@@ -167,6 +197,31 @@ class Redmine::ApiTest::PythonRolesXmlRouteTest < Redmine::ApiTest::Base
     get '/roles.xml', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
     assert_response :success
     assert_nil response.headers[OWNER_HEADER]
+  ensure
+    Role.where(id: ids).delete_all if ids
+  end
+
+  test 'escaped role lists beyond the Python byte limit stay on Rails' do
+    require_sqlite
+    ids = (1..60).map {|number| 100_000 + number}
+    Role.insert_all!(ids.each_with_index.map do |id, index|
+      {id: id, name: "#{index}#{'&' * 240}", builtin: 0, position: index + 4}
+    end)
+    ENV['REDMINE_PYTHON_FRONT_ROLES_JSON_OWNER'] = '1'
+    ENV['REDMINE_PYTHON_FRONT_ROLES_JSON_OWNER_TOKEN'] = 'j' * 64
+    ENV['REDMINE_PYTHON_FRONT_ROLES_JSON_PUBLIC_HOST'] = PUBLIC_HOST
+    cases = [['xml', OWNER_HEADER, OWNER_TOKEN], ['json', OWNER_HEADER.sub('-Xml-', '-Json-'), 'j' * 64]]
+    cases.each do |fmt, marker, token|
+      path = "/roles.#{fmt}"
+      get path, headers: front_headers
+      assert_response :success
+      native = response.body
+      assert_operator native.bytesize, :>, 65_536
+      get path, headers: front_headers.merge(marker => token)
+      assert_response :success
+      assert_nil response.headers[marker]
+      assert_equal native, response.body
+    end
   ensure
     Role.where(id: ids).delete_all if ids
   end

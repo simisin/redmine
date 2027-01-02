@@ -123,6 +123,22 @@ class SupervisedStatusTests(unittest.TestCase):
                     self.assertEqual(front._supervised_reference_request(headers, media),
                                      accept in (media, b"*/*"))
 
+    def test_roles_option_enables_only_approved_anonymous_role_protocols(self):
+        with self.assertRaises(ValueError):
+            with supervisor.supervised_issue_status_front(**self.options, roles=1):
+                self.fail("unexpected front")
+        with supervisor.supervised_issue_status_front(**self.options, roles=True) as front:
+            tokens = self.launch.call_args.kwargs["reference_tokens"]
+            self.assertEqual(set(tokens), set(supervisor.ROLE_ROUTES))
+            self.assertEqual(len(set(tokens.values()) | {front.issue_status_owner_token}), 5)
+            for name, token in tokens.items():
+                self.assertEqual(getattr(front, f"{name}_owner_token"), token)
+            self.assertFalse(front._owner_admitted())
+            self.assertFalse(front.tracker_xml_owner_mode)
+            self.assertFalse(front._owned_json_routes)
+            self.assertEqual(front.roles_xml_database, self.db)
+            self.assertEqual(front.role_detail_xml_database, self.db)
+
     def test_failed_readiness_reaps_child_and_preserves_replacement(self):
         self.verify.side_effect = ValueError("changed release")
         with self.assertRaisesRegex(ValueError, "changed release"):

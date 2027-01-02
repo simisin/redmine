@@ -138,6 +138,21 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(env[prefix + "_OWNER"], "1")
             self.assertNotIn("REDMINE_PYTHON_FRONT_TRACKER_XML_OWNER", env)
 
+    def test_role_credentials_are_independent_and_never_enable_legacy_json(self):
+        names = ("roles_json", "roles_xml", "role_detail_json", "role_detail_xml")
+        tokens = {name: bytes([65 + i]) * 64 for i, name in enumerate(names)}
+        options = dict(status_approval=("example.test", b"s" * 64), release_pin=ReleasePin("0" * 64))
+        for bad in (dict(list(tokens.items())[1:]), tokens | {"roles": b"p" * 64},
+                    tokens | {"role_detail_json": tokens["role_detail_xml"]}):
+            self.refused(reference_tokens=bad, **options)
+        with mock.patch.object(ReleasePin, "verify"):
+            launch_puma(**self.options, reference_tokens=tokens, **options)
+        env = self.spawn.call_args.kwargs["env"]
+        for name, token in tokens.items():
+            self.assertEqual(env[f"REDMINE_PYTHON_FRONT_{name.upper()}_OWNER_TOKEN"], token.decode())
+        for legacy in ("ROLES", "ROLE_DETAIL"):
+            self.assertNotIn(f"REDMINE_PYTHON_FRONT_{legacy}_OWNER", env)
+
     def test_rejects_plugins_and_implicit_code(self):
         for name in ("plugins/example", "plugins/.hidden", "Gemfile.local",
                      "config/additional_environment.rb"):

@@ -34,7 +34,7 @@ module Redmine
       'lib/redmine/issue_status_xml_owner_guard.rb' => 'fe54757ffa0c89bbc13144109fbb4c665c60ab89fea213f774671a4ff107286c',
       'lib/redmine/plugin.rb' => '72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4',
       'lib/redmine/plugin_loader.rb' => '2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2',
-      'lib/redmine/roles_xml_owner_guard.rb' => '9ea90577512e16410af009b024fbddb0268edb9f70083c6f34f2b5dc34b5cc8f',
+      'lib/redmine/roles_xml_owner_guard.rb' => 'eec4b685a76a34a77b65ecac2f9c39da14bcdd43bba5b886bc2666d715869950',
       'lib/redmine/subclass_factory.rb' => 'c1d4679e772d1932cb6d8f7ad1ca4012d3ba351be08c298ddd9341a49ee562f6',
       'lib/redmine/tracker_xml_owner_guard.rb' => '1855e77d20e6fdc75d3797a5d607bdad6a8f6f8e32a0a682ad18635f1acf7200',
       'lib/redmine/views/builders.rb' => '7df3dd257f0c5ecdb2af6edcd14e9dff56945bb4e84bc8a1edb266786d53fe97',

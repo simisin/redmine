@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Render one Rails-approved anonymous ordinary-role XML response."""
+"""Render one Rails-approved anonymous ordinary-role XML or JSON response."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 from python_project_route import ProjectRouteUnavailable, _sqlite_file
+from python_roles_route import role_json_bytes
 from python_roles_xml_route import _name
 
 MAX_ID = 2**63 - 1
@@ -57,7 +58,7 @@ def _escape(value: str) -> str:
 
 def role_detail_xml(
     database_path: Path, role_id: int, *, expected_anonymous_id: int,
-    expected_role_id: int, expected_digest: str,
+    expected_role_id: int, expected_digest: str, as_json: bool = False,
 ) -> bytes:
     """Read one query-only SQLite/WAL snapshot and render native Builder XML."""
     if any(type(value) is not int or not 0 < value <= MAX_ID for value in (
@@ -140,27 +141,34 @@ def role_detail_xml(
             if len(permissions) > MAX_PERMISSIONS or any(len(value) > 128 for value in permissions):
                 raise RoleDetailXmlUnavailable("Permission list exceeds the bound")
             values: list[object] = [
-                "role-detail-xml-v1", expected_anonymous_id, role_id,
+                "role-detail-json-v1" if as_json else "role-detail-xml-v1", expected_anonymous_id, role_id,
                 "login_required=0", "rest_api_enabled=1", 0,
                 name, name, assignable, *visibility, raw_permissions,
                 len(permissions), *permissions,
             ]
             if _typed_digest(values) != expected_digest:
                 raise RoleDetailXmlUnavailable("Approved role changed")
-            parts = [
-                '<?xml version="1.0" encoding="UTF-8"?><role>',
-                f"<id>{role_id}</id><name>{_escape(name)}</name>",
-                f"<assignable>{str(assignable).lower()}</assignable>",
-                f"<issues_visibility>{visibility[0]}</issues_visibility>",
-                f"<time_entries_visibility>{visibility[1]}</time_entries_visibility>",
-                f"<users_visibility>{visibility[2]}</users_visibility>",
-                '<permissions type="array">',
-            ]
-            parts.extend(f"<permission>{value}</permission>" for value in permissions)
-            parts.append("</permissions></role>")
-            body = "".join(parts).encode("utf-8")
+            if as_json:
+                body = role_json_bytes({"role": {
+                    "id": role_id, "name": name, "assignable": assignable,
+                    "issues_visibility": visibility[0], "time_entries_visibility": visibility[1],
+                    "users_visibility": visibility[2], "permissions": permissions,
+                }})
+            else:
+                parts = [
+                    '<?xml version="1.0" encoding="UTF-8"?><role>',
+                    f"<id>{role_id}</id><name>{_escape(name)}</name>",
+                    f"<assignable>{str(assignable).lower()}</assignable>",
+                    f"<issues_visibility>{visibility[0]}</issues_visibility>",
+                    f"<time_entries_visibility>{visibility[1]}</time_entries_visibility>",
+                    f"<users_visibility>{visibility[2]}</users_visibility>",
+                    '<permissions type="array">',
+                ]
+                parts.extend(f"<permission>{value}</permission>" for value in permissions)
+                parts.append("</permissions></role>")
+                body = "".join(parts).encode("utf-8")
             if len(body) > MAX_BODY_BYTES:
-                raise RoleDetailXmlUnavailable("Role XML body exceeds the bound")
+                raise RoleDetailXmlUnavailable("Role response body exceeds the bound")
         if _sqlite_file(database_path) != identity:
             raise RoleDetailXmlUnavailable("SQLite identity changed")
         return body
