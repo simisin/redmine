@@ -2915,6 +2915,10 @@ class PythonFrontController:
         self.issue_index_owned_responses = 0
         self.project_issue_index_owned_responses = 0
         self.time_entry_index_owned_responses = 0
+        self.time_entry_index_xml_owned_responses = 0
+        self.project_time_entry_index_owned_responses = 0
+        self.project_time_entry_index_xml_owned_responses = 0
+        self.time_entry_detail_xml_owned_responses = 0
         self.files_index_owned_responses = 0
         self.attachment_metadata_owned_responses = 0
         self.news_global_index_owned_responses = 0

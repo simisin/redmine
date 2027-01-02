@@ -1147,10 +1147,8 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
                         f"role-{suffix}-native-{status}")
 
 
-async def supervised_issue_control(compare, writer: sqlite3.Connection, key: str) -> None:
-    """Check real API responses and revoke visibility without changing the cached issue."""
-    auth = ((b"x-redmine-api-key", key.encode()),)
-    language = ((b"accept-language", b"ja,en;q=0.9"),)
+def supervised_checker(compare, label):
+    """Number fixture cases without logging credentials or response bodies."""
     case = 0
 
     async def check(path, headers=(), status=200, *, direct=True, method="GET"):
@@ -1160,7 +1158,75 @@ async def supervised_issue_control(compare, writer: sqlite3.Connection, key: str
         try:
             return await compare(spec, status, expected_direct=direct)
         except ProbeError as error:
-            raise ProbeError(f"issue-{case} {error}") from error
+            raise ProbeError(f"{label}-{case} {error}") from error
+
+    return check
+
+
+async def supervised_time_control(compare, writer: sqlite3.Connection, key: str) -> None:
+    """Compare catalog grants and time visibility before and after access changes."""
+    check = supervised_checker(compare, "time")
+    auth = ((b"x-redmine-api-key", key.encode()),)
+    for path in (
+        "/time_entries.json", "/time_entries.xml?limit=2&page=2", "/time_entries/1.json", "/time_entries/4.xml",
+        "/projects/ecookbook/time_entries.json?subproject_id=!*", "/projects/1/time_entries.xml?sort=hours:desc",
+        "/time_entries.json?spent_on=2007-03-23&hours=4:15", "/time_entries.xml?issue_id=1&nometa=1",
+        "/queries.json", "/queries.xml?limit=2&page=2", "/queries.xml?type=TimeEntryQuery",
+    ):
+        await check(path, ((b"accept-language", b"ja,en;q=0.9"),))
+    await check("/time_entries.json?limit=2", ((b"x-redmine-nometa", b"1"),))
+    await check("/time_entries/999999.xml", status=404, direct=False)
+    await check("/queries.json?limit=1&limit=2", direct=False)
+    with writer:
+        query_id = writer.execute(
+            "INSERT INTO queries(type,name,user_id,visibility,filters,sort_criteria) "
+            "VALUES ('TimeEntryQuery','Private hours',2,0,?,?)", ("--- {}\n", "---\n- - hours\n  - desc\n"),
+        ).lastrowid
+    try:
+        catalog = "/queries.json?type=time_entry_queries"
+        saved = f"/time_entries.xml?query_id={query_id}"
+        before = await check(catalog, auth)
+        ordered = await check(saved, auth)
+        for suffix in ("&sort=", "&sort=+"):
+            blank = await check(saved + suffix, auth)
+            require(ordered["etag"] == blank["etag"], "time-saved-order")
+        reversed_order = await check(saved + "&sort=hours:asc", auth)
+        require(ordered["etag"] != reversed_order["etag"], "time-sort-override")
+        for path in (saved, "/time_entries.json?user_id=me", "/time_entries/1.xml",
+                     "/projects/1/time_entries.json?activity_id=9", "/queries.xml?type=ProjectQuery"):
+            result = await check(path, auth)
+            await check(path, auth, method="HEAD")
+            await check(path, auth + ((b"if-none-match", result["etag"].encode()),), 304)
+
+        # Keep the creator unchanged. Only the worker qualifies under the own-hours role.
+        with writer:
+            writer.execute("UPDATE roles SET time_entries_visibility='own' WHERE id=1")
+        detail = "/time_entries/1.json"
+        prior = await check(detail, auth)
+        listing = "/projects/1/time_entries.xml?subproject_id=!*"
+        page = await check(listing, auth)
+        with writer:
+            writer.execute("UPDATE time_entries SET user_id=3 WHERE id=1")
+        await check(detail, auth + ((b"if-none-match", prior["etag"].encode()),), 403, direct=False)
+        changed = await check(listing, auth + ((b"if-none-match", page["etag"].encode()),))
+        require(changed["etag"] != page["etag"], "time-worker")
+        with writer:
+            writer.execute("UPDATE queries SET user_id=3 WHERE id=?", (query_id,))
+        after = await check(catalog, auth + ((b"if-none-match", before["etag"].encode()),))
+        require(before["etag"] != after["etag"], "time-catalog-grant")
+        await check(saved, auth, 403, direct=False)
+    finally:
+        with writer:
+            writer.execute("DELETE FROM queries WHERE id=?", (query_id,))
+            writer.execute("UPDATE time_entries SET user_id=2 WHERE id=1")
+            writer.execute("UPDATE roles SET time_entries_visibility='all' WHERE id=1")
+
+
+async def supervised_issue_control(compare, writer: sqlite3.Connection, key: str) -> None:
+    """Check real API responses and revoke visibility without changing the cached issue."""
+    auth = ((b"x-redmine-api-key", key.encode()),)
+    language = ((b"accept-language", b"ja,en;q=0.9"),)
+    check = supervised_checker(compare, "issue")
 
     for path in (
         "/issues.json", "/issues.xml?limit=2&offset=1&nometa=1",
@@ -1353,6 +1419,7 @@ async def supervised_http_control(front: PythonFrontController, socket: Path, da
                 require(writer.execute("SELECT updated_on FROM tokens WHERE value=?", (key,)).fetchone()[0] == used,
                         "project-key-reuse")
                 await supervised_issue_control(compare, writer, key)
+                await supervised_time_control(compare, writer, key)
                 # Switch the disposable key to an active nonmember, then revoke it.
                 with writer:
                     writer.execute("UPDATE tokens SET user_id=3 WHERE value=?", (key,))

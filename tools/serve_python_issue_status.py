@@ -109,7 +109,10 @@ def main(argv=None) -> None:
                          "memberships_index", "membership_detail", "memberships_index_xml", "membership_detail_xml",
                          "issue_index", "issue_index_xml", "project_issue_index", "project_issue_index_xml",
                          "issue_detail", "issue_detail_xml", "issue_relations", "issue_relations_index_xml",
-                         "issue_relation_detail", "issue_relation_detail_xml"):
+                         "issue_relation_detail", "issue_relation_detail_xml",
+                         "time_entry_index", "time_entry_index_xml", "project_time_entry_index",
+                         "project_time_entry_index_xml", "time_entry_detail", "time_entry_detail_xml",
+                         "queries_index", "queries_xml"):
                 count = getattr(app, f"{name}_owned_responses")
                 print(f"Completed Python {name} responses: {count}", file=sys.stderr)
         print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",
