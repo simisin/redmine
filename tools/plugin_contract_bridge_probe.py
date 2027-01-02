@@ -32,6 +32,10 @@ from python_issue_status_supervisor import supervised_issue_status_front
 from python_puma_release import ReleasePin, release_digest
 from python_front_controller import (
     ISSUE_STATUS_XML_PREFLIGHT_HEADER,
+    ROLE_DETAIL_JSON_PREFLIGHT_HEADER,
+    ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+    ROLES_JSON_PREFLIGHT_HEADER,
+    ROLES_XML_PREFLIGHT_HEADER,
     TRACKER_XML_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_XML_PREFLIGHT_HEADER,
@@ -1068,6 +1072,10 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
     # The standard fixtures contain an activity custom field. Rails must
     # render that response even when the supervisor offers private approval.
     cases = (
+        ("roles_json", "/roles.json", ROLES_JSON_PREFLIGHT_HEADER, True),
+        ("role_detail_json", "/roles/1.json", ROLE_DETAIL_JSON_PREFLIGHT_HEADER, True),
+        ("roles_xml", "/roles.xml", ROLES_XML_PREFLIGHT_HEADER, True),
+        ("role_detail_xml", "/roles/1.xml", ROLE_DETAIL_XML_PREFLIGHT_HEADER, True),
         ("trackers", "/trackers.json", TRACKER_JSON_PREFLIGHT_HEADER, True),
         ("issue_priorities", "/enumerations/issue_priorities.json",
          ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, True),
@@ -1110,6 +1118,15 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
                     ), f"reference-{name}-cookie")
             require(getattr(front, f"{name}_owned_responses") == int(eligible),
                     f"reference-{name}-count")
+        for suffix in ("json", "xml"):
+            for role_id, status in ((4, 200), (99999999, 404)):
+                path = f"/roles/{role_id}.{suffix}"
+                native = await _request(direct, "GET", path, deadline=deadline, headers=_owner_headers())
+                observed = []
+                reply = await _owner_front(front, deadline, observed, OwnerRequestSpec(path=path))
+                require(reply.status == native.status_code == status and reply.body == native.content
+                        and len(observed) == 1 and getattr(front, f"role_detail_{suffix}_owned_responses") == 1,
+                        f"role-{suffix}-native-{status}")
 
 
 async def supervised_status_control(probe: Probe, database: Path, socket: Path) -> None:
@@ -1124,7 +1141,7 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                 release_pin=pin, output=output, secret_key_base=secrets.token_hex(64),
                 gemfile_sha256=hashlib.sha256((probe.source / "Gemfile").read_bytes()).hexdigest(),
                 lock_sha256=hashlib.sha256(probe.lock_file.read_bytes()).hexdigest(),
-                limits=PROBE_LIMITS, reference_json=True, reference_xml=True,
+                limits=PROBE_LIMITS, reference_json=True, reference_xml=True, roles=True,
             )
 
         # A writable disposable tree must fail the actual protected check.

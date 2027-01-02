@@ -20,6 +20,7 @@
 require 'digest'
 require 'ipaddr'
 require 'redmine/roles_xml_owner_guard'
+require 'redmine/issue_status_json_owner_guard'
 require 'redmine/role_detail_xml_owner_guard'
 
 class RolesController < ApplicationController
@@ -45,7 +46,7 @@ class RolesController < ApplicationController
         render :layout => false if request.xhr?
       end
       format.api do
-        if request.format.xml?
+        if request.format.xml? || request.headers['X-Redmine-Python-Roles-Json-Preflight']
           @roles = Role.givable.to_a
           return if python_roles_xml_preflight?
         else
@@ -60,7 +61,7 @@ class RolesController < ApplicationController
   def show
     respond_to do |format|
       format.api do
-        if request.format.xml?
+        if request.format.xml? || request.headers['X-Redmine-Python-Role-Detail-Json-Preflight']
           return if python_role_detail_xml_preflight?
         elsif python_role_detail_preflight?
           return
@@ -161,8 +162,9 @@ class RolesController < ApplicationController
   private
 
   def track_python_role_detail_xml_sql
-    return yield unless request.get? && request.path.match?(%r{\A/roles/[1-9][0-9]{0,18}\.xml\z}) &&
-                        request.headers['X-Redmine-Python-Role-Detail-Xml-Preflight']
+    return yield unless request.get? &&
+                        (request.headers['X-Redmine-Python-Role-Detail-Xml-Preflight'] ||
+                         request.headers['X-Redmine-Python-Role-Detail-Json-Preflight'])
 
     @python_role_detail_xml_sql_wrote = false
     request_thread = Thread.current
@@ -181,21 +183,26 @@ class RolesController < ApplicationController
   end
 
   def python_role_detail_xml_preflight?
-    token = ENV['REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_OWNER_TOKEN']
-    marker = request.headers['X-Redmine-Python-Role-Detail-Xml-Preflight']
-    return false unless ENV['REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_OWNER'] == '1' &&
+    return false unless request.format.xml? || request.format.json?
+
+    extension = request.format.xml? ? 'xml' : 'json'
+    prefix = "REDMINE_PYTHON_FRONT_ROLE_DETAIL_#{extension.upcase}"
+    header = "X-Redmine-Python-Role-Detail-#{extension.capitalize}"
+    token = ENV["#{prefix}_OWNER_TOKEN"]
+    marker = request.headers["#{header}-Preflight"]
+    return false unless ENV["#{prefix}_OWNER"] == '1' &&
                         token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) &&
                         marker.is_a?(String) &&
                         ActiveSupport::SecurityUtils.secure_compare(token, marker)
     return false unless @role.instance_of?(Role) && @role.id.is_a?(Integer) &&
                         @role.id.between?(1, 2**63 - 1) && @role.builtin == 0
-    return false unless request.get? && request.format.xml? &&
-                        request.path == "/roles/#{@role.id}.xml" &&
+    return false unless request.get? &&
+                        request.path == "/roles/#{@role.id}.#{extension}" &&
                         params[:id].to_s == @role.id.to_s && request.query_string.empty? &&
                         request.content_length.to_i.zero? &&
                         request.headers['Accept-Encoding'] == 'identity'
     return false if request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort !=
-                    ['HTTP_X_REDMINE_PYTHON_ROLE_DETAIL_XML_PREFLIGHT']
+                    ["HTTP_X_REDMINE_PYTHON_ROLE_DETAIL_#{extension.upcase}_PREFLIGHT"]
     return false unless request.headers['Authorization'].nil? &&
                         request.headers['X-Redmine-API-Key'].nil? &&
                         request.headers['Cookie'].blank? &&
@@ -217,7 +224,7 @@ class RolesController < ApplicationController
     ]
 
     host = request.get_header('HTTP_HOST').to_s
-    expected_host = ENV['REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_PUBLIC_HOST'].to_s
+    expected_host = ENV["#{prefix}_PUBLIC_HOST"].to_s
     return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
                         host == expected_host &&
                         request.get_header('HTTP_X_FORWARDED_HOST') == expected_host &&
@@ -251,6 +258,8 @@ class RolesController < ApplicationController
     return false unless Redmine::PluginLoader.directories == [] &&
                         Redmine::Plugin.registered_plugins.empty? &&
                         Redmine::RoleDetailXmlOwnerGuard.current?(self)
+
+    return false if request.format.json? && !Redmine::IssueStatusJsonOwnerGuard.serializer_matches?(self)
 
     settings = Setting.where(name: %w[login_required rest_api_enabled]).order(:name, :id).pluck(:name, :value)
     return false unless settings == [['login_required', '0'], ['rest_api_enabled', '1']]
@@ -286,7 +295,7 @@ class RolesController < ApplicationController
                           value.instance_of?(Symbol) && value.to_s.match?(/\A[a-z0-9_]{1,128}\z/)
                         end
 
-    values = ['role-detail-xml-v1', user.id, @role.id,
+    values = ["role-detail-#{extension}-v1", user.id, @role.id,
               'login_required=0', 'rest_api_enabled=1', 0,
               raw_name, name, assignable, *visibility, raw_permissions,
               permissions.length, *permissions.map(&:to_s)]
@@ -305,10 +314,10 @@ class RolesController < ApplicationController
 
     head :no_content,
          'Cache-Control' => 'private, no-store',
-         'X-Redmine-Python-Role-Detail-Xml-Preflight' => 'approved',
-         'X-Redmine-Python-Role-Detail-Xml-Anonymous-ID' => user.id.to_s,
-         'X-Redmine-Python-Role-Detail-Xml-Role-ID' => @role.id.to_s,
-         'X-Redmine-Python-Role-Detail-Xml-Digest' => Digest::SHA256.hexdigest(digest_input)
+         "#{header}-Preflight" => 'approved',
+         "#{header}-Anonymous-ID" => user.id.to_s,
+         "#{header}-Role-ID" => @role.id.to_s,
+         "#{header}-Digest" => Digest::SHA256.hexdigest(digest_input)
     true
   rescue ArgumentError, EncodingError, IOError, SystemCallError, TypeError,
          ActiveRecord::ActiveRecordError
@@ -316,8 +325,9 @@ class RolesController < ApplicationController
   end
 
   def track_python_roles_xml_sql
-    return yield unless request.get? && request.path == '/roles.xml' &&
-                        request.headers['X-Redmine-Python-Roles-Xml-Preflight']
+    return yield unless request.get? &&
+                        (request.headers['X-Redmine-Python-Roles-Xml-Preflight'] ||
+                         request.headers['X-Redmine-Python-Roles-Json-Preflight'])
 
     @python_roles_xml_sql_wrote = false
     request_thread = Thread.current
@@ -336,18 +346,23 @@ class RolesController < ApplicationController
   end
 
   def python_roles_xml_preflight?
-    token = ENV['REDMINE_PYTHON_FRONT_ROLES_XML_OWNER_TOKEN']
-    marker = request.headers['X-Redmine-Python-Roles-Xml-Preflight']
-    return false unless ENV['REDMINE_PYTHON_FRONT_ROLES_XML_OWNER'] == '1' &&
+    return false unless request.format.xml? || request.format.json?
+
+    extension = request.format.xml? ? 'xml' : 'json'
+    prefix = "REDMINE_PYTHON_FRONT_ROLES_#{extension.upcase}"
+    header = "X-Redmine-Python-Roles-#{extension.capitalize}"
+    token = ENV["#{prefix}_OWNER_TOKEN"]
+    marker = request.headers["#{header}-Preflight"]
+    return false unless ENV["#{prefix}_OWNER"] == '1' &&
                         token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) &&
                         marker.is_a?(String) &&
                         ActiveSupport::SecurityUtils.secure_compare(token, marker)
-    return false unless request.get? && request.format.xml? &&
-                        request.path == '/roles.xml' && request.query_string.empty? &&
+    return false unless request.get? &&
+                        request.path == "/roles.#{extension}" && request.query_string.empty? &&
                         request.content_length.to_i.zero? &&
                         request.headers['Accept-Encoding'] == 'identity'
     return false if request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort !=
-                    ['HTTP_X_REDMINE_PYTHON_ROLES_XML_PREFLIGHT']
+                    ["HTTP_X_REDMINE_PYTHON_ROLES_#{extension.upcase}_PREFLIGHT"]
     return false unless request.authorization.blank? &&
                         request.headers['X-Redmine-API-Key'].blank? &&
                         request.headers['Cookie'].blank? &&
@@ -368,7 +383,7 @@ class RolesController < ApplicationController
     ]
 
     host = request.get_header('HTTP_HOST').to_s
-    expected_host = ENV['REDMINE_PYTHON_FRONT_ROLES_XML_PUBLIC_HOST'].to_s
+    expected_host = ENV["#{prefix}_PUBLIC_HOST"].to_s
     return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
                         host == expected_host &&
                         request.get_header('HTTP_X_FORWARDED_HOST') == expected_host &&
@@ -404,11 +419,20 @@ class RolesController < ApplicationController
                         Redmine::Plugin.registered_plugins.empty? &&
                         Redmine::RolesXmlOwnerGuard.current?(self)
 
+    return false if request.format.json? && !Redmine::IssueStatusJsonOwnerGuard.serializer_matches?(self)
+
     settings = Setting.where(name: %w[login_required rest_api_enabled]).order(:name, :id).pluck(:name, :value)
     return false unless settings == [['login_required', '0'], ['rest_api_enabled', '1']]
     return false unless @roles.is_a?(Array) && @roles.length <= 256
 
-    values = ['roles-xml-v1', user.id, 'login_required=0', 'rest_api_enabled=1', @roles.length]
+    values = ["roles-#{extension}-v1", user.id, 'login_required=0', 'rest_api_enabled=1', @roles.length]
+    # Stay on Rails if escaping would exceed the snapshot reader's 64 KiB limit.
+    json = request.format.json?
+    body_bytes = if json
+                   '{"roles":[]}'.bytesize + [@roles.length - 1, 0].max
+                 else
+                   '<?xml version="1.0" encoding="UTF-8"?><roles type="array"></roles>'.bytesize
+                 end
     previous_position = -1
     @roles.each do |role|
       return false unless role.instance_of?(Role) && role.id.is_a?(Integer) &&
@@ -427,6 +451,16 @@ class RolesController < ApplicationController
                               codepoint.between?(0x10000, 0x10ffff)
                           end
 
+      body_bytes += role.id.to_s.bytesize + name.bytesize
+      if json
+        body_bytes += '{"id":,"name":""}'.bytesize + name.count('&<>') * 5 +
+                      name.count('"') + name.count('\\\\') + name.count("\u2028\u2029") * 3
+      else
+        body_bytes += '<role><id></id><name></name></role>'.bytesize +
+                      name.count('&') * 4 + name.count('<>') * 3
+      end
+      return false if body_bytes > 65_536
+
       values.push(role.id, role.position, role.builtin, raw_name, name)
     end
     digest_input = values.map do |value|
@@ -441,10 +475,10 @@ class RolesController < ApplicationController
 
     head :no_content,
          'Cache-Control' => 'private, no-store',
-         'X-Redmine-Python-Roles-Xml-Preflight' => 'approved',
-         'X-Redmine-Python-Roles-Xml-Anonymous-ID' => user.id.to_s,
-         'X-Redmine-Python-Roles-Xml-Count' => @roles.length.to_s,
-         'X-Redmine-Python-Roles-Xml-Digest' => Digest::SHA256.hexdigest(digest_input)
+         "#{header}-Preflight" => 'approved',
+         "#{header}-Anonymous-ID" => user.id.to_s,
+         "#{header}-Count" => @roles.length.to_s,
+         "#{header}-Digest" => Digest::SHA256.hexdigest(digest_input)
     true
   rescue ArgumentError, EncodingError, IOError, SystemCallError, TypeError,
          ActiveRecord::ActiveRecordError

@@ -7,10 +7,10 @@ require 'redmine/roles_xml_owner_guard'
 
 module Redmine
   module RoleDetailXmlOwnerGuard
-    CONTROLLER_SHA256 = 'a28590284596ee7a17be656877e031f6aab71c4f821da2c074e7e792acfe5418'
+    CONTROLLER_SHA256 = '2949f6948bb9ab64bc057e6a142f1933ba610dea288e8b209a07563dc6cfd059'
     SOURCE_SHA256 = {
       'app/views/roles/show.api.rsb' => '7677bb038ae30e74084c28d22f32b4ee1a269af4d4ae9e5d29fd2963485c6519', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/roles_xml_owner_guard.rb' => '9ea90577512e16410af009b024fbddb0268edb9f70083c6f34f2b5dc34b5cc8f'
+      'lib/redmine/roles_xml_owner_guard.rb' => 'eec4b685a76a34a77b65ecac2f9c39da14bcdd43bba5b886bc2666d715869950'
     }.freeze
     GEM_SOURCE_SHA256 = {
       'lib/action_controller/metal/head.rb' => 'e9e816eb46a110fa1e2fc4a94d669c64389b6290d55b9b824a2d028d37f2f361',

@@ -20,6 +20,16 @@ REFERENCE_XML_ROUTES = (
     "time_entry_activities_xml", "document_categories_xml",
 )
 
+ROLE_ROUTES = ("roles_xml", "role_detail_xml", "roles_json", "role_detail_json")
+
+
+def _complete_groups(names: set[str]) -> bool:
+    remaining = names.copy()
+    for group in (REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES, ROLE_ROUTES):
+        if remaining.issuperset(group):
+            remaining.difference_update(group)
+    return bool(names) and not remaining
+
 
 def _path(path: Path, *, directory: bool = False) -> None:
     if (not path.is_absolute() or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+", str(path))
@@ -105,10 +115,7 @@ def launch_puma(*, root: Path, ruby: Path, database: Path, socket: Path,
         })
     if reference_tokens is not None:
         if (status_approval is None or type(reference_tokens) is not dict
-                or set(reference_tokens) not in (
-                    set(REFERENCE_JSON_ROUTES), set(REFERENCE_XML_ROUTES),
-                    set(REFERENCE_JSON_ROUTES + REFERENCE_XML_ROUTES),
-                )
+                or not _complete_groups(set(reference_tokens))
                 or not all(type(value) is bytes and re.fullmatch(rb"[a-zA-Z0-9_-]{64}", value)
                            for value in reference_tokens.values())
                 or len({token, *reference_tokens.values()}) != 1 + len(reference_tokens)):

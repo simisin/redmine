@@ -25,8 +25,10 @@ module Redmine
     JSON_STATE_SHA256 = '103dae0b2e13aa9dd5e9985f83480c3db34522f4a6601b4ccc3b4108de0b4ec3'
 
     def self.current?(controller)
-      return false unless Redmine::IssueStatusXmlOwnerGuard.current?(controller)
+      Redmine::IssueStatusXmlOwnerGuard.current?(controller) && serializer_matches?(controller)
+    end
 
+    def self.serializer_matches?(controller)
       return false unless SOURCE_SHA256.all? do |file, digest|
         Digest::SHA256.file(Rails.root.join(file)).hexdigest == digest
       end

@@ -15,7 +15,7 @@ from typing import BinaryIO, Iterator
 
 from python_front_controller import PythonFrontController, ProxyLimits, valid_public_host
 from python_project_route import _owned_file, _sqlite_file
-from python_puma_launcher import REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES, launch_puma
+from python_puma_launcher import REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES, ROLE_ROUTES, launch_puma
 from python_puma_release import ReleasePin
 
 
@@ -54,12 +54,16 @@ class _StatusFront(PythonFrontController):
     def __init__(self, *, child, ruby, database, socket, host, token, reference_tokens, limits):
         references = {}
         for name, credential in reference_tokens.items():
+            if name in ("roles_json", "role_detail_json"):
+                continue
             references[f"{name}_database"] = database
             references[f"{name}_owner_mode"] = True
             references[f"{name}_owner_token"] = credential
         super().__init__(puma_socket=socket, http_puma_child=child, public_host=host,
                          issue_status_database=database, issue_status_owner_mode=True,
                          issue_status_owner_token=token, limits=limits, **references)
+        self.roles_json_owner_token = reference_tokens.get("roles_json")
+        self.role_detail_json_owner_token = reference_tokens.get("role_detail_json")
         self._ruby = ruby
         self._socket_id = _socket_identity(socket)
         self._database_id = _sqlite_file(database)[0]
@@ -91,10 +95,10 @@ def supervised_issue_status_front(
     release_pin: ReleasePin, gemfile_sha256: str, lock_sha256: str,
     secret_key_base: str, output: BinaryIO, bundle_path: Path | None = None,
     gem_paths: tuple[Path, ...] = (), limits: ProxyLimits | None = None,
-    reference_json: bool = False, reference_xml: bool = False,
+    reference_json: bool = False, reference_xml: bool = False, roles: bool = False,
 ) -> Iterator[PythonFrontController]:
     """Own one production Puma until the caller finishes serving the ASGI front."""
-    if type(reference_json) is not bool or type(reference_xml) is not bool:
+    if any(type(flag) is not bool for flag in (reference_json, reference_xml, roles)):
         raise ValueError("Expected boolean reference list options")
     if (type(release_pin) is not ReleasePin or not release_pin.protected
             or not public_host.isascii() or not valid_public_host(public_host)
@@ -104,7 +108,7 @@ def supervised_issue_status_front(
     token = secrets.token_urlsafe(48).encode("ascii")
     routes = (REFERENCE_JSON_ROUTES if reference_json else ()) + (
         REFERENCE_XML_ROUTES if reference_xml else ()
-    )
+    ) + (ROLE_ROUTES if roles else ())
     reference_tokens = {name: secrets.token_urlsafe(48).encode("ascii") for name in routes}
     database_id = database.stat()
     child = launch_puma(

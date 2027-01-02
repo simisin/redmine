@@ -16,7 +16,7 @@ import uvicorn
 
 from git_host_ingress_gateway import read_private_key, require_private_file
 from python_issue_status_supervisor import supervised_issue_status_front
-from python_puma_launcher import REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES
+from python_puma_launcher import REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES, ROLE_ROUTES
 from python_puma_release import ReleasePin
 
 
@@ -29,6 +29,8 @@ def _options(argv):
     parser.add_argument("--public-host", required=True)
     parser.add_argument("--reference-json", action="store_true",
                         help="also serve anonymous tracker and enumeration JSON")
+    parser.add_argument("--roles", action="store_true",
+                        help="also serve anonymous role lists and ordinary role details in JSON and XML")
     parser.add_argument("--reference-xml", action="store_true",
                         help="also serve anonymous status, tracker and enumeration XML")
     parser.add_argument("--listen", type=ipaddress.ip_address, default="127.0.0.1")
@@ -85,7 +87,7 @@ def main(argv=None) -> None:
             gemfile_sha256=args.gemfile_sha256, lock_sha256=args.lock_sha256,
             secret_key_base=secret.decode("ascii"), output=sys.stderr.buffer,
             bundle_path=args.bundle_path, gem_paths=tuple(args.gem_path),
-            reference_json=args.reference_json, reference_xml=args.reference_xml,
+            reference_json=args.reference_json, reference_xml=args.reference_xml, roles=args.roles,
         ))
         server = _server(app, args)
         if not stopping:
@@ -95,7 +97,8 @@ def main(argv=None) -> None:
         print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",
               file=sys.stderr)
         for enabled, routes in ((args.reference_json, REFERENCE_JSON_ROUTES),
-                                (args.reference_xml, REFERENCE_XML_ROUTES)):
+                                (args.reference_xml, REFERENCE_XML_ROUTES),
+                                (args.roles, ROLE_ROUTES)):
             if not enabled:
                 continue
             for name in routes:

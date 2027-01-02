@@ -7,9 +7,10 @@ require 'redmine/tracker_xml_owner_guard'
 
 module Redmine
   module RolesXmlOwnerGuard
-    CONTROLLER_SHA256 = 'a28590284596ee7a17be656877e031f6aab71c4f821da2c074e7e792acfe5418'
+    CONTROLLER_SHA256 = '2949f6948bb9ab64bc057e6a142f1933ba610dea288e8b209a07563dc6cfd059'
     ACTIVERECORD_NAMED_SHA256 = '51e212ad2df59ce030e1e7611d01d349e13fe2c367b0b2c9dea518009a9471b2'
     SOURCE_SHA256 = {
+      'lib/redmine/issue_status_json_owner_guard.rb' => '05dfb387a0c6ab38c33c2add32b8b06093860899db329240994508de1feddda5',
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/role.rb' => '2318e1f369678c93da97794fd71cfc4caf6ff17931806603d87b0da51b4510cb',
       'app/models/anonymous_user.rb' => '59ff50ff55861ffb4be7c55947050ae54aba30bdb8a23f7967f8d3e71af7c24d',
