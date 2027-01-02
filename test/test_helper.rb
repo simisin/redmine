@@ -89,6 +89,23 @@ class ActiveSupport::TestCase
     Attachment.thumbnails_storage_path =
       File.join(Attachment.thumbnails_storage_path, worker.to_s)
     FileUtils.mkdir_p Attachment.thumbnails_storage_path
+
+    # Repository IDs repeat in every worker, so do not share the lock files.
+    ENV['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] = Rails.root.join('tmp', "git_host_sync_locks_#{worker}").to_s
+
+    # Worker databases are loaded from db/schema.rb, which omits triggers.
+    ActiveSupport::TestCase.install_git_host_guards
+  end
+
+  def self.install_git_host_guards
+    require 'redmine/git_host/push_head_apply_bridge'
+    require Rails.root.join('db/migrate/20261215010000_create_git_host_push_head_applications').to_s
+    require Rails.root.join('db/migrate/20261215020000_create_git_host_push_head_application_reconciliations').to_s
+    unless Redmine::GitHost::PushHeadApplyBridge.guards_installed?
+      CreateGitHostPushHeadApplications.new.send(:install_guards)
+    end
+    reconciliations = CreateGitHostPushHeadApplicationReconciliations.new
+    reconciliations.send(:install_guards) unless reconciliations.guards_installed?
   end
 
   # Clear Settings cache after each test to prevent test interference
