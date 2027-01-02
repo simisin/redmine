@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run one protected, plugin-free issue status supervisor over direct HTTPS."""
+"""Serve public reference reads in Python with a protected Rails peer over HTTPS."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ def _options(argv):
     parser.add_argument("--bundle-path", type=Path)
     parser.add_argument("--gem-path", action="append", type=Path, default=[])
     parser.add_argument("--public-host", required=True)
+    parser.add_argument("--status-only", action="store_true",
+                        help="use the original status JSON service with per-request approvals")
     parser.add_argument("--reference-json", action="store_true",
                         help="also serve anonymous tracker and enumeration JSON")
     parser.add_argument("--roles", action="store_true",
@@ -38,6 +40,12 @@ def _options(argv):
     for name in ("release", "gemfile", "lock"):
         parser.add_argument("--" + name + "-sha256", required=True)
     args = parser.parse_args(argv)
+    selected = args.reference_json or args.reference_xml or args.roles
+    if args.status_only and selected:
+        parser.error("--status-only cannot be combined with a reference or role option")
+    args.direct = not (selected or args.status_only)
+    if args.direct:
+        args.reference_json = args.reference_xml = args.roles = True
     if not args.bundle_path and not args.gem_path:
         parser.error("provide --bundle-path or at least one --gem-path")
     if not 1 <= args.port <= 65535:
@@ -88,12 +96,15 @@ def main(argv=None) -> None:
             secret_key_base=secret.decode("ascii"), output=sys.stderr.buffer,
             bundle_path=args.bundle_path, gem_paths=tuple(args.gem_path),
             reference_json=args.reference_json, reference_xml=args.reference_xml, roles=args.roles,
+            direct=args.direct,
         ))
         server = _server(app, args)
         if not stopping:
             server.run()
             if not server.started and not stopping:
                 raise RuntimeError("HTTPS server failed to start")
+        if args.direct:
+            print(f"Completed direct Python responses: {app.direct_responses}", file=sys.stderr)
         print(f"Completed Python issue status responses: {app.issue_status_owned_responses}",
               file=sys.stderr)
         for enabled, routes in ((args.reference_json, REFERENCE_JSON_ROUTES),

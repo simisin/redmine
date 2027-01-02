@@ -1110,13 +1110,28 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
                     not any(key.startswith("x-redmine-python-") for key in headers),
                     f"reference-{name}-headers")
             observed.clear()
+            before = front.direct_responses
+            repeated = await _owner_front(front, deadline, observed, OwnerRequestSpec(path=path))
+            require(len(observed) == (0 if eligible else 1) and
+                    front.direct_responses == before + int(eligible) and
+                    repeated.status == 200 and repeated.body == native.content,
+                    f"reference-{name}-direct")
+            repeated_headers = httpx.Headers(repeated.headers)
+            require(all(repeated_headers.get(key) == native.headers.get(key) for key in
+                        ("etag", "content-type", "content-length", "cache-control", "x-frame-options",
+                         "x-xss-protection", "x-content-type-options", "x-download-options",
+                         "x-permitted-cross-domain-policies", "referrer-policy")) and
+                    repeated_headers.get("x-request-id") != headers.get("x-request-id") and
+                    not any(key.startswith("x-redmine-python-") for key in repeated_headers),
+                    f"reference-{name}-direct-headers")
+            observed.clear()
             cookie = OwnerRequestSpec(path=path, extra_headers=((b"cookie", b"fixture=1"),))
             ordinary = await _owner_front(front, deadline, observed, cookie)
             require(ordinary.status == 200 and ordinary.body == native.content and
                     len(observed) == 1 and not any(
                         key.startswith(b"x-redmine-python-") for key in observed[0][2]
                     ), f"reference-{name}-cookie")
-            require(getattr(front, f"{name}_owned_responses") == int(eligible),
+            require(getattr(front, f"{name}_owned_responses") == 2 * int(eligible),
                     f"reference-{name}-count")
         for suffix in ("json", "xml"):
             for role_id, status in ((4, 200), (99999999, 404)):
@@ -1125,7 +1140,7 @@ async def supervised_reference_control(front: PythonFrontController, socket: Pat
                 observed = []
                 reply = await _owner_front(front, deadline, observed, OwnerRequestSpec(path=path))
                 require(reply.status == native.status_code == status and reply.body == native.content
-                        and len(observed) == 1 and getattr(front, f"role_detail_{suffix}_owned_responses") == 1,
+                        and len(observed) == 1 and getattr(front, f"role_detail_{suffix}_owned_responses") == 2,
                         f"role-{suffix}-native-{status}")
 
 
@@ -1141,7 +1156,7 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                 release_pin=pin, output=output, secret_key_base=secrets.token_hex(64),
                 gemfile_sha256=hashlib.sha256((probe.source / "Gemfile").read_bytes()).hexdigest(),
                 lock_sha256=hashlib.sha256(probe.lock_file.read_bytes()).hexdigest(),
-                limits=PROBE_LIMITS, reference_json=True, reference_xml=True, roles=True,
+                limits=PROBE_LIMITS, direct=True,
             )
 
         # A writable disposable tree must fail the actual protected check.
@@ -1183,7 +1198,38 @@ async def supervised_status_control(probe: Probe, database: Path, socket: Path) 
                         len(observed) == 1 and not any(
                             name.startswith(b"x-redmine-python-") for name in observed[0][2]
                         ), "supervised-status-fallback")
+            observed.clear()
+            again = await _owner_front(front, probe.run_deadline, observed)
+            require(not observed and again.promotions == 2 and again.body == native.content
+                    and front.direct_responses == 1, "supervised-status-direct")
             await supervised_reference_control(front, socket, probe.run_deadline)
+            require(front.direct_responses == 12, "supervised-direct-count")
+            observed.clear()
+            other = OwnerRequestSpec(extra_headers=((b"user-agent", b"other-client"),))
+            await _owner_front(front, probe.run_deadline, observed, other)
+            require(len(observed) == 2 and front.direct_responses == 12, "supervised-profile-isolation")
+            # A commit on a different connection must invalidate even unchanged response bytes.
+            with closing(sqlite3.connect(database)) as writer, writer:
+                writer.execute("CREATE TABLE direct_probe_generation (id INTEGER)")
+                writer.execute("DROP TABLE direct_probe_generation")
+            observed.clear()
+            refreshed = await _owner_front(front, probe.run_deadline, observed)
+            require(len(observed) == 2 and refreshed.body == native.content and front.direct_responses == 12,
+                    "supervised-generation-change")
+            # A maintenance write without updated_on must override a stale Rails cache.
+            with closing(sqlite3.connect(database)) as writer:
+                try:
+                    with writer:
+                        writer.execute("UPDATE settings SET value='1' WHERE name='login_required'")
+                    observed.clear()
+                    denied = await _owner_front(front, probe.run_deadline, observed)
+                    require(denied.status == 401 and not denied.body and
+                            httpx.Headers(denied.headers).get("www-authenticate") == 'Basic realm="Redmine API"'
+                            and denied.promotions == refreshed.promotions and front.direct_responses == 12,
+                            "supervised-login-required")
+                finally:
+                    with writer:
+                        writer.execute("UPDATE settings SET value='0' WHERE name='login_required'")
         require(child.poll() is not None and not _group_alive(child.pid) and
                 not socket.exists(), "supervised-status-cleanup")
         probe.active_groups.discard(child.pid)

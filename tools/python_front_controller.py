@@ -2916,6 +2916,8 @@ class PythonFrontController:
         self.attachment_metadata_owned_responses = 0
         self.news_global_index_owned_responses = 0
         self.issue_status_promotions = 0
+        self._direct_reads = None
+        self.direct_responses = 0
         self.issue_status_owned_responses = 0
         self.issue_status_xml_owned_responses = 0
         self.tracker_xml_owned_responses = 0
@@ -8405,163 +8407,107 @@ class PythonFrontController:
                     asyncio.get_running_loop().time() + self.limits.response_seconds
                 )
                 async with asyncio.timeout_at(response_deadline):
+                    # Only these candidates survived the existing per-format admission checks.
+                    reference = None
                     if json_owner_candidate:
-                        json_status, json_headers, json_body, json_owned = (
-                            await self._issue_status_json_reply(
+                        reference = "issue_status"
+                    elif tracker_json_candidate:
+                        reference = "trackers"
+                    elif issue_priorities_xml_candidate:
+                        reference = "issue_priorities_xml"
+                    elif enumeration_xml_candidate:
+                        reference = ("document_categories_xml" if target == DOCUMENT_CATEGORIES_XML_PATH
+                                     else "time_entry_activities_xml")
+                    elif issue_priorities_json_candidate:
+                        reference = "issue_priorities"
+                    elif time_entry_activities_json_candidate:
+                        reference = "time_entry_activities"
+                    elif document_categories_json_candidate:
+                        reference = "document_categories"
+                    elif xml_owner_candidate:
+                        reference = "issue_status_xml"
+                    elif tracker_xml_candidate:
+                        reference = "tracker_xml"
+                    elif roles_xml_candidate:
+                        reference = "roles_json" if role_json else "roles_xml"
+                    elif role_detail_xml_candidate is not None:
+                        reference = "role_detail_json" if role_json else "role_detail_xml"
+                    if reference is not None:
+                        direct = self._direct_reads
+                        key = direct.begin(target, peer, headers) if direct is not None else None
+                        result = await direct.read(key, SCALAR_READ_SECONDS) if key is not None else None
+                        if result is not None:
+                            response_headers, response_body = result
+                            self._verify_supervised_peer()
+                            self._response_headers(response_headers)
+                            if len(response_body) > self.limits.response_bytes:
+                                raise ProxyUpstreamError
+                            reply = 200, response_headers, response_body, True
+                        elif json_owner_candidate:
+                            reply = await self._issue_status_json_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": json_status,
-                            "headers": json_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": json_body})
-                        if json_owned:
-                            self.issue_status_owned_responses += 1
-                        return
-                    if tracker_json_candidate:
-                        tracker_json_status, tracker_json_headers, tracker_json_body, tracker_owned = (
-                            await self._tracker_json_reply(
+                        elif tracker_json_candidate:
+                            reply = await self._tracker_json_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": tracker_json_status,
-                            "headers": tracker_json_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": tracker_json_body})
-                        if tracker_owned:
-                            self.trackers_owned_responses += 1
-                        return
-                    if issue_priorities_xml_candidate:
-                        priority_xml_status, priority_xml_headers, priority_xml_body, priority_xml_owned = (
-                            await self._issue_priorities_xml_reply(
+                        elif issue_priorities_xml_candidate:
+                            reply = await self._issue_priorities_xml_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": priority_xml_status,
-                            "headers": priority_xml_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": priority_xml_body})
-                        if priority_xml_owned:
-                            self.issue_priorities_xml_owned_responses += 1
-                        return
-                    if enumeration_xml_candidate:
-                        enum_status, enum_headers, enum_body, enum_owned = (
-                            await self._enumeration_xml_reply(
+                        elif enumeration_xml_candidate:
+                            reply = await self._enumeration_xml_reply(
                                 client, url, forwarded, response_deadline,
                                 enumeration_xml_candidate,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": enum_status,
-                            "headers": enum_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": enum_body})
-                        if enum_owned:
-                            if target == DOCUMENT_CATEGORIES_XML_PATH:
-                                self.document_categories_xml_owned_responses += 1
-                            else:
-                                self.time_entry_activities_xml_owned_responses += 1
-                        return
-                    if issue_priorities_json_candidate:
-                        priority_status, priority_headers, priority_body, priority_owned = (
-                            await self._issue_priorities_json_reply(
+                        elif issue_priorities_json_candidate:
+                            reply = await self._issue_priorities_json_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": priority_status,
-                            "headers": priority_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": priority_body})
-                        if priority_owned:
-                            self.issue_priorities_owned_responses += 1
-                        return
-                    if time_entry_activities_json_candidate:
-                        activity_status, activity_headers, activity_body, activity_owned = (
-                            await self._time_entry_activities_json_reply(
+                        elif time_entry_activities_json_candidate:
+                            reply = await self._time_entry_activities_json_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": activity_status,
-                            "headers": activity_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": activity_body})
-                        if activity_owned:
-                            self.time_entry_activities_owned_responses += 1
-                        return
-                    if document_categories_json_candidate:
-                        category_status, category_headers, category_body, category_owned = (
-                            await self._document_categories_json_reply(
+                        elif document_categories_json_candidate:
+                            reply = await self._document_categories_json_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": category_status,
-                            "headers": category_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": category_body})
-                        if category_owned:
-                            self.document_categories_owned_responses += 1
-                        return
-                    if xml_owner_candidate:
-                        xml_status, xml_headers, xml_body, xml_owned = (
-                            await self._issue_status_xml_reply(
+                        elif xml_owner_candidate:
+                            reply = await self._issue_status_xml_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": xml_status,
-                            "headers": xml_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": xml_body})
-                        if xml_owned:
-                            self.issue_status_xml_owned_responses += 1
-                        return
-                    if tracker_xml_candidate:
-                        tracker_xml_status, tracker_xml_headers, tracker_xml_body, tracker_owned = (
-                            await self._tracker_xml_reply(
+                        elif tracker_xml_candidate:
+                            reply = await self._tracker_xml_reply(
                                 client, url, forwarded, response_deadline,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": tracker_xml_status,
-                            "headers": tracker_xml_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": tracker_xml_body})
-                        if tracker_owned:
-                            self.tracker_xml_owned_responses += 1
-                        return
-                    if roles_xml_candidate:
-                        roles_xml_status, roles_xml_headers, roles_xml_body, roles_owned = (
-                            await self._roles_xml_reply(
+                        elif roles_xml_candidate:
+                            reply = await self._roles_xml_reply(
                                 client, url, forwarded, response_deadline,
                                 as_json=role_json,
                             )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": roles_xml_status,
-                            "headers": roles_xml_headers,
-                        })
+                        else:
+                            reply = await self._role_detail_xml_reply(
+                                client, url, forwarded, response_deadline,
+                                role_detail_xml_candidate,
+                                as_json=role_json,
+                            )
+                        status, response_headers, response_body, owned = reply
+                        if direct is not None and result is None and status == 200:
+                            denial = direct.login_denial()
+                            if denial is not None:
+                                status, denial_headers = denial
+                                response_headers = self._response_headers(denial_headers)
+                                response_body, owned = b"", False
+                        await send({"type": "http.response.start", "status": status, "headers": response_headers})
                         started = True
-                        await send({"type": "http.response.body", "body": roles_xml_body})
-                        if roles_owned:
-                            if role_json:
-                                self.roles_json_owned_responses += 1
-                            else:
-                                self.roles_xml_owned_responses += 1
+                        await send({"type": "http.response.body", "body": response_body})
+                        if owned:
+                            counter = f"{reference}_owned_responses"
+                            setattr(self, counter, getattr(self, counter) + 1)
+                            if result is not None:
+                                self.direct_responses += 1
+                            elif key is not None:
+                                direct.remember(key, response_headers, response_body)
                         return
                     if queries_xml_candidate:
                         query_status, query_headers, query_body, query_owned = (
@@ -8816,26 +8762,6 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": index_body})
                         if index_owned:
                             self.wiki_index_xml_owned_responses += 1
-                        return
-                    if role_detail_xml_candidate is not None:
-                        detail_status, detail_headers, detail_body, detail_owned = (
-                            await self._role_detail_xml_reply(
-                                client, url, forwarded, response_deadline,
-                                role_detail_xml_candidate,
-                                as_json=role_json,
-                            )
-                        )
-                        await send({
-                            "type": "http.response.start", "status": detail_status,
-                            "headers": detail_headers,
-                        })
-                        started = True
-                        await send({"type": "http.response.body", "body": detail_body})
-                        if detail_owned:
-                            if role_json:
-                                self.role_detail_json_owned_responses += 1
-                            else:
-                                self.role_detail_xml_owned_responses += 1
                         return
                     response = await client.send(request, stream=True)
                     try:

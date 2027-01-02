@@ -84,6 +84,16 @@ class ServiceTests(unittest.TestCase):
                 service.main(self.argv)
         launch.assert_not_called()
 
+    def test_protected_default_and_explicit_rollback(self):
+        default = service._options(self.argv)
+        self.assertTrue(default.direct and default.reference_json and default.reference_xml and default.roles)
+        old = service._options(self.argv + ["--status-only"])
+        self.assertFalse(old.direct or old.reference_json or old.reference_xml or old.roles)
+        for option in ("--reference-json", "--reference-xml", "--roles"):
+            self.assertFalse(service._options(self.argv + [option]).direct)
+            with mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                service._options(self.argv + ["--status-only", option])
+
     def test_termination_during_launch_or_server_exit_always_reaps(self):
         previous = signal.getsignal(signal.SIGTERM)
         for early in (True, False):

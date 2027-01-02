@@ -13,6 +13,7 @@ import subprocess
 import time
 from typing import BinaryIO, Iterator
 
+from python_direct_reads import DirectReads
 from python_front_controller import PythonFrontController, ProxyLimits, valid_public_host
 from python_project_route import _owned_file, _sqlite_file
 from python_puma_launcher import REFERENCE_JSON_ROUTES, REFERENCE_XML_ROUTES, ROLE_ROUTES, launch_puma
@@ -28,7 +29,7 @@ def _socket_identity(path: Path) -> tuple[int, int]:
 
 
 @contextmanager
-def _database_reader(database: Path, expected: tuple[int, int]) -> Iterator[None]:
+def _database_reader(database: Path, expected: tuple[int, int]) -> Iterator[sqlite3.Connection]:
     """Keep cold WAL sidecars available without holding a read transaction."""
     parent = database.parent.stat()
     if (not database.is_absolute() or database.resolve(strict=True) != database
@@ -45,7 +46,7 @@ def _database_reader(database: Path, expected: tuple[int, int]) -> Iterator[None
         reader.execute("PRAGMA schema_version").fetchall()
         if _sqlite_file(database)[0] != expected:
             raise OSError("Supervised database changed on startup")
-        yield
+        yield reader
 
 
 class _StatusFront(PythonFrontController):
@@ -95,15 +96,17 @@ def supervised_issue_status_front(
     release_pin: ReleasePin, gemfile_sha256: str, lock_sha256: str,
     secret_key_base: str, output: BinaryIO, bundle_path: Path | None = None,
     gem_paths: tuple[Path, ...] = (), limits: ProxyLimits | None = None,
-    reference_json: bool = False, reference_xml: bool = False, roles: bool = False,
+    reference_json: bool = False, reference_xml: bool = False, roles: bool = False, direct: bool = False,
 ) -> Iterator[PythonFrontController]:
     """Own one production Puma until the caller finishes serving the ASGI front."""
-    if any(type(flag) is not bool for flag in (reference_json, reference_xml, roles)):
+    if any(type(flag) is not bool for flag in (reference_json, reference_xml, roles, direct)):
         raise ValueError("Expected boolean reference list options")
     if (type(release_pin) is not ReleasePin or not release_pin.protected
             or not public_host.isascii() or not valid_public_host(public_host)
             or public_host != public_host.lower() or os.environ.get("TZ") != "UTC"):
         raise ValueError("Expected a protected release, canonical host and UTC")
+    if direct:
+        reference_json = reference_xml = roles = True
     paths = dict(root=root, ruby=ruby, bundle_path=bundle_path, gem_paths=gem_paths)
     token = secrets.token_urlsafe(48).encode("ascii")
     routes = (REFERENCE_JSON_ROUTES if reference_json else ()) + (
@@ -127,12 +130,14 @@ def supervised_issue_status_front(
         identity = _socket_identity(socket)
         release_pin.verify_child(child, **paths)
         expected = (database_id.st_dev, database_id.st_ino)
-        with _database_reader(database, expected):
+        with _database_reader(database, expected) as reader:
             front = _StatusFront(child=child, ruby=ruby, database=database, socket=socket,
                                  host=public_host, token=token, limits=limits,
                                  reference_tokens=reference_tokens)
             if front._socket_id != identity or front._database_id != expected:
                 raise OSError("Supervised resources changed on startup")
+            if direct:
+                front._direct_reads = DirectReads(database, reader)
             yield front
     finally:
         if child.poll() is None:
