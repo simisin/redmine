@@ -116,7 +116,13 @@ tracker, priority, document category and ordinary role lists and details
 in both JSON and XML. It also verifies a new client profile, a committed
 status name change and a login policy change without a timestamp update.
 
-A simulated unavailable Python read must restore two marked approvals.
+The bridge compares ordinary GET and HEAD requests with native Puma,
+including omitted encoding, compression offers and matching and stale
+ETags. It checks that a login policy change prevents an anonymous 304
+and that unsupported data receives one unmarked request under the
+additional client profiles.
+
+A simulated unavailable Python read on the original profile must restore two marked approvals.
 Activities with custom fields, built-in roles and missing records must each
 receive a single native response with no Python counter increment.
 Each XML request with a JSON Accept header and each cookie

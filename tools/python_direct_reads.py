@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from email.utils import formatdate
 import hashlib
 from pathlib import Path
+import re
 import sqlite3
 import time
 import uuid
@@ -31,6 +33,65 @@ _SECURITY = {
     b"x-permitted-cross-domain-policies": b"none",
     b"referrer-policy": b"strict-origin-when-cross-origin",
 }
+
+
+_REQUEST_HEADERS = frozenset({
+    b"host", b"accept", b"accept-encoding", b"accept-language", b"user-agent",
+    b"connection", b"cache-control", b"pragma", b"if-none-match", b"content-length",
+    b"sec-fetch-dest", b"sec-fetch-mode", b"sec-fetch-site", b"sec-fetch-user",
+    b"sec-ch-ua", b"sec-ch-ua-mobile", b"sec-ch-ua-platform", b"upgrade-insecure-requests",
+})
+_CODINGS = {b"identity", b"gzip", b"deflate", b"br", b"zstd"}
+_ETAG = re.compile(rb'W/"[0-9a-f]{32}"')
+_ACCEPT_ITEM = re.compile(
+    rb"([a-z0-9.+-]+/(?:[a-z0-9.+-]+|[*])|[*]/[*])"
+    rb"(?:; *q=(1(?:[.]0{1,3})?|0[.][0-9]{1,3}))?"
+)
+
+
+def _accepts(value: bytes, media: bytes) -> bool:
+    # Keep exclusions and other parameters on Rails. A browser may prefer
+    # HTML while still accepting the representation selected by the suffix.
+    accepted = False
+    for item in value.lower().split(b","):
+        match = _ACCEPT_ITEM.fullmatch(item.strip(b" "))
+        if not match or (match[2] is not None and float(match[2]) == 0):
+            return False
+        accepted |= match[1] in (media, b"application/*", b"*/*")
+    return accepted
+
+
+def _counter(target: bytes) -> str | None:
+    if target in _CATALOG:
+        name, fmt = _CATALOG[target]
+        if name == "issue_statuses":
+            return "issue_status" if fmt == "json" else "issue_status_xml"
+        if name == "trackers" and fmt == "xml":
+            return "tracker_xml"
+        return name if fmt == "json" else name + "_xml"
+    role = ROLE_PATH.fullmatch(target.decode("ascii"))
+    if role is None:
+        return None
+    if role["id"] and (role["id"].startswith("0") or int(role["id"]) > 2**63 - 1):
+        return None
+    return ("role_detail_" if role["id"] else "roles_") + role["format"]
+
+
+@dataclass(frozen=True)
+class ReferenceRequest:
+    counter: str
+    head: bool
+    validator: bytes | None
+
+    def response(self, headers: list[tuple[bytes, bytes]], body: bytes) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+        # Rack::ConditionalGet compares the complete emitted weak tag.
+        if self.validator is not None and self.validator == dict(headers)[b"etag"]:
+            return 304, [(k, v) for k, v in headers if k not in (b"content-type", b"content-length")], b""
+        if self.head:
+            # In the supported Rails stack Rack::ContentLength sees the empty
+            # Rack::Head body. The ETag still describes the GET representation.
+            return 200, [(k, b"0" if k == b"content-length" else v) for k, v in headers], b""
+        return 200, headers, body
 
 
 def _render(database: Path, target: bytes) -> bytes:
@@ -69,6 +130,36 @@ class DirectReads:
         # Never wait for a writer on the event loop. A busy observer disables direct reads.
         reader.execute("PRAGMA busy_timeout = 0")
         reader.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
+
+    @staticmethod
+    def classify(method: str, target: bytes, path: object, body: bytes, more: bool,
+                headers: list[tuple[bytes, bytes]], host: bytes) -> ReferenceRequest | None:
+        """Admit only direct Python reads. Never use this profile for private Rails approvals."""
+        if (method not in ("GET", "HEAD") or body or more or not target.isascii()
+                or path != target.decode("ascii")):
+            return None
+        counter = _counter(target)
+        if counter is None:
+            return None
+        values = dict(headers)
+        if (len(values) != len(headers) or values.keys() - _REQUEST_HEADERS
+                or values.get(b"host") != host or values.get(b"content-length", b"0") != b"0"
+                or values.get(b"connection", b"close").lower() not in (b"keep-alive", b"close")
+                or values.get(b"cache-control", b"no-cache").lower() not in (b"no-cache", b"max-age=0")
+                or values.get(b"pragma", b"no-cache").lower() != b"no-cache"):
+            return None
+        media = b"application/json" if target.endswith(b".json") else b"application/xml"
+        if not _accepts(values.get(b"accept", b"*/*"), media):
+            return None
+        # This service serves identity only. Standard compression offers
+        # still permit identity. Delegate weighted or wildcard offers.
+        codings = values.get(b"accept-encoding", b"identity").lower().split(b",")
+        if any(coding.strip(b" ") not in _CODINGS for coding in codings):
+            return None
+        validator = values.get(b"if-none-match")
+        if validator is not None and not _ETAG.fullmatch(validator):
+            return None
+        return ReferenceRequest(counter, method == "HEAD", validator)
 
     def login_denial(self) -> tuple[int, list[tuple[bytes, bytes]]] | None:
         """Reject a successful fallback if Rails still has a stale login setting."""

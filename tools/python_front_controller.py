@@ -8418,19 +8418,23 @@ class PythonFrontController:
                 reference = "role_detail_json" if role_json else "role_detail_xml"
             response_deadline = asyncio.get_running_loop().time() + self.limits.response_seconds
             direct = self._direct_reads
-            if reference is not None and direct is not None:
+            profile = direct.classify(
+                method, target, scope.get("path"), first_chunk, more, headers, self.public_host,
+            ) if direct is not None else None
+            if profile is not None:
                 async with asyncio.timeout_at(response_deadline):
+                    self._verify_supervised_peer()
                     result = await direct.read(target, SCALAR_READ_SECONDS)
                     if result is not None:
-                        response_headers, response_body = result
                         self._verify_supervised_peer()
-                        response_headers = self._response_headers(response_headers)
-                        if len(response_body) > self.limits.response_bytes:
+                        if len(result[1]) > self.limits.response_bytes:
                             raise ProxyUpstreamError
-                        await send({"type": "http.response.start", "status": 200, "headers": response_headers})
+                        status, response_headers, response_body = profile.response(*result)
+                        response_headers = self._response_headers(response_headers)
+                        await send({"type": "http.response.start", "status": status, "headers": response_headers})
                         started = True
                         await send({"type": "http.response.body", "body": response_body})
-                        self._count_reference(reference)
+                        self._count_reference(profile.counter)
                         self.direct_responses += 1
                         return
             request_headers = forwarded
@@ -8769,6 +8773,17 @@ class PythonFrontController:
                     response = await client.send(request, stream=True)
                     try:
                         response_headers = self._response_headers(response.headers.raw)
+                        # Expanded client profiles never acquire a private preflight.
+                        # A native success must still respect current login policy.
+                        if profile is not None and response.status_code in (200, 304):
+                            denial = direct.login_denial()
+                            if denial is not None:
+                                status, denial_headers = denial
+                                await send({"type": "http.response.start", "status": status,
+                                            "headers": self._response_headers(denial_headers)})
+                                started = True
+                                await send({"type": "http.response.body", "body": b""})
+                                return
                         approved = (
                             [
                                 value
